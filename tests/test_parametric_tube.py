@@ -309,7 +309,7 @@ def test_add_parametric_tube_join_budget_in_header_when_changed():
     header, _ = c._binary_messages[-1]
     assert header["joinBudget"] is None
     c.add_parametric_tube(
-        "t", spine, widths, heights, joins="round", join_budget=np.float32(0.15)
+        "t", spine, widths, heights, joins="round", join_budget=np.float32(1.0)
     )
     header, _ = c._binary_messages[-1]
     assert "joinBudget" not in header
@@ -2055,7 +2055,8 @@ def test_parametric_tube_miter_limit_bevels_sharp_corners(
     """With joins="miter": turns sharper than 120 deg (miter ratio >
     TUBE_MITER_LIMIT = 2) drop to a bevel; a 119 deg turn keeps its ~2x miter.
     The old limit of 4 let a 150 deg corner grow a 3.86x blade. With round
-    joins both corners are beveled and carry a joint body instead."""
+    joins both corners carry a fan instead: the outside of the corner ring
+    stays on the bead and its inside meets the next leg at the inner miter."""
 
     def corner_spine(turn_deg):
         a = np.radians(turn_deg)
@@ -2084,13 +2085,14 @@ def test_parametric_tube_miter_limit_bevels_sharp_corners(
                 const obj = window.threejsViewer._objects.get(id);
                 const pos = obj.geometry.getAttribute('position').array;
                 const nCs = obj.userData.tubeNCs;
-                let maxR = 0;
+                let maxR = 0, minR = Infinity;
                 for (let j = 0; j < nCs; j++) {
                     const k = (ringIdx * nCs + j) * 3;
                     const r = Math.hypot(pos[k], pos[k + 1]);
                     if (r > maxR) maxR = r;
+                    if (r < minR) minR = r;
                 }
-                return maxR;
+                return [maxR, minR];
             }""",
             [name, 4],
         )
@@ -2101,14 +2103,17 @@ def test_parametric_tube_miter_limit_bevels_sharp_corners(
         assert joints == ([4] if joins == "round" else []), (name, joints)
     hw = w / 2
     if joins == "round":
-        assert results["c150"] < hw * 1.05, results
-        assert results["c119"] < hw * 1.05, results
+        for name, deg in [("c150", 150.0), ("c119", 119.0)]:
+            far, near = results[name]
+            # Inside: the tip sits on the inner miter point. Outside: on the bead.
+            assert far == pytest.approx(hw / np.cos(np.radians(deg / 2)), rel=0.01)
+            assert near < hw * 1.05, results
         return
     # 150 deg: beveled -> corner verts stay within the unmitered half-width.
-    assert results["c150"] < hw * 1.05, results
+    assert results["c150"][0] < hw * 1.05, results
     # 119 deg: mitered -> widest vert sits at ~1.97x half-width along the
     # bisector (old and new behavior agree here; guards the limit boundary).
-    assert hw * 1.8 < results["c119"] < hw * 2.1, results
+    assert hw * 1.8 < results["c119"][0] < hw * 2.1, results
 
 
 @pytest.mark.browser
