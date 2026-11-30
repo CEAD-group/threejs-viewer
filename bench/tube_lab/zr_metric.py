@@ -315,6 +315,7 @@ def adaptive(step, pin_deg=35.0, dense_factor=0.75):
 APPROACHES = [
     ("off", _identity, False, None),
     ("miter", _identity, False, "miter"),
+    ("round", _identity, False, "round"),
     ("sc0.5", _identity, {"max_snap_factor": 0.5}, None),
     ("sc1.0", _identity, {"max_snap_factor": 1.0}, None),
     ("spline3", spline(3.0), False, None),

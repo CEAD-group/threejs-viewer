@@ -397,7 +397,7 @@ _LOD_DEFAULT = object()  # sentinel: header "lod" key omitted
 # and TUBE_JOIN_BUDGET in viewer.js, so the header omits them unless changed.
 _ALLOWED_TUBE_JOINS = frozenset({"round", "miter"})
 _TUBE_JOIN_TOLERANCE_DEFAULT = 0.015
-_TUBE_JOIN_BUDGET_DEFAULT = 0.15
+_TUBE_JOIN_BUDGET_DEFAULT = 1.0
 _LOD_ALLOWED_KEYS = {"epsilon_divisor", "threshold"}
 
 # add_points(lod=...) option keys (distinct from the parametric-tube lod).
@@ -3489,7 +3489,7 @@ class ViewerClient:
         roughness_map: Optional[Union[str, Path, bytes]] = None,
         joins: Optional[str] = None,
         join_tolerance: float = 0.015,
-        join_budget: Optional[float] = 0.15,
+        join_budget: Optional[float] = 1.0,
         clip_cap: Optional[bool] = None,
         render_order: Optional[float] = None,
         depth_offset: Optional[float] = None,
@@ -3596,32 +3596,34 @@ class ViewerClient:
                 with the ``S`` key, or via
                 ``set_strand_collapse_enabled``.
             joins: ``"miter"`` (the default) renders the plain mitered
-                strip (bevel past 120 degrees). ``"round"`` renders every
-                corner as the union of the two straight bead segments and
-                the bead section revolved about the corner, which is the
-                shape a nozzle leaves when it turns on the spot. The viewer
-                keeps the shared mitered ring through gentle turns and only
-                adds a revolved joint body where the miter would deviate
-                from that union by more than ``join_tolerance``, so a
-                smooth path costs nothing extra and a sharp corner, an
-                S-jog or a hairpin renders without folds, fins or spikes.
+                strip (bevel past 120 degrees). ``"round"`` turns the bead
+                section about every corner in a fan of rings, which is the
+                shape a nozzle leaves when it turns on the spot, and ends
+                the strip where the two legs meet on the inside of the
+                turn. A sharp corner, an S-jog or a hairpin renders as one
+                closed surface without folds, fins or overlapping faces.
+                The viewer keeps the shared mitered ring through gentle
+                turns and only adds a fan where the miter would deviate
+                from the round corner by more than ``join_tolerance``, so
+                a smooth path costs nothing extra.
                 The joints follow LOD: the tolerance is raised to the LOD
                 epsilon, so corners too small to see cost no triangles.
                 ``strand_collapse`` works on the mitered strip only and is
                 rejected with ``joins="round"``.
             join_tolerance: Maximum deviation of a miter from the round
-                join before the corner gets a joint body, as a fraction of
-                the bead half-extent, in (0, 1). It also sets the joint
-                body's resolution (chord error of the revolved section).
-                Smaller values round more corners at more triangles each.
-            join_budget: Joint triangles the viewer may add with
+                join before the corner gets a fan, as a fraction of the
+                bead half-extent, in (0, 1). It also sets the fan's step
+                (chord error of the rounded corner). Smaller values round
+                more corners at more triangles each.
+            join_budget: Fan triangles the viewer may add with
                 ``joins="round"``, as a fraction of the mitered strip's
-                triangles (default 0.15). When more corners qualify, the
-                sharpest ones keep their joints; a tube always keeps at
-                least 64 joints, so a short path is never starved. The cap
-                keeps a noisy path, where every vertex turns sharply, near
-                the strip's cost instead of eleven times it. ``None`` lifts
-                the cap.
+                triangles (default 1.0). When the corners need more, the
+                tolerance is raised for the whole tube, so every fan gets
+                coarser alike and equal corners keep equal joins. A tube
+                always gets 64 half turns' worth of fan steps, so a short
+                path is never starved. The cap keeps a noisy path, where
+                every vertex turns sharply, at twice the strip's cost
+                instead of eleven times it. ``None`` lifts the cap.
             pickable: When True (default), this tube participates in
                 polyline/tube picking once picking is enabled (see
                 ``enable_polyline_picking`` / ``on_polyline_pick``) — a click
