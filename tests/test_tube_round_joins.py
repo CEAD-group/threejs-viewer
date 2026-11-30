@@ -1,4 +1,4 @@
-"""Round tube joins: the z-buffer union of segment prisms and revolved corners."""
+"""Round tube joins: segment prisms joined by a fan of rings about each corner."""
 
 import json
 import time
@@ -18,8 +18,8 @@ READ = """(id) => {
     return {positions: Array.from(g.attributes.position.array),
         normals: Array.from(g.attributes.normal.array),
         indices: Array.from(g.index.array), drawCount: g.drawRange.count,
-        joints: Array.from(ud.tubeJointVerts || []), jointRings: ud.tubeJointRings,
-        jointIndexCount: ud.tubeJointIndexCount, jointVertBase: ud.tubeJointVertBase,
+        joints: Array.from(ud.tubeJointVerts || []), jointStart: Array.from(ud.tubeJointStart || [0]),
+        jointVertBase: ud.tubeJointVertBase,
         capPer: ud.tubeCapIndicesPerCap, perPair: ud.tubeIndicesPerRingPair,
         ringPairs: ud.tubeRingPairs, total: ud.totalIndexCount, joins: ud.tubeJoins,
         widths: Array.from(ud.tubeMorphData.widths), heights: Array.from(ud.tubeMorphData.heights)};
@@ -48,7 +48,7 @@ def _dist_to_polyline(points, spine):
 def _pair_offset(g, k):
     """Mirror of tubePairOffset: index offset of ring pair k."""
     joints_before = sum(1 for v in g["joints"] if v <= k)
-    return g["capPer"] + k * g["perPair"] + joints_before * g["jointIndexCount"]
+    return g["capPer"] + (k + g["jointStart"][joints_before]) * g["perPair"]
 
 
 @pytest.mark.parametrize("issue, w, h", [(277, 11.83, 2.0), (278, 9.46, 2.5)])
@@ -78,11 +78,7 @@ def test_round_joins_keep_every_vertex_inside_the_bead_envelope(
     assert (
         g["total"]
         == len(g["indices"])
-        == (
-            2 * g["capPer"]
-            + g["ringPairs"] * g["perPair"]
-            + len(g["joints"]) * g["jointIndexCount"]
-        )
+        == (2 * g["capPer"] + (g["ringPairs"] + g["jointStart"][-1]) * g["perPair"])
     )
     g, ratio = result["miter"]
     assert g["joins"] == "miter" and g["joints"] == []
@@ -152,9 +148,10 @@ def test_round_joins_sit_between_pairs_and_draw_range_restores(
     _wait_for_object(viewer_page, "c")
     initial = viewer_page.evaluate(READ, "c")
     assert initial["joints"] == [1, 2, 3, 4]
-    assert initial["jointIndexCount"] == 2 * initial["jointRings"] * 6 * 6
-    # A joint's first band stitches its vertex's ring to the body.
-    off = _pair_offset(initial, 1) - initial["jointIndexCount"]
+    # Four quarter turns at five fan steps each.
+    assert initial["jointStart"] == [0, 5, 10, 15, 20]
+    # A joint's first band stitches its vertex's ring to the fan.
+    off = _pair_offset(initial, 1) - 5 * initial["perPair"]
     band = initial["indices"][off : off + 36]
     ring1 = set(range(6, 12))
     assert ring1 & set(band)
@@ -314,7 +311,7 @@ def test_round_joins_worker_build_matches_main_thread(
             spine=spine.tolist(),
             widths=main["widths"],
             heights=main["heights"],
-            rings=main["jointRings"],
+            rings=5,
         ),
     )
     assert worker["joints"] == main["joints"] == [12, 13, 15, 16]
@@ -333,13 +330,14 @@ def _zigzag(turns_deg, seg=5.0):
     return np.asarray(pts, dtype=np.float32)
 
 
-def test_round_join_budget_keeps_the_sharpest_corners(viewer_client, viewer_page):
-    """The joint budget bounds the joints per tube (at least 64) and spends
-    them on the corners with the largest relative miter spike; None lifts it."""
+def test_round_join_budget_coarsens_every_corner_alike(viewer_client, viewer_page):
+    """Past the budget the join tolerance rises for the whole tube: the gentle
+    corners return to their miter and every sharp corner keeps the same,
+    coarser fan. None lifts the budget."""
     turns = [150.0 if k % 3 == 0 else 40.0 for k in range(300)]
     spine = _zigzag(turns)
     n = len(spine)
-    sharp = {k + 1 for k, t in enumerate(turns) if t == 150.0}
+    sharp = sorted(k + 1 for k, t in enumerate(turns) if t == 150.0)
     for name, budget in (("capped", 0.15), ("open", None)):
         viewer_client.add_parametric_tube(
             name,
@@ -354,8 +352,130 @@ def test_round_join_budget_keeps_the_sharpest_corners(viewer_client, viewer_page
     capped = viewer_page.evaluate(READ, "capped")
     opened = viewer_page.evaluate(READ, "open")
     assert len(opened["joints"]) == 300, "every corner exceeds the tolerance"
-    # 0.15 * 300 / (2 * 5 rings) = 4 is under the floor of 64 joints.
-    assert len(capped["joints"]) == 64
-    assert set(capped["joints"]) <= sharp
-    assert capped["joints"] == sorted(capped["joints"])
+    fans = np.diff(opened["jointStart"])
+    # 20 degree steps at the 1.5% tolerance.
+    assert set(fans[0::3]) == {8} and set(fans[1::3]) == {3}
+    # The floor of 64 half turns at ten steps each outranks 0.15 * 300 pairs.
+    assert capped["joints"] == sharp
+    fans = np.diff(capped["jointStart"])
+    assert len(set(fans)) == 1 and 1 <= fans[0] < 8
+    assert capped["jointStart"][-1] <= 640
     assert capped["total"] < opened["total"]
+
+
+def test_round_join_budget_keeps_one_pair_for_every_corner_that_fits(
+    viewer_client, viewer_page
+):
+    """When even one pair per corner exceeds the fan budget but one pair per
+    corner fits, equal corners all keep one pair instead of tying out."""
+    n = 402
+    # Steps exact in float32, so every interior vertex turns by exactly 135 degrees.
+    steps = np.array([[0.125, 0.0], [-0.125, 0.125]])[np.arange(n - 1) % 2]
+    xy = np.vstack([[0.0, 0.0], steps.cumsum(axis=0)])
+    spine = np.column_stack([xy, np.zeros(n)]).astype(np.float32)
+    viewer_client.add_parametric_tube(
+        "zig",
+        spine,
+        np.full(n, 0.02),
+        np.full(n, 0.004),
+        anchor="top",
+        lod=False,
+        joins="round",
+    )
+    _wait_for_object(viewer_page, "zig")
+    got = viewer_page.evaluate(READ, "zig")
+    assert len(got["joints"]) == n - 2
+    assert set(np.diff(got["jointStart"])) == {1}
+
+
+def test_round_join_trim_stays_within_its_ribbon(viewer_client, viewer_page):
+    """A travel break ends the fold trim's search: a second ribbon after the
+    break leaves the first ribbon's vertices where they are without it."""
+    first = [[-0.045, 0.0], [-0.001, 0.0], [0.0, 0.0]]
+    second = [[0.0, 0.001], [0.0, 0.016], [0.015, 0.016]]
+    for name, xy in (("alone", first), ("both", first + second)):
+        n = len(xy)
+        viewer_client.add_parametric_tube(
+            name,
+            np.column_stack([xy, np.zeros(n)]).astype(np.float32),
+            np.full(n, 0.02),
+            np.full(n, 0.004),
+            anchor="top",
+            lod=False,
+            joins="round",
+            break_before=[k == 3 for k in range(n)],
+        )
+        _wait_for_object(viewer_page, name)
+    alone = np.asarray(viewer_page.evaluate(READ, "alone")["positions"])
+    both = np.asarray(viewer_page.evaluate(READ, "both")["positions"])
+    # The first two rings of six vertices (the last one takes its frame from
+    # the break, as a miter does); the deposition bias moves them by microns.
+    m = 2 * 6 * 3
+    moved = np.linalg.norm((both[:m] - alone[:m]).reshape(-1, 3), axis=1)
+    assert moved.max() < 1e-4
+
+
+def _stacked_corner_fixture():
+    """A real program excerpt: 801 points, seven layers of 90 degree corners
+    with 1 mm stub segments, in metres."""
+    hdr = json.loads((DATA / "stacked_corner_tube.json").read_text())
+    n = hdr["numSpinePoints"]
+    raw = (DATA / "stacked_corner_tube.bin").read_bytes()
+    spine = np.frombuffer(raw, np.float32, n * 3, 0).reshape(n, 3)
+    widths = np.frombuffer(raw, np.float32, n, n * 12)
+    heights = np.frombuffer(raw, np.float32, n, n * 16)
+    return spine, widths, heights
+
+
+def test_stacked_corners_join_alike_as_one_closed_surface(viewer_client, viewer_page):
+    """Every corner of the stacked-corner program gets its fan, whatever its
+    layer, the mesh stays closed, and the strip ends where the two legs meet
+    inside each turn instead of running on into the other leg (which showed
+    as a flickering patch on the corner's top face)."""
+    spine, widths, heights = _stacked_corner_fixture()
+    viewer_client.add_parametric_tube(
+        "t", spine, widths, heights, anchor="top", joins="round", lod=False
+    )
+    _wait_for_object(viewer_page, "t")
+    g = viewer_page.evaluate(READ, "t")
+
+    d = np.diff(spine[:, :2].astype(float), axis=0)
+    ang = np.arctan2(d[:, 1], d[:, 0])
+    turn = np.zeros(len(spine))
+    turn[1:-1] = np.abs((np.diff(ang) + np.pi) % (2 * np.pi) - np.pi)
+    corners = np.nonzero(np.degrees(turn) > 20)[0]
+    assert len(corners) == 84
+    assert g["joints"] == corners.tolist()
+
+    # Equal turns take equal fans on every layer.
+    fans = np.diff(g["jointStart"])
+    by_turn = {}
+    for deg, f in zip(np.degrees(turn[corners]).round(), fans):
+        by_turn.setdefault(deg, set()).add(int(f))
+    assert all(len(v) == 1 for v in by_turn.values()), by_turn
+    assert fans.min() >= 5
+
+    # Closed: every edge is shared by exactly two triangles.
+    pos = np.asarray(g["positions"]).reshape(-1, 3)
+    idx = np.asarray(g["indices"]).reshape(-1, 3)
+    _, weld = np.unique(
+        np.round(pos / 1e-6).astype(np.int64), axis=0, return_inverse=True
+    )
+    tri = weld.ravel()[idx]
+    tri = tri[
+        (tri[:, 0] != tri[:, 1]) & (tri[:, 1] != tri[:, 2]) & (tri[:, 0] != tri[:, 2])
+    ]
+    edges = np.sort(
+        np.concatenate([tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [2, 0]]]), axis=1
+    )
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    assert (counts == 2).all(), np.bincount(counts)
+
+    # Inside a turn the incoming and the outgoing ring meet in the same three
+    # section vertices. The corner at the very end of the ribbon may not.
+    pinched = 0
+    for q, v in enumerate(g["joints"]):
+        out = g["jointVertBase"] + g["jointStart"][q] * 6
+        gap = np.linalg.norm(pos[v * 6 : v * 6 + 6] - pos[out : out + 6], axis=1)
+        pinched += int((gap < 1e-6).sum() >= 3)
+    assert pinched >= len(corners) - 1, pinched

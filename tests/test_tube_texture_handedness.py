@@ -92,7 +92,7 @@ def test_textured_tube_keeps_one_handedness_across_a_reversal(
                 const uv = new Float32Array(geo.totalVerts * 2), alt = new Float32Array(geo.totalVerts);
                 const mirror = tubeTexMirrorFlags(geo.localFrames, geo.tangents, n);
                 writeTubeUVs(uv, alt, arc, widths, heights, n, 6, N_CAP_RINGS, null, 0,
-                             geo.jointVerts, geo.jointVertBase, geo.jointRings, mirror);
+                             geo.jointVerts, geo.jointVertBase, geo.jointStart, geo.jointTurns, mirror);
                 return {uv: Array.from(uv), pos: Array.from(geo.positions), frames: Array.from(geo.localFrames),
                     tangents: Array.from(geo.tangents), n, mirror: Array.from(mirror)};`);
             return run({}, new Float32Array(spine.flat()), new Float32Array(widths), new Float32Array(heights),

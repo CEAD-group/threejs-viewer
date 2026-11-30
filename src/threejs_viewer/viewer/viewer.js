@@ -3476,34 +3476,36 @@ function writeAnalyticCapNormals(normalArr, capBaseVert, nCs, nCapRings, capAngl
 const TUBE_MITER_LIMIT = 2;
 
 // Round-join tolerance, as a fraction of the bead half-extent: a vertex whose
-// miter spike r·(1/cos(θ/2) − 1) exceeds it is beveled and gets a revolved
-// joint body (see buildTubeArrays). 0.015 keeps shared miter rings through
-// turns up to about 20° and draws each joint at 5 rings per quarter turn,
-// where the chord error of the body is the same 1.5%.
+// miter spike r·(1/cos(θ/2) − 1) exceeds it is joined by a fan of rings about
+// the vertex (see buildTubeArrays). 0.015 keeps shared miter rings through
+// turns up to about 20° and steps a fan by at most 20°, where its chord error
+// is the same 1.5%.
 const TUBE_JOIN_TOLERANCE = 0.015;
-// Joint bodies may add at most this fraction of the mitered strip's ring-pair
-// triangles per tube, so a noisy path whose every vertex turns sharply stays
-// near the strip's cost instead of the 11x that joining all of them costs.
-// Candidates are ranked by miter spike relative to the bead half-extent, so
-// the sharpest corners keep their joints. A tube always keeps at least
-// TUBE_JOIN_MIN_JOINTS joints, so the budget never starves a short path.
-const TUBE_JOIN_BUDGET = 0.15;
+// Fan ring pairs may add at most this fraction of the mitered strip's ring
+// pairs per tube, so a noisy path whose every vertex turns sharply costs at
+// most twice the strip. A print path with a right angle at every tenth point
+// needs about half of it. Past the budget the tolerance is raised for the
+// whole tube (markTubeJoins), so equal corners always get equal joins. A
+// tube is always allowed TUBE_JOIN_MIN_JOINTS half turns at the base
+// tolerance, so the budget never starves a short path.
+const TUBE_JOIN_BUDGET = 1;
 const TUBE_JOIN_MIN_JOINTS = 64;
+// Most ring pairs one fan may have (a half turn at a 1.5 % tolerance takes 10).
+const TUBE_JOIN_MAX_FAN = 32;
 
-// The revolved rings of a joint body are built this fraction smaller than
-// the ring they close, about the section's anchored centre (the base ring
-// itself is shared with the strip). The body's flat top and bottom are
-// otherwise coplanar with the strip's top and bottom faces over the whole
-// footprint and z-fight; with the inset the strip wins where it covers the
-// body and the body shows only where it extends past the strip, stepping in
-// by 0.4% of the half-extent, well under a pixel at any useful zoom. The
-// outgoing half of a joint is inset twice, so the two halves never tie where
-// they overlap each other either.
-const TUBE_JOIN_INSET = 0.004;
+// A ring vertex that lies inside another segment's prism of the same pass,
+// by more than this fraction of the half-extent, is folded: the strip has run
+// past the inside of a corner there (see trimTubeFolds). The margin keeps
+// touching passes and kept miters, both within 1.5 %, out of the test.
+const TUBE_TRIM_MARGIN = 0.02;
+// Arc length, in half-extents, over which a corner can fold the strip:
+// r·tan(θ/2) reaches 4 at a 152° turn. Sharper turns lay two passes side by
+// side and are left to the depth test, like any two passes.
+const TUBE_TRIM_REACH = 4;
 
-// Revolution rings per joint half (quarter turn) at which the chord error of
-// a joint body stays within the tolerance fraction. Shared with the Python
-// side only through the tolerance, so both ends agree by construction.
+// Fan steps per quarter turn at which the chord error of a round join stays
+// within the tolerance fraction. Shared with the Python side only through the
+// tolerance, so both ends agree by construction.
 /** @param {number} tolFrac */
 function tubeJoinRingCount(tolFrac) {
     if (!(tolFrac > 0) || tolFrac >= 1) return 1;
@@ -3511,16 +3513,14 @@ function tubeJoinRingCount(tolFrac) {
     return Math.max(1, Math.min(16, Math.ceil((Math.PI * 0.5) / step)));
 }
 
-// Flag the interior spine vertices whose miter spike exceeds the join
-// tolerance and return how many. `eps`, when given, is a per-vertex absolute
-// floor for the tolerance (the LOD epsilon). Endpoints, the two ends of a
-// break and vertices with a zero section never join; a zero-length segment
-// carries the previous direction, as computeMiterFrames does, so a
-// duplicated vertex attributes its turn to the next one. When more than
-// `maxJoints` vertices qualify, the ones with the largest spike relative to
-// their half-extent keep their flag (ties resolved in path order), so a
-// budget drops the gentlest corners first. Shared with the LOD worker via
-// toString() injection: keep it dependency-free.
+// Round joins per spine vertex: outRings[i] is the number of fan ring pairs
+// at vertex i, 0 where the shared miter ring stays. A vertex joins when its
+// miter spike exceeds the tolerance (floored per vertex by `eps`, the LOD
+// epsilon); its fan steps by the angle with that chord error. Endpoints,
+// break ends and zero sections never join. Fans that need more than
+// `maxPairs` raise the tolerance for the whole tube, so equal corners keep
+// equal joins. Returns the joint count. Injected into the LOD worker via
+// toString(): keep it dependency-free.
 /**
  * @param {Float32Array} spine
  * @param {Float32Array} widths
@@ -3529,16 +3529,19 @@ function tubeJoinRingCount(tolFrac) {
  * @param {Uint8Array | null} breakMask
  * @param {number} tolFrac
  * @param {Float32Array | null} eps
- * @param {number} maxJoints - joint limit, Infinity for none
- * @param {Uint8Array} outFlags
+ * @param {number} maxPairs - fan ring pair limit, Infinity for none
+ * @param {Uint8Array} outRings
  */
-function markTubeJoins(spine, widths, heights, nSpine, breakMask, tolFrac, eps, maxJoints, outFlags) {
-    let count = 0;
-    const score = maxJoints < Infinity ? new Float32Array(nSpine) : null;
+function markTubeJoins(spine, widths, heights, nSpine, breakMask, tolFrac, eps, maxPairs, outRings) {
+    // Per candidate vertex: turn angle, relative spike and relative tolerance floor.
+    const turn = new Float32Array(nSpine);
+    const spikes = new Float32Array(nSpine);
+    const floors = eps ? new Float32Array(nSpine) : null;
+    let candidates = 0;
     let pX = 0, pY = 0, pZ = 0;
     let haveIn = false;
     for (let i = 0; i < nSpine; i++) {
-        outFlags[i] = 0;
+        outRings[i] = 0;
         if (i === nSpine - 1) break;
         let dx = spine[(i + 1) * 3] - spine[i * 3];
         let dy = spine[(i + 1) * 3 + 1] - spine[i * 3 + 1];
@@ -3551,32 +3554,58 @@ function markTubeJoins(spine, widths, heights, nSpine, breakMask, tolFrac, eps, 
             if (w > 0 && h > 0) {
                 const r = Math.max(w, h) * 0.5;
                 const cosHalf = Math.sqrt(Math.max(0, (1 + pX * dx + pY * dy + pZ * dz) * 0.5));
-                const spike = cosHalf > 1e-6 ? r * (1 / cosHalf - 1) : Infinity;
-                let tol = tolFrac * r;
-                if (eps && eps[i] > tol) tol = eps[i];
-                if (spike > tol) {
-                    outFlags[i] = 1; count++;
-                    if (score) score[i] = spike / r;
+                const spike = cosHalf > 1e-6 ? 1 / cosHalf - 1 : Infinity;
+                const floor = eps ? eps[i] / r : 0;
+                if (spike > Math.max(tolFrac, floor)) {
+                    turn[i] = 2 * Math.acos(Math.min(1, cosHalf));
+                    spikes[i] = spike;
+                    if (floors) floors[i] = floor;
+                    candidates++;
                 }
             }
         }
         pX = dx; pY = dy; pZ = dz;
         haveIn = true;
     }
-    if (score && count > maxJoints) {
-        const flagged = new Float32Array(count);
-        let q = 0;
-        for (let i = 0; i < nSpine; i++) if (outFlags[i]) flagged[q++] = score[i];
-        flagged.sort();
-        const cut = flagged[count - maxJoints];
-        count = 0;
+    if (!candidates) return 0;
+    // Fans at tolerance `tol`: writes outRings, returns [joints, ring pairs].
+    /** @param {number} tol */
+    const assign = (tol) => {
+        let joints = 0, pairs = 0;
         for (let i = 0; i < nSpine; i++) {
-            if (!outFlags[i]) continue;
-            if (score[i] >= cut && count < maxJoints) count++;
-            else outFlags[i] = 0;
+            outRings[i] = 0;
+            if (!(spikes[i] > 0)) continue;
+            const t = floors && floors[i] > tol ? floors[i] : tol;
+            if (!(spikes[i] > t)) continue;
+            const step = 2 * Math.acos(1 - Math.min(t, 0.5));
+            const f = Math.max(1, Math.min(TUBE_JOIN_MAX_FAN, Math.ceil(turn[i] / step - 1e-6)));
+            outRings[i] = f; joints++; pairs += f;
+        }
+        return [joints, pairs];
+    };
+    let tol = tolFrac;
+    let [joints, pairs] = assign(tol);
+    while (pairs > maxPairs && tol < 0.5) {
+        tol = Math.min(0.5, tol * 1.5);
+        [joints, pairs] = assign(tol);
+    }
+    if (pairs > maxPairs) {
+        // One pair each on the sharpest corners; a tie at the cut drops whole.
+        const ranked = new Float32Array(joints);
+        let q = 0;
+        for (let i = 0; i < nSpine; i++) if (outRings[i]) ranked[q++] = spikes[i];
+        ranked.sort();
+        const keep = Math.max(0, Math.floor(maxPairs));
+        // Every corner gets one pair when they all fit, ties included.
+        const cut = keep >= joints ? -Infinity : ranked[joints - keep - 1];
+        joints = 0;
+        for (let i = 0; i < nSpine; i++) {
+            if (!outRings[i]) continue;
+            if (spikes[i] > cut && keep >= 1) { outRings[i] = 1; joints++; }
+            else outRings[i] = 0;
         }
     }
-    return count;
+    return joints;
 }
 
 // Deposition-order bias: ring i's cross-section is scaled up by
@@ -4030,13 +4059,14 @@ function tubeUVPeriod(arc, n, length) {
  * @param {number} nCapRings
  * @param {Uint8Array | null} breakMask
  * @param {number} period
- * @param {Uint32Array | null} jointVerts - spine indices carrying a round-join body
+ * @param {Uint32Array | null} jointVerts - spine indices carrying a round join
  * @param {number} jointVertBase - first joint vertex
- * @param {number} jointRings - revolution rings per joint half
+ * @param {Uint32Array | null} jointStart - rings before each joint (see buildTubeArrays)
+ * @param {Float32Array | null} jointTurns - per joint: turn angle, inside side
  * @param {Uint8Array | null} mirror - per-ring flags from tubeTexMirrorFlags, or null
  */
 function writeTubeUVs(uv, alt, arc, widths, heights, nSpine, nCs, nCapRings, breakMask, period,
-                      jointVerts, jointVertBase, jointRings, mirror) {
+                      jointVerts, jointVertBase, jointStart, jointTurns, mirror) {
     const texV = new Float32Array(nCs);
     const section = new Float32Array(nCs * 2);
     // v across ring i, mirrored where the ring's U runs against the
@@ -4075,24 +4105,26 @@ function writeTubeUVs(uv, alt, arc, widths, heights, nSpine, nCs, nCapRings, bre
             cap += nCs;
         }
     }
-    if (jointVerts && jointVerts.length) {
-        // The outgoing ring repeats the joined vertex's ring uv; the two
-        // bodies continue u by each vertex's sweep along +T then -T, like
-        // the caps, from the vertex's arc length.
-        let base = jointVertBase;
+    if (jointVerts && jointVerts.length && jointStart && jointTurns) {
+        // The outgoing ring repeats the joined vertex's ring uv. A fan ring
+        // continues u by the arc each vertex has swept, up to the fan's
+        // middle ring and back, so the image keeps its scale round the
+        // outside of the corner and meets both prisms at the vertex's arc
+        // length.
         for (let q = 0; q < jointVerts.length; q++) {
             const i = jointVerts[q];
-            sampleChamferedRect(section, widths[i], heights[i]);
+            const base = jointVertBase + jointStart[q] * nCs;
+            const F = jointStart[q + 1] - jointStart[q];
+            const turn = jointTurns[q * 2], side = jointTurns[q * 2 + 1];
             ringTexV(i);
             writeTubeRingUVs(uv, alt, base, nCs, texV, arc[i], null, 0, period);
-            base += nCs;
-            for (let e = 0; e < 2; e++) {
-                const tSign = e === 0 ? 1 : -1;
-                for (let k = 0; k < jointRings; k++) {
-                    const sinT = Math.sin(((k + 1) / jointRings) * (Math.PI * 0.5)) * tSign;
-                    writeTubeRingUVs(uv, alt, base, nCs, texV, arc[i], section, sinT, period);
-                    base += nCs;
-                }
+            if (F < 2) continue;
+            sampleChamferedRect(section, widths[i], heights[i]);
+            for (let k = 0; k < nCs; k++) if (section[k * 2] * side > 0) section[k * 2] = 0;
+            const top = Math.ceil(F / 2);
+            for (let k = 1; k < F; k++) {
+                const a = k <= top ? k / F : (top / F) * (F - k) / (F - top);
+                writeTubeRingUVs(uv, alt, base + k * nCs, nCs, texV, arc[i], section, a * turn, period);
             }
         }
     }
@@ -5006,10 +5038,10 @@ function fillRGBBlock(colors, floatBase, count, r, g, b) {
  * @param {Uint8Array | null} breakMask
  * @param {Uint32Array | null} jointVerts
  * @param {number} jointVertBase
- * @param {number} jointRings
+ * @param {Uint32Array | null} jointStart - rings before each joint (see buildTubeArrays)
  */
 function writeTubeAuxColors(colors, ringColors, nSpine, nCs, nCapRings, breakMask,
-                            jointVerts, jointVertBase, jointRings) {
+                            jointVerts, jointVertBase, jointStart) {
     const capVerts = nCapRings * nCs;
     const startCapBase = nSpine * nCs;
     const endCapBase = startCapBase + capVerts;
@@ -5026,11 +5058,10 @@ function writeTubeAuxColors(colors, ringColors, nSpine, nCs, nCapRings, breakMas
             v += nCs;
         }
     }
-    if (jointVerts) {
-        const per = (1 + 2 * jointRings) * nCs;
+    if (jointVerts && jointStart) {
         for (let q = 0; q < jointVerts.length; q++) {
             const i = jointVerts[q];
-            fillRGBBlock(colors, (jointVertBase + q * per) * 3, per,
+            fillRGBBlock(colors, (jointVertBase + jointStart[q] * nCs) * 3, (jointStart[q + 1] - jointStart[q]) * nCs,
                          ringColors[i * 3], ringColors[i * 3 + 1], ringColors[i * 3 + 2]);
         }
     }
@@ -5068,7 +5099,9 @@ const N_CS = ${N_CROSS_SECTION};
 const N_CROSS_SECTION = N_CS;
 const N_CAP_RINGS = 8;
 const TUBE_MITER_LIMIT = ${TUBE_MITER_LIMIT};
-const TUBE_JOIN_INSET = ${TUBE_JOIN_INSET};
+const TUBE_JOIN_MAX_FAN = ${TUBE_JOIN_MAX_FAN};
+const TUBE_TRIM_MARGIN = ${TUBE_TRIM_MARGIN};
+const TUBE_TRIM_REACH = ${TUBE_TRIM_REACH};
 const TUBE_JOIN_BUDGET = ${TUBE_JOIN_BUDGET};
 const TUBE_JOIN_MIN_JOINTS = ${TUBE_JOIN_MIN_JOINTS};
 const TUBE_STRAND_COLLAPSE_WIN = ${TUBE_STRAND_COLLAPSE_WIN};
@@ -5193,6 +5226,8 @@ ${writeTubeAuxColors.toString()}
 ${writeAnalyticCapNormals.toString()}
 
 ${markTubeJoins.toString()}
+
+${trimTubeFolds.toString()}
 
 ${buildTubeArrays.toString()}
 
@@ -5501,7 +5536,7 @@ self.onmessage = function(e) {
         uvPeriod = tubeUVPeriod(redArc, nRed, tube.texLength);
         texMirror = tubeTexMirrorFlags(geo.localFrames, geo.tangents, nRed);
         writeTubeUVs(uv, uvAlt, redArc, redWidths, redHeights, nRed, N_CS, N_CAP_RINGS, redBreakMask, uvPeriod,
-                     geo.jointVerts, geo.jointVertBase, geo.jointRings, texMirror);
+                     geo.jointVerts, geo.jointVertBase, geo.jointStart, geo.jointTurns, texMirror);
     }
 
     // Strand-collapse pass on the reduced spine. The reduced mesh sees
@@ -5521,7 +5556,7 @@ self.onmessage = function(e) {
 
     // Transfer ownership of large buffers
     const transfer = [geo.positions.buffer, geo.normals.buffer, geo.indices.buffer, geo.localFrames.buffer,
-                      geo.miters.buffer, geo.tangents.buffer, geo.jointVerts.buffer, geo.jointFrames.buffer,
+                      geo.miters.buffer, geo.tangents.buffer, geo.jointVerts.buffer, geo.jointStart.buffer, geo.jointFrames.buffer,
                       geo.endCapPattern.buffer, keptRaw.buffer, redSpine.buffer, redWidths.buffer, redHeights.buffer];
     if (geo.colors) transfer.push(geo.colors.buffer);
     if (redColors) transfer.push(redColors.buffer);
@@ -5541,7 +5576,7 @@ self.onmessage = function(e) {
         capIndicesPerCap: geo.capIndicesPerCap, endCapBase: geo.endCapBase,
         totalIndexCount: geo.totalIndexCount, breakMask: redBreakMask,
         jointVerts: geo.jointVerts, jointVertBase: geo.jointVertBase,
-        jointRings: geo.jointRings, jointIndexCount: geo.jointIndexCount, jointFrames: geo.jointFrames,
+        jointStart: geo.jointStart, jointFrames: geo.jointFrames,
         nSpine: geo.nSpine, is32bit: geo.is32bit,
         keptIndices: keptRaw.subarray(0, nRed),
         reducedSpine: redSpine, reducedWidths: redWidths, reducedHeights: redHeights,
@@ -5681,6 +5716,562 @@ function distanceWeightedRDP(spine, widths, heights, ringColors, boundingRadius,
     return { indices, minDist, maxDist };
 }
 
+// Trim the folds of a round-join strip, in place. A ring closer to a corner
+// than r·tan(θ/2) runs past the inner miter line into the next leg, so two
+// flat faces share a plane and z-fight. A ring vertex inside another piece of
+// its pass (a segment prism or a joint's revolved body, within
+// TUBE_TRIM_REACH) is folded; each folded run moves to where the strip's own
+// edge enters that piece. A run that closes no local loop (overlapping
+// parallel passes) is left alone. Works in the plane perpendicular to `up`.
+// Injected into the LOD worker via toString(): keep it dependency-free.
+/**
+ * @param {Float32Array} positions
+ * @param {Float32Array} spine
+ * @param {Float32Array} widths
+ * @param {Float32Array} heights
+ * @param {number} nSpine
+ * @param {number} nCs
+ * @param {Uint8Array | null} breakMask
+ * @param {Uint32Array} jointVerts
+ * @param {Uint32Array} jointStart
+ * @param {number} jointVertBase
+ * @param {number} upX @param {number} upY @param {number} upZ
+ * @returns {number} vertices moved
+ */
+function trimTubeFolds(positions, spine, widths, heights, nSpine, nCs, breakMask,
+                       jointVerts, jointStart, jointVertBase, upX, upY, upZ) {
+    const fx = Math.abs(upX) < 0.9 ? 1 : 0, fy = 1 - fx;
+    const fd = fx * upX + fy * upY;
+    let e1x = fx - fd * upX, e1y = fy - fd * upY, e1z = -fd * upZ;
+    const e1l = Math.hypot(e1x, e1y, e1z);
+    e1x /= e1l; e1y /= e1l; e1z /= e1l;
+    const e2x = upY * e1z - upZ * e1y, e2y = upZ * e1x - upX * e1z, e2z = upX * e1y - upY * e1x;
+
+    // Stations in the plane: position, height, arc length, reach, and each
+    // section vertex's distance from the axis.
+    const px = new Float64Array(nSpine), py = new Float64Array(nSpine), ph = new Float64Array(nSpine);
+    const arc = new Float64Array(nSpine), reach = new Float32Array(nSpine);
+    const rho = new Float32Array(nSpine * nCs);
+    const section = new Float32Array(nCs * 2);
+    for (let i = 0; i < nSpine; i++) {
+        const x = spine[i * 3], y = spine[i * 3 + 1], z = spine[i * 3 + 2];
+        px[i] = x * e1x + y * e1y + z * e1z;
+        py[i] = x * e2x + y * e2y + z * e2z;
+        ph[i] = x * upX + y * upY + z * upZ;
+        if (i) arc[i] = arc[i - 1] + Math.hypot(px[i] - px[i - 1], py[i] - py[i - 1]);
+        if (i && widths[i] === widths[i - 1] && heights[i] === heights[i - 1]) {
+            for (let j = 0; j < nCs; j++) rho[i * nCs + j] = rho[(i - 1) * nCs + j];
+            reach[i] = reach[i - 1];
+            continue;
+        }
+        sampleChamferedRect(section, widths[i], heights[i]);
+        let r = 0;
+        for (let j = 0; j < nCs; j++) {
+            const a = Math.abs(section[j * 2]);
+            rho[i * nCs + j] = a;
+            if (a > r) r = a;
+        }
+        reach[i] = TUBE_TRIM_REACH * r;
+    }
+    const isJoint = new Uint8Array(nSpine);
+    for (let q = 0; q < jointVerts.length; q++) isJoint[jointVerts[q]] = 1;
+    // Segments: unit direction and length in the plane (0 = no prism), and
+    // the path's accumulated turning for the gate below.
+    const nSeg = nSpine - 1;
+    const sdx = new Float64Array(nSeg), sdy = new Float64Array(nSeg), slen = new Float64Array(nSeg);
+    const turned = new Float64Array(nSpine + 1);
+    let pdx = 0, pdy = 0, have = false;
+    for (let k = 0; k < nSeg; k++) {
+        const dx = px[k + 1] - px[k], dy = py[k + 1] - py[k];
+        const len = Math.hypot(dx, dy);
+        turned[k + 1] = turned[k];
+        if (!(len > 1e-12)) continue;
+        sdx[k] = dx / len; sdy[k] = dy / len;
+        if (!(breakMask && breakMask[k + 1])) slen[k] = len;
+        const cross = pdx * sdy[k] - pdy * sdx[k], dot = pdx * sdx[k] + pdy * sdy[k];
+        if (have && !(cross === 0 && dot > 0)) turned[k + 1] += Math.abs(Math.atan2(cross, dot));
+        pdx = sdx[k]; pdy = sdy[k]; have = true;
+    }
+    turned[nSpine] = turned[nSeg];
+    // Normals of each prism's two end planes: the bisector where the vertex
+    // keeps its miter ring, so neighbouring prisms tile the plane; square at
+    // a joint, a break and the path's ends.
+    const sax = new Float64Array(sdx), say = new Float64Array(sdy);
+    const sbx = new Float64Array(sdx), sby = new Float64Array(sdy);
+    // How far a slanted end plane lets the prism run past its end, per unit
+    // of half-extent (at least 1, which also covers a joint's body).
+    const overA = new Float32Array(nSeg).fill(1), overB = new Float32Array(nSeg).fill(1);
+    /** @param {number} c cosine between the end plane's normal and the segment */
+    const slant = (c) => Math.max(1, Math.sqrt(Math.max(0, 1 - c * c)) / Math.max(c, 1e-3));
+    for (let k = 0; k < nSeg; k++) {
+        if (!(slen[k] > 0)) continue;
+        if (k > 0 && slen[k - 1] > 0 && !isJoint[k]) {
+            const bx = sdx[k - 1] + sdx[k], by = sdy[k - 1] + sdy[k], bl = Math.hypot(bx, by);
+            if (bl > 1e-6) { sax[k] = bx / bl; say[k] = by / bl; overA[k] = slant(sax[k] * sdx[k] + say[k] * sdy[k]); }
+        }
+        if (k < nSeg - 1 && slen[k + 1] > 0 && !isJoint[k + 1]) {
+            const bx = sdx[k] + sdx[k + 1], by = sdy[k] + sdy[k + 1], bl = Math.hypot(bx, by);
+            if (bl > 1e-6) { sbx[k] = bx / bl; sby[k] = by / bl; overB[k] = slant(sbx[k] * sdx[k] + sby[k] * sdy[k]); }
+        }
+    }
+    // A prism holds a ring vertex only if the path has turned by TURN_MIN
+    // between the ring's own segment and it (the margin is 1 - cos of that).
+    // aheadFrom[i]: the first segment that far round from segment i;
+    // behindTo[i]: the last segment that far round before segment i - 1.
+    const TURN_MIN = 0.2;
+    const aheadFrom = new Int32Array(nSpine), behindTo = new Int32Array(nSpine);
+    for (let i = 0, k = 0; i < nSpine; i++) {
+        if (k < i + 1) k = i + 1;
+        while (k < nSeg && turned[k + 1] - turned[Math.min(i + 1, nSpine)] < TURN_MIN) k++;
+        aheadFrom[i] = k;
+    }
+    for (let i = nSpine - 1, k = nSeg - 1; i >= 0; i--) {
+        if (k > i - 2) k = i - 2;
+        while (k >= 0 && turned[i] - turned[k + 1] < TURN_MIN) k--;
+        behindTo[i] = k;
+    }
+
+    // Rings in path order: vertex base, station, and role (0 strip ring,
+    // 1 a joint's incoming ring, 2 fan ring, 3 outgoing ring).
+    const nSeq = nSpine + jointStart[jointVerts.length];
+    const seqBase = new Uint32Array(nSeq), seqStation = new Uint32Array(nSeq), seqRole = new Uint8Array(nSeq);
+    for (let i = 0, r = 0, q = 0; i < nSpine; i++) {
+        const joint = q < jointVerts.length && jointVerts[q] === i;
+        seqBase[r] = i * nCs; seqStation[r] = i; seqRole[r] = joint ? 1 : 0; r++;
+        if (!joint) continue;
+        const base = jointVertBase + jointStart[q] * nCs;
+        const F = jointStart[q + 1] - jointStart[q];
+        for (let k = 1; k < F; k++) { seqBase[r] = base + k * nCs; seqStation[r] = i; seqRole[r] = 2; r++; }
+        seqBase[r] = base; seqStation[r] = i; seqRole[r] = 3; r++;
+        q++;
+    }
+
+    // Per ring: the prisms behind and ahead that can hold it. A ring folds
+    // only within reach of the turn, and then projects onto the next leg no
+    // further past the turn than its own distance from it plus a half-extent.
+    const behind0 = new Int32Array(nSeq), behind1 = new Int32Array(nSeq).fill(-1);
+    const ahead0 = new Int32Array(nSeq), ahead1 = new Int32Array(nSeq).fill(-1);
+    // Those ranges cut down to the prisms the ring's own vertices can touch
+    // (even r behind, odd r ahead).
+    const near0 = new Int32Array(nSeq * 2), near1 = new Int32Array(nSeq * 2).fill(-1);
+    const ringOff = new Float64Array(nCs * 2);
+    // Rings that can be folded at all: the ones with a prism in reach and every fan ring.
+    const maybe = new Uint8Array(nSeq);
+    for (let r = 0; r < nSeq; r++) if (seqRole[r] === 2) maybe[r] = 1;
+    // A ring folds only against prisms of its own connected run: first and
+    // last segment of the run each station belongs to.
+    const runFirst = new Int32Array(nSpine), runLast = new Int32Array(nSpine);
+    for (let i = 0, f = 0; i < nSpine; i++) {
+        if (i && breakMask && breakMask[i]) f = i;
+        runFirst[i] = f;
+    }
+    for (let i = nSpine - 1, l = nSeg - 1; i >= 0; i--) {
+        if (i < nSpine - 1 && breakMask && breakMask[i + 1]) l = i - 1;
+        runLast[i] = l;
+    }
+    let anyActive = false;
+    for (let r = 0; r < nSeq; r++) {
+        const st = seqStation[r], role = seqRole[r], w = reach[st];
+        const kMin = runFirst[st], kMax = runLast[st];
+        if (!(w > 0)) continue;
+        const pad = (1.25 / TUBE_TRIM_REACH) * w;
+        // A joint's own turn already separates its two prisms.
+        let k = role === 1 || role === 2 ? st : aheadFrom[st];
+        if (k <= kMax && arc[k] - arc[st] <= w) {
+            const lim = 2 * arc[k] - arc[st] + pad;
+            let e = k;
+            while (e + 1 <= kMax && arc[e + 1] <= lim) e++;
+            ahead0[r] = k; ahead1[r] = e; anyActive = true;
+        }
+        k = role >= 2 ? st - 1 : behindTo[st];
+        if (k >= kMin && arc[st] - arc[k + 1] <= w) {
+            const lim = 2 * arc[k + 1] - arc[st] - pad;
+            let e = k;
+            while (e > kMin && arc[e] >= lim) e--;
+            behind0[r] = e; behind1[r] = k; anyActive = true;
+        }
+        if (behind1[r] < 0 && ahead1[r] < 0) continue;
+        // The ring's vertices relative to its station, and the farthest one.
+        const cx = px[st], cy = py[st];
+        let ext = 0;
+        for (let j = 0; j < nCs; j++) {
+            const o = (seqBase[r] + j) * 3, x = positions[o], y = positions[o + 1], z = positions[o + 2];
+            const dx = x * e1x + y * e1y + z * e1z - cx, dy = x * e2x + y * e2y + z * e2z - cy;
+            ringOff[j * 2] = dx; ringOff[j * 2 + 1] = dy;
+            if (dx * dx + dy * dy > ext) ext = dx * dx + dy * dy;
+        }
+        ext = Math.sqrt(ext);
+        for (let side = 0; side < 2; side++) {
+            const k0 = side ? ahead0[r] : behind0[r], k1 = side ? ahead1[r] : behind1[r];
+            let n0 = 0, n1 = -1;
+            for (let c = k0; c <= k1; c++) {
+                const half = Math.max(reach[c], reach[c + 1]) / TUBE_TRIM_REACH;
+                const rx = cx - px[c], ry = cy - py[c];
+                const along = rx * sdx[c] + ry * sdy[c];
+                const len = slen[c] > 0 ? slen[c] : Math.hypot(px[c + 1] - px[c], py[c + 1] - py[c]);
+                const lat = rx * sdy[c] - ry * sdx[c];
+                if (Math.abs(lat) >= half + ext
+                    || along <= -half * overA[c] - ext || along >= len + half * overB[c] + ext) continue;
+                // A gentle curve passes that test all along, but none of its
+                // ring vertices is between this prism's end planes.
+                const bx = cx - px[c + 1], by = cy - py[c + 1], body = isJoint[c + 1] ? half * half : -1;
+                let any = false;
+                for (let j = 0; j < nCs && !any; j++) {
+                    const ox = ringOff[j * 2], oy = ringOff[j * 2 + 1];
+                    const ex = bx + ox, ey = by + oy;
+                    any = (Math.abs(lat + ox * sdy[c] - oy * sdx[c]) < half
+                        && (rx + ox) * sax[c] + (ry + oy) * say[c] > 0 && ex * sbx[c] + ey * sby[c] < 0)
+                        || ex * ex + ey * ey < body;
+                }
+                if (!any) continue;
+                if (n1 < 0) n0 = c;
+                n1 = c;
+            }
+            near0[r * 2 + side] = n0; near1[r * 2 + side] = n1;
+            if (n1 >= 0) maybe[r] = 1;
+        }
+    }
+    if (!anyActive) return 0;
+    // First and last prism to search around ring r.
+    /** @param {number} r */
+    const ringLo = (r) => behind1[r] >= 0 ? behind0[r] : ahead1[r] >= 0 ? ahead0[r] : Math.min(seqStation[r], nSeg - 1);
+    /** @param {number} r */
+    const ringHi = (r) => ahead1[r] >= 0 ? ahead1[r] : behind1[r] >= 0 ? behind1[r] : Math.min(seqStation[r], nSeg - 1);
+
+    // The piece that holds point (qx, qy) deepest for section vertex j among
+    // prisms [k0, k1] and their end joints' bodies: a segment index,
+    // nSeg + station for a body, or -1. skipA/skipB (prisms) and discA/discB
+    // (joints) are the point's own pieces; `margin` shrinks every piece.
+    // `open` lets the first and last prism run on past the range.
+    /**
+     * @param {number} qx @param {number} qy @param {number} j @param {number} st
+     * @param {number} skipA @param {number} skipB @param {number} discA @param {number} discB
+     * @param {number} k0 @param {number} k1 @param {number} margin @param {boolean} open
+     */
+    const holder = (qx, qy, j, st, skipA, skipB, discA, discB, k0, k1, margin, open) => {
+        const hq = ph[st], hMax = 0.5 * heights[st], scale = 1 - margin;
+        const openLo = open && k0 > 0 && slen[k0 - 1] > 0 ? k0 : -1;
+        const openHi = open && k1 < nSeg - 1 && slen[k1 + 1] > 0 ? k1 : -1;
+        let best = -1, bestDepth = 0;
+        for (let k = k0; k <= k1; k++) {
+            const len = slen[k];
+            if (len > 0 && k !== skipA && k !== skipB) {
+                const rx = qx - px[k], ry = qy - py[k];
+                if ((k === openLo || rx * sax[k] + ry * say[k] > 0)
+                    && (k === openHi || (qx - px[k + 1]) * sbx[k] + (qy - py[k + 1]) * sby[k] < 0)) {
+                    let f = (rx * sdx[k] + ry * sdy[k]) / len;
+                    f = f < 0 ? 0 : f > 1 ? 1 : f;
+                    const r0 = rho[k * nCs + j];
+                    const depth = (r0 + (rho[(k + 1) * nCs + j] - r0) * f) * scale - Math.abs(rx * sdy[k] - ry * sdx[k]);
+                    if (depth > bestDepth && Math.abs(ph[k] + (ph[k + 1] - ph[k]) * f - hq) <= hMax) {
+                        best = k; bestDepth = depth;
+                    }
+                }
+            }
+            const v = k + 1;
+            if (isJoint[v] && v !== discA && v !== discB) {
+                const depth = rho[v * nCs + j] * scale - Math.hypot(qx - px[v], qy - py[v]);
+                if (depth > bestDepth && Math.abs(ph[v] - hq) <= hMax) { best = nSeg + v; bestDepth = depth; }
+            }
+        }
+        return best;
+    };
+    /** @param {Float32Array | Float64Array} a @param {number} o */
+    const planeX = (a, o) => a[o] * e1x + a[o + 1] * e1y + a[o + 2] * e1z;
+    /** @param {Float32Array | Float64Array} a @param {number} o */
+    const planeY = (a, o) => a[o] * e2x + a[o + 1] * e2y + a[o + 2] * e2z;
+    // Whether vertex j of ring r is folded; heldBy is then the piece that
+    // holds it (as holder numbers them), -2 for a fan's pivot.
+    let heldBy = -1;
+    /** @param {number} r @param {number} j */
+    const folded = (r, j) => {
+        const b1 = near1[r * 2], a1 = near1[r * 2 + 1];
+        const st = seqStation[r];
+        if (b1 < 0 && a1 < 0 && seqRole[r] !== 2) return false;
+        const rj = rho[st * nCs + j];
+        if (!(rj > 0)) return false;
+        const o = (seqBase[r] + j) * 3;
+        const qx = planeX(positions, o), qy = planeY(positions, o);
+        // A fan's pivot vertex sits on the axis, inside both of its prisms.
+        heldBy = -2;
+        if (seqRole[r] === 2 && Math.hypot(qx - px[st], qy - py[st]) < 0.5 * rj) return true;
+        heldBy = b1 >= 0 ? holder(qx, qy, j, st, -1, -1, st, st, near0[r * 2], b1, TUBE_TRIM_MARGIN, false) : -1;
+        if (heldBy < 0 && a1 >= 0) heldBy = holder(qx, qy, j, st, -1, -1, st, st, near0[r * 2 + 1], a1, TUBE_TRIM_MARGIN, false);
+        return heldBy >= 0;
+    };
+    // The segment a strip edge between two consecutive rings runs along, -1
+    // within a fan.
+    /** @param {number} r0 @param {number} r1 */
+    const edgeSegment = (r0, r1) => seqStation[r0] === seqStation[r1] ? -1 : Math.min(seqStation[r0], seqStation[r1]);
+    // The stretch of the edge from (ax, ay) to (bx, by) inside prism k for
+    // section vertex j, at height hq: edge parameters in spanIn and spanOut,
+    // false when there is none. openA and openB drop the prism's end planes.
+    let spanIn = 0, spanOut = 0;
+    /**
+     * @param {number} k @param {number} ax @param {number} ay @param {number} bx @param {number} by
+     * @param {number} j @param {number} scale @param {number} hq @param {number} hMax
+     * @param {boolean} openA @param {boolean} openB
+     */
+    const prismSpan = (k, ax, ay, bx, by, j, scale, hq, hMax, openA, openB) => {
+        const len = slen[k];
+        const rax = ax - px[k], ray = ay - py[k], rbx = bx - px[k], rby = by - py[k];
+        const fa = (rax * sdx[k] + ray * sdy[k]) / len, fb = (rbx * sdx[k] + rby * sdy[k]) / len;
+        const r0 = rho[k * nCs + j], dr = rho[(k + 1) * nCs + j] - r0;
+        const la = rax * sdy[k] - ray * sdx[k], lb = rbx * sdy[k] - rby * sdx[k];
+        const ra = (r0 + dr * fa) * scale, rb = (r0 + dr * fb) * scale;
+        // Four linear bounds, each positive inside: the end planes, the sides.
+        let tIn = 0, tOut = 1;
+        for (let c = 0; c < 4; c++) {
+            let g0, g1;
+            if (c === 0) {
+                if (openA) continue;
+                g0 = rax * sax[k] + ray * say[k]; g1 = rbx * sax[k] + rby * say[k];
+            } else if (c === 1) {
+                if (openB) continue;
+                g0 = -((ax - px[k + 1]) * sbx[k] + (ay - py[k + 1]) * sby[k]);
+                g1 = -((bx - px[k + 1]) * sbx[k] + (by - py[k + 1]) * sby[k]);
+            } else if (c === 2) { g0 = ra - la; g1 = rb - lb; } else { g0 = ra + la; g1 = rb + lb; }
+            if (g0 <= 0 && g1 <= 0) return false;
+            if (g0 <= 0) { const t = g0 / (g0 - g1); if (t > tIn) tIn = t; }
+            else if (g1 <= 0) { const t = g0 / (g0 - g1); if (t < tOut) tOut = t; }
+            if (tIn >= tOut) return false;
+        }
+        let f = fa + (fb - fa) * tIn;
+        f = f < 0 ? 0 : f > 1 ? 1 : f;
+        if (Math.abs(ph[k] + (ph[k + 1] - ph[k]) * f - hq) > hMax) return false;
+        spanIn = tIn; spanOut = tOut;
+        return true;
+    };
+    // The same for the revolved body of the joint at station v.
+    /**
+     * @param {number} v @param {number} ax @param {number} ay @param {number} bx @param {number} by
+     * @param {number} j @param {number} scale
+     */
+    const bodySpan = (v, ax, ay, bx, by, j, scale) => {
+        const r = rho[v * nCs + j] * scale;
+        const cx = ax - px[v], cy = ay - py[v], dx = bx - ax, dy = by - ay;
+        const qa = dx * dx + dy * dy, qb = cx * dx + cy * dy, qc = cx * cx + cy * cy - r * r;
+        const disc = qb * qb - qa * qc;
+        if (!(qa > 0)) { spanIn = 0; spanOut = 1; return qc < 0; }
+        if (!(disc > 0)) return false;
+        const root = Math.sqrt(disc);
+        spanIn = Math.max(0, (-qb - root) / qa); spanOut = Math.min(1, (-qb + root) / qa);
+        return spanIn < spanOut;
+    };
+    // Where the edge from (ax, ay) to (bx, by) first enters a piece of
+    // [k0, k1]: the edge parameter in clipT and the piece in clipK (as holder
+    // numbers them), -1 when it enters none, parameter 0 when it starts
+    // inside one. The first and last prism are open-ended as in holder.
+    // `only` restricts the search to one piece.
+    let clipT = 0, clipK = -1;
+    /**
+     * @param {number} ax @param {number} ay @param {number} bx @param {number} by
+     * @param {number} j @param {number} st @param {number} own @param {number} discA @param {number} discB
+     * @param {number} k0 @param {number} k1 @param {number} margin @param {number} only
+     */
+    const clip = (ax, ay, bx, by, j, st, own, discA, discB, k0, k1, margin, only) => {
+        const hq = ph[st], hMax = 0.5 * heights[st], scale = 1 - margin;
+        const openLo = k0 > 0 && slen[k0 - 1] > 0 ? k0 : -1;
+        const openHi = k1 < nSeg - 1 && slen[k1 + 1] > 0 ? k1 : -1;
+        clipT = 2; clipK = -1;
+        for (let k = k0; k <= k1; k++) {
+            if (slen[k] > 0 && k !== own && (only < 0 || only === k)
+                && prismSpan(k, ax, ay, bx, by, j, scale, hq, hMax, k === openLo, k === openHi) && spanIn < clipT) {
+                clipT = spanIn; clipK = k;
+            }
+            const v = k + 1;
+            if (isJoint[v] && v !== discA && v !== discB && (only < 0 || only === nSeg + v)
+                && Math.abs(ph[v] - hq) <= hMax && bodySpan(v, ax, ay, bx, by, j, scale) && spanIn < clipT) {
+                clipT = spanIn; clipK = nSeg + v;
+            }
+        }
+        return clipK;
+    };
+    // Where the strip edge from the valid point at S[so] to folded vertex j
+    // of ring rf enters a piece of [k0, k1]: the edge parameter, or -1 when
+    // the valid end is itself inside one (the fold is not local). `own` is
+    // the segment the edge runs along.
+    /**
+     * @param {Float64Array} S @param {number} so @param {number} rf @param {number} j
+     * @param {number} own @param {number} k0 @param {number} k1
+     */
+    const entry = (S, so, rf, j, own, k0, k1) => {
+        const o = (seqBase[rf] + j) * 3, st = seqStation[rf];
+        const ax = planeX(S, so), ay = planeY(S, so), bx = planeX(positions, o), by = planeY(positions, o);
+        const dA = own >= 0 ? own : st, dB = own >= 0 ? own + 1 : st;
+        const k = clip(ax, ay, bx, by, j, st, own, dA, dB, k0, k1, TUBE_TRIM_MARGIN, -1);
+        if (k < 0 || !(clipT > 0)) return -1;
+        // The margin put the crossing a little inside the piece: take the
+        // crossing of the piece's own face.
+        const tm = clipT;
+        return clip(ax, ay, bx, by, j, st, own, dA, dB, k0, k1, 0, k) >= 0 && clipT > 0 && clipT <= tm ? clipT : tm;
+    };
+
+    // Section vertices that share their distance from the axis and their
+    // side move together (top and bottom of a flat face), when one pairing
+    // holds for every station.
+    let wide = true, tall = true;
+    for (let i = 0; i < nSpine; i++) {
+        if (!(widths[i] > 0 && heights[i] > 0)) continue;
+        if (widths[i] >= heights[i]) tall = false; else wide = false;
+    }
+    /** @type {number[][]} */
+    const groups = [];
+    if (nCs === 6 && wide) groups.push([0], [1, 5], [2, 4], [3]);
+    else if (nCs === 6 && tall) groups.push([0, 1], [3, 4]);
+    else for (let j = 0; j < nCs; j++) groups.push([j]);
+
+    let moved = 0;
+    // The valid points before and after the current run, per section vertex.
+    const SA = new Float64Array(nCs * 3), SB = new Float64Array(nCs * 3);
+    const A = new Float64Array(3), B = new Float64Array(3);
+    // Move the folded run [a, b] of a vertex group. SA holds the valid point
+    // before it on the edge along segment ownA, SB the one after it. An end
+    // on an end of the path or on a break has no such point (hasA, hasB):
+    // the run then takes the entry point of its other end.
+    /**
+     * @param {number[]} group @param {number} a @param {number} b
+     * @param {boolean} hasA @param {number} ownA @param {boolean} hasB @param {number} ownB
+     */
+    const trimRun = (group, a, b, hasA, ownA, hasB, ownB) => {
+        if (!hasA && !hasB) return;
+        const j = group[0];
+        const k0 = Math.min(ringLo(a), ringLo(b)), k1 = Math.max(ringHi(a), ringHi(b));
+        const ta = hasA ? entry(SA, j * 3, a, j, ownA, k0, k1) : 0;
+        const tb = hasB && ta >= 0 ? entry(SB, j * 3, b, j, ownB, k0, k1) : 0;
+        if (ta < 0 || tb < 0) return;
+        const oa = (seqBase[a] + j) * 3, ob = (seqBase[b] + j) * 3;
+        for (let c = 0; c < 3; c++) {
+            A[c] = SA[j * 3 + c] + (positions[oa + c] - SA[j * 3 + c]) * ta;
+            B[c] = SB[j * 3 + c] + (positions[ob + c] - SB[j * 3 + c]) * tb;
+        }
+        if (!hasA) A.set(B);
+        if (!hasB) B.set(A);
+        const ax = planeX(A, 0), ay = planeY(A, 0), bx = planeX(B, 0), by = planeY(B, 0);
+        const rj = Math.max(rho[seqStation[a] * nCs + j], rho[seqStation[b] * nCs + j]);
+        const one = Math.hypot(bx - ax, by - ay) <= 0.05 * rj;
+        if (!one) {
+            // Two entry points: the run becomes the straight piece between
+            // them, which must itself lie on the surface.
+            const st = seqStation[a];
+            for (let q = 1; q < 4; q++) {
+                const x = ax + (bx - ax) * q * 0.25, y = ay + (by - ay) * q * 0.25;
+                if (holder(x, y, j, st, -1, -1, -1, -1, k0, k1, 0.05, true) >= 0) return;
+                if (holder(x, y, j, st, -1, -1, -1, -1, k0, k1, -0.05, true) < 0) return;
+            }
+        }
+        // Which rings go to the second entry point: from the first one whose
+        // vertex is nearer to it.
+        let split = b + 1;
+        if (!one) {
+            for (let q = a; q <= b && split > b; q++) {
+                const o = (seqBase[q] + j) * 3;
+                const x = planeX(positions, o), y = planeY(positions, o);
+                if (Math.hypot(x - bx, y - by) < Math.hypot(x - ax, y - ay)) split = q;
+            }
+        }
+        for (const m of group) {
+            const ma = (seqBase[a] + m) * 3, mb = (seqBase[b] + m) * 3;
+            for (let c = 0; c < 3; c++) {
+                A[c] = hasA ? SA[m * 3 + c] + (positions[ma + c] - SA[m * 3 + c]) * ta : 0;
+                B[c] = hasB ? SB[m * 3 + c] + (positions[mb + c] - SB[m * 3 + c]) * tb : 0;
+            }
+            if (!hasA) A.set(B);
+            if (!hasB) B.set(A);
+            if (one) for (let c = 0; c < 3; c++) A[c] = B[c] = 0.5 * (A[c] + B[c]);
+            for (let q = a; q <= b; q++) {
+                const o = (seqBase[q] + m) * 3, T = q < split ? A : B;
+                positions[o] = T[0]; positions[o + 1] = T[1]; positions[o + 2] = T[2];
+                moved++;
+            }
+        }
+    };
+    // A point of the strip edge between folded rings r0 and r1 that is on the
+    // surface, as the edge parameter, or -1: the middle of the widest stretch
+    // that no piece holds, when that is at least a tenth of the edge.
+    const spans = new Float64Array(64);
+    /** @param {number} r0 @param {number} r1 @param {number} j */
+    const surfacePoint = (r0, r1, j) => {
+        const o0 = (seqBase[r0] + j) * 3, o1 = (seqBase[r1] + j) * 3;
+        const ax = planeX(positions, o0), ay = planeY(positions, o0);
+        const bx = planeX(positions, o1), by = planeY(positions, o1);
+        const own = edgeSegment(r0, r1), st = seqStation[r1];
+        const k0 = Math.min(ringLo(r0), ringLo(r1)), k1 = Math.max(ringHi(r0), ringHi(r1));
+        const hq = ph[st], hMax = 0.5 * heights[st], scale = 1 - TUBE_TRIM_MARGIN;
+        const openLo = k0 > 0 && slen[k0 - 1] > 0 ? k0 : -1;
+        const openHi = k1 < nSeg - 1 && slen[k1 + 1] > 0 ? k1 : -1;
+        let n = 0;
+        for (let k = k0; k <= k1 && n < 31; k++) {
+            if (slen[k] > 0 && k !== own
+                && prismSpan(k, ax, ay, bx, by, j, scale, hq, hMax, k === openLo, k === openHi)) {
+                spans[n * 2] = spanIn; spans[n * 2 + 1] = spanOut; n++;
+            }
+            const v = k + 1;
+            if (isJoint[v] && v !== own && v !== own + 1 && Math.abs(ph[v] - hq) <= hMax
+                && bodySpan(v, ax, ay, bx, by, j, scale)) {
+                spans[n * 2] = spanIn; spans[n * 2 + 1] = spanOut; n++;
+            }
+        }
+        // Walk the spans in order of their start; `to` is how far they reach.
+        let to = 0, best = 0, at = -1;
+        for (let done = 0; done <= n; done++) {
+            let m = -1;
+            for (let q = 0; q < n; q++) if (spans[q * 2] >= 0 && (m < 0 || spans[q * 2] < spans[m * 2])) m = q;
+            const start = m < 0 ? 1 : spans[m * 2];
+            if (start - to > best) { best = start - to; at = 0.5 * (start + to); }
+            if (m < 0) break;
+            if (spans[m * 2 + 1] > to) to = spans[m * 2 + 1];
+            spans[m * 2] = -1;
+        }
+        return best >= 0.1 ? at : -1;
+    };
+    // The point at parameter t of the strip edge r0 -> r1, for every member
+    // of the group, into S.
+    /** @param {Float64Array} S @param {number[]} group @param {number} r0 @param {number} r1 @param {number} t */
+    const edgePoint = (S, group, r0, r1, t) => {
+        for (const m of group) {
+            const o0 = (seqBase[r0] + m) * 3, o1 = (seqBase[r1] + m) * 3;
+            for (let c = 0; c < 3; c++) S[m * 3 + c] = positions[o0 + c] + (positions[o1 + c] - positions[o0 + c]) * t;
+        }
+    };
+    for (const group of groups) {
+        const j = group[0];
+        // `piece` is the first ring after the last break.
+        let runStart = -1, piece = 0, hasA = false, ownA = -1, lastHeld = -1;
+        for (let r = 0; r < nSeq; r++) {
+            if (r && seqRole[r] < 2 && breakMask && breakMask[seqStation[r]]) {
+                if (runStart >= 0) trimRun(group, runStart, r - 1, hasA, ownA, false, -1);
+                runStart = -1; piece = r;
+            }
+            if (maybe[r] && folded(r, j)) {
+                if (runStart < 0) {
+                    runStart = r; hasA = r > piece;
+                    if (hasA) { edgePoint(SA, group, r - 1, r - 1, 0); ownA = edgeSegment(r - 1, r); }
+                } else if (seqStation[r] !== seqStation[r - 1]) {
+                    // Both ends in one piece: so is the edge, pieces being convex.
+                    const t = heldBy >= 0 && heldBy === lastHeld ? -1 : surfacePoint(r - 1, r, j);
+                    if (t >= 0) {
+                        const own = edgeSegment(r - 1, r);
+                        edgePoint(SB, group, r - 1, r, t);
+                        trimRun(group, runStart, r - 1, hasA, ownA, true, own);
+                        SA.set(SB);
+                        runStart = r; hasA = true; ownA = own;
+                    }
+                }
+                lastHeld = heldBy;
+                continue;
+            }
+            lastHeld = -1;
+            if (runStart < 0) continue;
+            edgePoint(SB, group, r, r, 0);
+            trimRun(group, runStart, r - 1, hasA, ownA, true, edgeSegment(r - 1, r));
+            runStart = -1;
+        }
+        if (runStart >= 0) trimRun(group, runStart, nSeq - 1, hasA, ownA, false, -1);
+    }
+    return moved;
+}
+
 // Shared geometry core of a parametric tube: every attribute array plus the
 // index buffer, with no Three.js dependency, so the main thread
 // (buildParametricTubeGeometry) and the LOD worker build the same mesh from
@@ -5705,22 +6296,26 @@ function distanceWeightedRDP(spine, widths, heights, ringColors, boundingRadius,
 //
 // Round joins (issues #277, #278): a deposited bead is the union of one
 // straight prism per spine segment and one revolved bead body per vertex
-// (the nozzle footprint turning on the spot). Drawn as closed opaque
-// solids, the depth test renders exactly that union, with no boolean
-// operations and no folds. The shared mitered ring already equals that
-// union at a gentle turn, so a vertex gets a joint only when its miter
-// spike r·(1/cos(θ/2) − 1) exceeds the tolerance (markTubeJoins). A joined
-// vertex carries two rings: its strip ring is rewritten in the INCOMING
-// segment's frame (perpendicular to the incoming direction, miter scale 1),
-// which makes the pair before it an exact prism end, and a second ring in
-// the OUTGOING frame is appended to the joint's vertex block, which the pair
-// after the vertex stitches from, so that pair is an exact prism start. The
-// body is two revolution caps built with the cap writer at `joinRings` rings
-// per quarter turn: one toward +T on the incoming ring, one toward −T on the
-// outgoing ring, each closing its prism with a round nose. A bisector ring
-// shared by both pairs was tried first: past a 90° turn the band before it
-// twists away from the prism wall and the caps never reach the gap, so the
-// inside of the cap showed through the top of the bead at a retrace.
+// (the nozzle footprint turning on the spot). The shared mitered ring
+// already equals that union at a gentle turn, so a vertex gets a joint only
+// when its miter spike r·(1/cos(θ/2) − 1) exceeds the tolerance
+// (markTubeJoins). A joined vertex carries two rings: its strip ring is
+// rewritten in the INCOMING segment's frame (perpendicular to the incoming
+// direction, miter scale 1), which makes the pair before it an exact prism
+// end, and a second ring in the OUTGOING frame is appended to the joint's
+// vertex block, which the pair after the vertex stitches from, so that pair
+// is an exact prism start. Between the two a fan of rings turns the section
+// about the vertex, so the outside of the corner is the revolved body and
+// the tube stays one surface per pass. The fan's vertices on the inside of
+// the turn sit on the vertex axis: its flat faces pivot there and cover only
+// the wedge between the two prism ends. trimTubeFolds then moves every ring
+// vertex that lies inside another prism (the two prism ends on the inside of
+// the corner, the fan's pivot, and any station closer to the corner than the
+// inner miter) onto the inner miter point, which leaves the outline of the
+// union with no face drawn twice. Two overlapping closed bodies per joint
+// were used before: the depth test renders their union, but their flat tops
+// and the two prisms' tops are coplanar over the inside of the corner and
+// z-fight there.
 // The joint's indices sit between the two pairs that share its vertex, so
 // a draw-range prefix reveals it once the frontier has passed the vertex
 // (tubePairOffset maps a pair index to its offset); the frontier morph
@@ -5730,7 +6325,8 @@ function distanceWeightedRDP(spine, widths, heights, ringColors, boundingRadius,
 // `joinTol` is the tolerance as a fraction of the bead half-extent (0
 // disables joins and reproduces the plain mitered strip), `joinEps` an
 // optional per-vertex absolute floor (the LOD epsilon, so far corners cost
-// nothing) and `joinRings` the ring count per joint half.
+// nothing) and `joinRings` the fan steps per quarter turn at that tolerance,
+// which only sizes the budget's floor.
 //
 // Strand collapse is NOT applied here. The caller posts a 'collapseOnly'
 // message to the LOD worker after the mesh is created (see the
@@ -5748,8 +6344,8 @@ function distanceWeightedRDP(spine, widths, heights, ringColors, boundingRadius,
  * @param {Uint8Array | null} breakMask - a 1 at index i breaks the ribbon before ring i
  * @param {number} joinTol - round-join tolerance as a fraction of the half-extent, 0 = miter only
  * @param {Float32Array | null} joinEps - per-vertex absolute tolerance floor, or null
- * @param {number} joinRings - revolution rings per joint half
- * @param {number} joinBudget - joint triangles allowed as a fraction of the strip's, Infinity for no limit
+ * @param {number} joinRings - fan steps per quarter turn at the tolerance
+ * @param {number} joinBudget - fan ring pairs allowed as a fraction of the strip's, Infinity for no limit
  */
 function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors, vOffs, breakMask,
                          joinTol, joinEps, joinRings, joinBudget) {
@@ -5780,35 +6376,40 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
     const nBreaks = breakPairs.length;
     const breakCapBase = revCapEnd;
 
-    // Round joins: which vertices get a revolved body, and its resolution.
+    // Round joins: which vertices get a fan, and how many ring pairs each.
     // Explicit orientations own every ring's frame, so they get no joints.
-    // A joint costs 2 * jointRings * nCs * 2 triangles against nCs * 2 per
-    // ring pair, so the budget fraction bounds the joint count directly.
-    const jointRings = Math.max(1, joinRings | 0);
+    // The budget counts fan ring pairs against the strip's ring pairs.
     const budget = joinBudget > 0 ? joinBudget : TUBE_JOIN_BUDGET;
-    const maxJoints = budget === Infinity ? Infinity
-        : Math.max(TUBE_JOIN_MIN_JOINTS, Math.floor(budget * (nSpine - 1) / (2 * jointRings)));
+    const maxFanPairs = budget === Infinity ? Infinity
+        : Math.max(TUBE_JOIN_MIN_JOINTS * 2 * Math.max(1, joinRings | 0), Math.floor(budget * (nSpine - 1)));
     const joinFlags = new Uint8Array(nSpine);
     const nJoints = joinTol > 0 && !orientations
-        ? markTubeJoins(spine, widths, heights, nSpine, breakMask, joinTol, joinEps, maxJoints, joinFlags) : 0;
+        ? markTubeJoins(spine, widths, heights, nSpine, breakMask, joinTol, joinEps, maxFanPairs, joinFlags) : 0;
     const jointVerts = new Uint32Array(nJoints);
+    // Fan ring pairs before each joint. Joint q owns that many rings from
+    // jointVertBase (its outgoing ring, then the fan rings between the
+    // incoming strip ring and it) and as many index blocks.
+    const jointStart = new Uint32Array(nJoints + 1);
     if (nJoints) {
         let q = 0;
-        for (let i = 0; i < nSpine; i++) if (joinFlags[i]) jointVerts[q++] = i;
+        for (let i = 0; i < nSpine; i++) {
+            if (!joinFlags[i]) continue;
+            jointVerts[q] = i;
+            jointStart[q + 1] = jointStart[q] + joinFlags[i];
+            q++;
+        }
     }
-    const jointAngles = new Float32Array(jointRings);
-    for (let k = 0; k < jointRings; k++) {
-        jointAngles[k] = ((k + 1) / jointRings) * (Math.PI * 0.5);
-    }
-    // Per joint: the outgoing ring, then the +T cap rings on the incoming
-    // (strip) ring, then the -T cap rings on the outgoing ring.
-    const jointVertsPer = (1 + 2 * jointRings) * nCs;
-    const jointIndexCount = 2 * jointRings * nCs * 6;
     const jointVertBase = revCapEnd + nBreaks * 2 * nCs;
-    const totalVerts = jointVertBase + nJoints * jointVertsPer;
+    const totalVerts = jointVertBase + jointStart[nJoints] * nCs;
     // Outgoing frame per joint, stride 9: U, V, T. The frontier morph reads
     // it as the lerp-from frame of the pair after the joint.
     const jointFrames = new Float32Array(nJoints * 9);
+    // Per joint, stride 2: the turn angle and the side of the incoming U the
+    // path turns toward (+1, -1, or 0 for a turn about U).
+    const jointTurns = new Float32Array(nJoints * 2);
+    // Per joint: 1 when the outgoing ring runs its vertices the other way
+    // round than the incoming one (the hairpin sweep flipped U across it).
+    const jointMirror = new Uint8Array(nJoints);
     const capIndicesPerCap = nCapRings * nCs * 6;
 
     const positions = new Float32Array(totalVerts * 3);
@@ -5961,7 +6562,7 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
     const frameScratch = new Float32Array(9);
     for (let q = 0; q < nJoints; q++) {
         const v = jointVerts[q];
-        const base = jointVertBase + q * jointVertsPer;
+        const base = jointVertBase + jointStart[q] * nCs;
         const sx = spine[v * 3], sy = spine[v * 3 + 1], sz = spine[v * 3 + 2];
         const vOff = vOffs ? vOffs[v] : 0;
         sampleChamferedRect(section, widths[v], heights[v]);
@@ -6079,19 +6680,75 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
     }
     buildEndCap(0, startCapBase, -1);
     buildEndCap(nSpine - 1, endCapBase, +1);
+
+    // --- Joint fans ---
+    // Frame of fan ring k of joint q, written as [U, V] at fanFrame: the
+    // incoming tangent turned toward the outgoing one by k/F of the turn,
+    // V blended between the two frames, U of the incoming ring's handedness.
+    const fanFrame = new Float32Array(6);
+    /** @param {number} q @param {number} k @param {number} F */
+    function writeFanFrame(q, k, F) {
+        const v = jointVerts[q], f = q * 9, l = v * 6;
+        const tix = tangents[v * 3], tiy = tangents[v * 3 + 1], tiz = tangents[v * 3 + 2];
+        const uix = localFrames[l], uiy = localFrames[l + 1], uiz = localFrames[l + 2];
+        const vix = localFrames[l + 3], viy = localFrames[l + 4], viz = localFrames[l + 5];
+        const c = tix * jointFrames[f + 6] + tiy * jointFrames[f + 7] + tiz * jointFrames[f + 8];
+        let ex = jointFrames[f + 6] - c * tix, ey = jointFrames[f + 7] - c * tiy, ez = jointFrames[f + 8] - c * tiz;
+        const el = Math.hypot(ex, ey, ez);
+        // An exact retrace has no turning direction: sweep toward +U.
+        if (el > 1e-6) { ex /= el; ey /= el; ez /= el; } else { ex = uix; ey = uiy; ez = uiz; }
+        const a = (k / F) * Math.atan2(el, c);
+        const ca = Math.cos(a), sa = Math.sin(a);
+        const tx = ca * tix + sa * ex, ty = ca * tiy + sa * ey, tz = ca * tiz + sa * ez;
+        const b = k / F;
+        let vx = vix + (jointFrames[f + 3] - vix) * b;
+        let vy = viy + (jointFrames[f + 4] - viy) * b;
+        let vz = viz + (jointFrames[f + 5] - viz) * b;
+        const d = vx * tx + vy * ty + vz * tz;
+        vx -= d * tx; vy -= d * ty; vz -= d * tz;
+        const vl = Math.hypot(vx, vy, vz);
+        if (vl > 1e-12) { vx /= vl; vy /= vl; vz /= vl; } else { vx = vix; vy = viy; vz = viz; }
+        const hand = uix * (viy * tiz - viz * tiy) + uiy * (viz * tix - vix * tiz) + uiz * (vix * tiy - viy * tix) < 0 ? -1 : 1;
+        fanFrame[0] = hand * (vy * tz - vz * ty);
+        fanFrame[1] = hand * (vz * tx - vx * tz);
+        fanFrame[2] = hand * (vx * ty - vy * tx);
+        fanFrame[3] = vx; fanFrame[4] = vy; fanFrame[5] = vz;
+    }
     for (let q = 0; q < nJoints; q++) {
-        const v = jointVerts[q];
-        const base = jointVertBase + q * jointVertsPer;
-        const sx = spine[v * 3], sy = spine[v * 3 + 1], sz = spine[v * 3 + 2];
-        const vOff = vOffs ? vOffs[v] : 0;
-        buildRevolution(base + nCs, +1, jointAngles, 1 - TUBE_JOIN_INSET,
-                        sx, sy, sz, localFrames, v * 6,
-                        tangents[v * 3], tangents[v * 3 + 1], tangents[v * 3 + 2],
-                        widths[v], heights[v], vOff);
-        buildRevolution(base + nCs + jointRings * nCs, -1, jointAngles, 1 - 2 * TUBE_JOIN_INSET,
-                        sx, sy, sz, jointFrames, q * 9,
-                        jointFrames[q * 9 + 6], jointFrames[q * 9 + 7], jointFrames[q * 9 + 8],
-                        widths[v], heights[v], vOff);
+        const v = jointVerts[q], f = q * 9, l = v * 6;
+        const F = jointStart[q + 1] - jointStart[q];
+        const base = jointVertBase + jointStart[q] * nCs;
+        const tix = tangents[v * 3], tiy = tangents[v * 3 + 1], tiz = tangents[v * 3 + 2];
+        const tox = jointFrames[f + 6], toy = jointFrames[f + 7], toz = jointFrames[f + 8];
+        const c = tix * tox + tiy * toy + tiz * toz;
+        const ex = tox - c * tix, ey = toy - c * tiy, ez = toz - c * tiz;
+        const el = Math.hypot(ex, ey, ez);
+        const lat = el > 1e-6
+            ? (ex * localFrames[l] + ey * localFrames[l + 1] + ez * localFrames[l + 2]) / el : 1;
+        const side = lat > 0.5 ? 1 : lat < -0.5 ? -1 : 0;
+        jointTurns[q * 2] = Math.atan2(el, c);
+        jointTurns[q * 2 + 1] = side;
+        const handIn = localFrames[l] * (localFrames[l + 4] * tiz - localFrames[l + 5] * tiy)
+            + localFrames[l + 1] * (localFrames[l + 5] * tix - localFrames[l + 3] * tiz)
+            + localFrames[l + 2] * (localFrames[l + 3] * tiy - localFrames[l + 4] * tix);
+        const handOut = jointFrames[f] * (jointFrames[f + 4] * toz - jointFrames[f + 5] * toy)
+            + jointFrames[f + 1] * (jointFrames[f + 5] * tox - jointFrames[f + 3] * toz)
+            + jointFrames[f + 2] * (jointFrames[f + 3] * toy - jointFrames[f + 4] * tox);
+        jointMirror[q] = handIn * handOut < 0 ? 1 : 0;
+        if (F < 2) continue;
+        // Inside vertices on the vertex axis: the fan pivots there.
+        sampleChamferedRect(section, widths[v], heights[v]);
+        for (let j = 0; j < nCs; j++) if (section[j * 2] * side > 0) section[j * 2] = 0;
+        for (let k = 1; k < F; k++) {
+            writeFanFrame(q, k, F);
+            writeRingVerts(positions, (base + k * nCs) * 3, section, nCs,
+                           fanFrame[0], fanFrame[1], fanFrame[2], fanFrame[3], fanFrame[4], fanFrame[5],
+                           spine[v * 3], spine[v * 3 + 1], spine[v * 3 + 2], vOffs ? vOffs[v] : 0, 1, 1, 0);
+        }
+    }
+    if (nJoints) {
+        trimTubeFolds(positions, spine, widths, heights, nSpine, nCs, breakMask,
+                      jointVerts, jointStart, jointVertBase, upX, upY, upZ);
     }
 
     // --- Flat break-cap rim vertices ---
@@ -6113,13 +6770,13 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
     }
     if (colors) {
         writeTubeAuxColors(colors, ringColors, nSpine, nCs, nCapRings, breakMask,
-                           jointVerts, jointVertBase, jointRings);
+                           jointVerts, jointVertBase, jointStart);
     }
 
     // --- Index buffer ---
     const ringPairs = nSpine - 1;
     const indicesPerRingPair = nCs * 6;
-    const totalIndexCount = 2 * capIndicesPerCap + ringPairs * indicesPerRingPair + nJoints * jointIndexCount;
+    const totalIndexCount = 2 * capIndicesPerCap + (ringPairs + jointStart[nJoints]) * indicesPerRingPair;
     const IndexCtor = totalVerts > 65535 ? Uint32Array : Uint16Array;
     const indices = new IndexCtor(totalIndexCount);
     let p = 0;
@@ -6163,12 +6820,27 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
         let a0 = i * nCs;
         if (jq < nJoints && jointVerts[jq] === i) {
             // The joint at vertex i precedes pair i, so it is revealed once
-            // pair i-1 is complete: the +T cap closes the incoming ring, the
-            // -T cap the outgoing ring, and pair i starts from the outgoing
-            // ring.
-            const base = jointVertBase + jq * jointVertsPer;
-            buildSpokeIndices(i * nCs, base + nCs, jointRings, false);
-            buildSpokeIndices(base, base + nCs + jointRings * nCs, jointRings, true);
+            // pair i-1 is complete: the fan runs from the incoming ring to
+            // the outgoing ring, and pair i starts from the outgoing ring.
+            // A mirrored outgoing ring is stitched vertex to mirror vertex.
+            const base = jointVertBase + jointStart[jq] * nCs;
+            const F = jointStart[jq + 1] - jointStart[jq];
+            for (let k = 1; k <= F; k++) {
+                const from = k === 1 ? i * nCs : base + (k - 1) * nCs;
+                const to = k === F ? base : base + k * nCs;
+                const mir = k === F && jointMirror[jq] ? (widths[i] >= heights[i] ? 3 : 4) : -1;
+                for (let j = 0; j < nCs; j++) {
+                    const jNext = (j + 1) % nCs;
+                    const c = to + (mir < 0 ? jNext : (mir - jNext + nCs) % nCs);
+                    const d = to + (mir < 0 ? j : (mir - j + nCs) % nCs);
+                    indices[p++] = from + j;
+                    indices[p++] = from + jNext;
+                    indices[p++] = c;
+                    indices[p++] = from + j;
+                    indices[p++] = c;
+                    indices[p++] = d;
+                }
+            }
             a0 = base;
             jq++;
         }
@@ -6250,7 +6922,7 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
                       tangents[last * 3], tangents[last * 3 + 1], tangents[last * 3 + 2]);
     for (let q = 0; q < nJoints; q++) {
         const v = jointVerts[q];
-        const base = jointVertBase + q * jointVertsPer;
+        const base = jointVertBase + jointStart[q] * nCs;
         // Outgoing ring: the section normals in the outgoing frame.
         sampleChamferedRect(section, widths[v], heights[v]);
         computeSectionNormals(section, nCs, sectionNormals);
@@ -6262,10 +6934,18 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
             normals[dst + 1] = nu * jointFrames[f + 1] + nv * jointFrames[f + 4];
             normals[dst + 2] = nu * jointFrames[f + 2] + nv * jointFrames[f + 5];
         }
-        revolutionNormals(v, base + nCs, +1, jointAngles, localFrames, v * 6,
-                          tangents[v * 3], tangents[v * 3 + 1], tangents[v * 3 + 2]);
-        revolutionNormals(v, base + nCs + jointRings * nCs, -1, jointAngles, jointFrames, f,
-                          jointFrames[f + 6], jointFrames[f + 7], jointFrames[f + 8]);
+        // Fan rings: the section normals in each ring's frame.
+        const F = jointStart[q + 1] - jointStart[q];
+        for (let k = 1; k < F; k++) {
+            writeFanFrame(q, k, F);
+            for (let j = 0; j < nCs; j++) {
+                const nu = sectionNormals[j * 2], nv = sectionNormals[j * 2 + 1];
+                const dst = (base + k * nCs + j) * 3;
+                normals[dst]     = nu * fanFrame[0] + nv * fanFrame[3];
+                normals[dst + 1] = nu * fanFrame[1] + nv * fanFrame[4];
+                normals[dst + 2] = nu * fanFrame[2] + nv * fanFrame[5];
+            }
+        }
     }
     // Break-cap rim normals: axial (±T) so each flat cap shades as an end face.
     for (let s = 0; s < nBreaks; s++) {
@@ -6289,7 +6969,7 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
         positions, normals, colors, indices,
         localFrames, miters, tangents, capAngles, endCapPattern,
         ringPairs, indicesPerRingPair, capIndicesPerCap, endCapBase, totalIndexCount,
-        jointVerts, jointVertBase, jointRings, jointIndexCount, jointFrames,
+        jointVerts, jointVertBase, jointStart, jointTurns, jointFrames,
         nSpine, totalVerts, is32bit: totalVerts > 65535,
     };
 }
@@ -6329,7 +7009,7 @@ function buildParametricTubeGeometry(
         capIndicesPerCap: g.capIndicesPerCap, endCapBase: g.endCapBase, endCapPattern: g.endCapPattern,
         totalIndexCount: g.totalIndexCount,
         jointVerts: g.jointVerts, jointVertBase: g.jointVertBase,
-        jointRings: g.jointRings, jointIndexCount: g.jointIndexCount, jointFrames: g.jointFrames,
+        jointStart: g.jointStart, jointTurns: g.jointTurns, jointFrames: g.jointFrames,
     };
 }
 
@@ -6482,8 +7162,8 @@ function applyTubeDrawCap(mesh, baseMaterial) {
 }
 
 // Index offset of ring pair k in a tube's index buffer (k = ringPairs gives
-// the end cap). Joint bodies sit between pairs, so the offset also counts
-// the joints at vertices <= k (binary search over the sorted joint list).
+// the end cap). Joint fans sit between pairs, so the offset also counts the
+// fan ring pairs at vertices <= k (binary search over the sorted joint list).
 /**
  * @param {any} ud - the tube mesh's userData
  * @param {number} k
@@ -6497,7 +7177,7 @@ function tubePairOffset(ud, k) {
             const mid = (lo + hi) >>> 1;
             if (jv[mid] <= k) lo = mid + 1; else hi = mid;
         }
-        off += lo * ud.tubeJointIndexCount;
+        off += ud.tubeJointStart[lo] * ud.tubeIndicesPerRingPair;
     }
     return off;
 }
@@ -6606,8 +7286,7 @@ class ParametricTube {
         ud.tubeBreakMask = msg.breakMask;
         ud.tubeJointVerts = msg.jointVerts;
         ud.tubeJointVertBase = msg.jointVertBase;
-        ud.tubeJointRings = msg.jointRings;
-        ud.tubeJointIndexCount = msg.jointIndexCount;
+        ud.tubeJointStart = msg.jointStart;
 
         ud.tubeMorphData = {
             spine: msg.reducedSpine,
@@ -23481,7 +24160,7 @@ export class ThreeJSViewer {
                             strandCollapseCfg = Object.keys(cfg).length ? cfg : true;
                         }
                         const { geometry, ringPairs, indicesPerRingPair, localFrames, miters, tangents: builtTangents, capAngles, capIndicesPerCap, endCapBase, endCapPattern,
-                                totalIndexCount, jointVerts, jointVertBase, jointRings: builtJointRings, jointIndexCount, jointFrames } = buildParametricTubeGeometry(
+                                totalIndexCount, jointVerts, jointVertBase, jointStart, jointTurns, jointFrames } = buildParametricTubeGeometry(
                             buildSpine, buildWidths, buildHeights,
                             buildOrientations, upVector, buildRingColors, buildVOffs, buildBreakMask,
                             joinTol, joinEps, joinRings, joinBudget,
@@ -23495,7 +24174,7 @@ export class ThreeJSViewer {
                             texMirror = tubeTexMirrorFlags(localFrames, builtTangents, buildN);
                             writeTubeUVs(uv, uvAlt, buildArc, buildWidths, buildHeights, buildN, nCs,
                                          capAngles.length, buildBreakMask, uvPeriod,
-                                         jointVerts, jointVertBase, builtJointRings, texMirror);
+                                         jointVerts, jointVertBase, jointStart, jointTurns, texMirror);
                             geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
                             geometry.setAttribute('uvAlt', new THREE.BufferAttribute(uvAlt, 1));
                         }
@@ -23546,8 +24225,7 @@ export class ThreeJSViewer {
                         mesh.userData.tubeJoinBudget = joinBudget;
                         mesh.userData.tubeJointVerts = jointVerts;
                         mesh.userData.tubeJointVertBase = jointVertBase;
-                        mesh.userData.tubeJointRings = builtJointRings;
-                        mesh.userData.tubeJointIndexCount = jointIndexCount;
+                        mesh.userData.tubeJointStart = jointStart;
                         // Picking: expose the FULL-resolution spine (1:1 with the
                         // caller's per-spine-point data arrays, independent of LOD)
                         // plus references to the width/height arrays. Everything
@@ -23888,14 +24566,14 @@ export class ThreeJSViewer {
                                 if (existing) {
                                     expandRingColors(redPacked, n, nCs, existing.array);
                                     writeTubeAuxColors(existing.array, redRc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointRings);
+                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart);
                                     existing.clearUpdateRanges();
                                     existing.needsUpdate = true;
                                 } else {
                                     const allColors = new Float32Array(obj.geometry.getAttribute('position').count * 3);
                                     expandRingColors(redPacked, n, nCs, allColors);
                                     writeTubeAuxColors(allColors, redRc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointRings);
+                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart);
                                     obj.geometry.setAttribute('color', new THREE.BufferAttribute(allColors, 3));
                                 }
                                 obj.material.vertexColors = true;
@@ -23921,14 +24599,14 @@ export class ThreeJSViewer {
                                 if (existing) {
                                     expandRingColors(packed, n, nCs, existing.array);
                                     writeTubeAuxColors(existing.array, rc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointRings);
+                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart);
                                     existing.clearUpdateRanges();
                                     existing.needsUpdate = true;
                                 } else {
                                     const allColors = new Float32Array(obj.geometry.getAttribute('position').count * 3);
                                     expandRingColors(packed, n, nCs, allColors);
                                     writeTubeAuxColors(allColors, rc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointRings);
+                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart);
                                     obj.geometry.setAttribute('color', new THREE.BufferAttribute(allColors, 3));
                                 }
                                 obj.material.vertexColors = true;

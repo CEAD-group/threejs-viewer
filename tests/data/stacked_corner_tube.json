@@ -1,0 +1,13 @@
+{
+ "description": "Stacked 90-degree corners with 1 mm stub segments: one ribbon, 7 layers at 4 mm pitch joined by ramps, bead about 20 x 3.96 mm. Units are metres.",
+ "numSpinePoints": 801,
+ "layout": [
+  "spine float32[n*3]",
+  "widths float32[n]",
+  "heights float32[n]",
+  "breakMask uint8[n]"
+ ],
+ "heightOffset": -0.5,
+ "joins": "round",
+ "textureLength": 0.025
+}
