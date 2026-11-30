@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.0.82
+
+### Round tube joins (#367)
+
+- With `joins="round"`, a joined corner is a fan of rings that turns the section about the vertex, and the strip stays the only surface; the two revolved joint bodies per corner are gone. Stacked corners no longer flicker on their top face or show dashes along the join, and equal corners get equal joins.
+- Ring vertices that fold inside another piece of the same pass are moved to where the strip's own edge enters that piece, so each pass is one closed surface. A travel break ends that search.
+- `join_budget` counts fan ring pairs. Past the budget the tolerance is raised for the whole tube instead of joints being dropped. The default is now 1.0 (was 0.15).
+- Geometry layout: `tubeJointStart` (cumulative fan ring pairs) replaces `tubeJointRings` and `tubeJointIndexCount` in `userData`.
+- `joins="miter"`, the default, is unchanged. With every corner joined, a round-join tube has about 25% fewer triangles than in 0.0.81 and takes about twice as long to build.
+
+### Native line reveal (#368)
+
+- A draw range on a native (non-fat) connected line ends at the exact point inside a segment instead of at the last whole point, as on fat lines and tubes. `hasFeature('native_line_draw_frontier')` marks it. Disjoint segments still cut at whole vertices.
+- `query_scene` reports the draw-range fraction that was set for connected native and fat lines.
+
+### Tube ribbons across a travel break (#369)
+
+- Each ribbon between two breaks gets its own ring frames, so the travel move no longer tilts the rings at either side of a break. Ribbon ends at a break are square instead of tapering towards the next ribbon, a vertical ribbon after a horizontal one keeps its section, and a reversing raster's return ribbon no longer crosses itself.
+
 ## 0.0.81
 
 - Rail dropdowns open above embedding-page overlays and support native dismissal. Persistent rail panels stay open across outside clicks (#363).
