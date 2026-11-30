@@ -663,6 +663,61 @@ def test_native_line_recolour_keeps_the_cut(viewer_client, viewer_page):
     assert whole["col"][3:6] == pytest.approx(whole["col"][6:9])
 
 
+@pytest.mark.parametrize("fat", [False, True])
+def test_line_cut_before_first_render_keeps_whole_bounds(
+    viewer_client, viewer_page, fat
+):
+    """A hidden line first shown cut short keeps the bounds of the whole line,
+    so the rest is not culled once it is revealed."""
+    pts = np.array([[0, 0, 0], [100, 0, 0]], dtype=np.float32)
+    viewer_client.add_polyline("p", pts, fat=fat, visible=False)
+    viewer_client.set_draw_range("p", 0.1)
+    viewer_client.set_visible("p", True)
+    settle(viewer_client)
+    frames(viewer_page, 2)
+    viewer_client.set_draw_range("p", 1.0)
+    settle(viewer_client)
+    frames(viewer_page, 2)
+    bounds = viewer_page.evaluate(
+        """(id) => { const g = window.threejsViewer.getObject(id).geometry;
+            return [g.boundingSphere.center.x, g.boundingSphere.radius, g.boundingBox.max.x]; }""",
+        "p",
+    )
+    assert bounds == pytest.approx([50, 50, 100], abs=1e-3)
+
+
+@pytest.mark.parametrize("fat", [False, True])
+def test_line_reports_the_requested_draw_range(viewer_client, viewer_page, fat):
+    """query_scene reports the fraction that was set, at a station and between
+    stations alike."""
+    pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], dtype=np.float32)
+    viewer_client.add_polyline("p", pts, fat=fat)
+    settle(viewer_client)
+    for f in (0.0, 1 / 3, 0.5, 2 / 3, 1.0):
+        viewer_client.set_draw_range("p", f)
+        got = viewer_client.query_scene()["objects"]["p"]["drawRange"]
+        assert got == pytest.approx(f), f
+
+
+def test_hidden_line_bounds_its_pending_uploads(viewer_client, viewer_page):
+    """A hidden line is not uploaded, so moving its frontier must not pile up
+    update ranges; the merged range still covers every changed vertex."""
+    pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], dtype=np.float32)
+    viewer_client.add_polyline("p", pts, fat=False)
+    settle(viewer_client)
+    ranges = viewer_page.evaluate(
+        """() => { const v = window.threejsViewer, o = v._objects.get('p');
+            o.visible = false;
+            for (let i = 0; i < 5000; i++) v._setDrawRange('p', i % 2 ? 0.1 : 0.9);
+            return o.geometry.attributes.position.updateRanges.map((r) => [r.start, r.count]); }"""
+    )
+    assert len(ranges) <= 8
+    covered = set()
+    for start, count in ranges:
+        covered.update(range(start, start + count))
+    assert set(range(3, 6)) <= covered and set(range(9, 12)) <= covered
+
+
 def test_bottom_inset_lifts_the_gizmo_stack(viewer_client, viewer_page):
     """A page overlay at the bottom of the canvas lifts the view gimbal and its
     buttons by the reserved inset; 0 puts them back."""

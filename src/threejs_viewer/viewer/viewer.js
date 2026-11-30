@@ -7163,6 +7163,24 @@ class ParametricTube {
 }
 
 /**
+ * Marks a frontier vertex for upload. A hidden line is not uploaded, so its
+ * ranges are merged into one span before they pile up.
+ * @param {any} buf BufferAttribute or InterleavedBuffer @param {number} start @param {number} count
+ */
+function markLineFrontierDirty(buf, start, count) {
+    const ranges = buf.updateRanges;
+    if (ranges.length >= 8) {
+        let lo = start, hi = start + count;
+        for (const r of ranges) { lo = Math.min(lo, r.start); hi = Math.max(hi, r.start + r.count); }
+        buf.clearUpdateRanges();
+        buf.addUpdateRange(lo, hi - lo);
+    } else {
+        buf.addUpdateRange(start, count);
+    }
+    buf.needsUpdate = true;
+}
+
+/**
  * Draw range on a fat connected polyline (Line2): a fractional value draws the
  * last visible segment up to the exact point, as a tube's frontier ring does,
  * so a reveal grows smoothly instead of segment by segment. The cut segment's
@@ -7181,11 +7199,13 @@ function applyFatLineDrawRange(obj, value) {
     if (frontier) {
         attrs.forEach((/** @type {any} */ a, /** @type {number} */ i) => {
             a.data.array.set(frontier.saved[i], frontier.seg * 6 + 3);
-            a.data.addUpdateRange(frontier.seg * 6 + 3, 3);
-            a.data.needsUpdate = true;
+            markLineFrontierDirty(a.data, frontier.seg * 6 + 3, 3);
         });
         ud.lineFrontier = null;
     }
+    // Bounds of the whole line, before a cut could shrink them.
+    if (!geom.boundingSphere) geom.computeBoundingSphere();
+    if (!geom.boundingBox) geom.computeBoundingBox();
     if (ud.isLineSegments || !(max > 0)) {
         geom.instanceCount = Math.round(clamped * max);
         return;
@@ -7201,8 +7221,7 @@ function applyFatLineDrawRange(obj, value) {
         const arr = a.data.array, o = seg * 6;
         const keep = arr.slice(o + 3, o + 6);
         for (let k = 0; k < 3; k++) arr[o + 3 + k] = arr[o + k] + w * (keep[k] - arr[o + k]);
-        a.data.addUpdateRange(o + 3, 3);
-        a.data.needsUpdate = true;
+        markLineFrontierDirty(a.data, o + 3, 3);
         return keep;
     });
     ud.lineFrontier = { seg, w, saved };
@@ -7227,11 +7246,13 @@ function applyNativeLineDrawRange(obj, value) {
     if (frontier) {
         attrs.forEach((/** @type {any} */ a, /** @type {number} */ i) => {
             a.array.set(frontier.saved[i], (frontier.seg + 1) * 3);
-            a.addUpdateRange((frontier.seg + 1) * 3, 3);
-            a.needsUpdate = true;
+            markLineFrontierDirty(a, (frontier.seg + 1) * 3, 3);
         });
         ud.lineFrontier = null;
     }
+    // Bounds of the whole line, before a cut could shrink them.
+    if (!geom.boundingSphere) geom.computeBoundingSphere();
+    if (!geom.boundingBox) geom.computeBoundingBox();
     if (ud.isLineSegments || !(n > 1)) {
         geom.setDrawRange(0, Math.round(clamped * n));
         return;
@@ -7248,8 +7269,7 @@ function applyNativeLineDrawRange(obj, value) {
         const arr = a.array, o = seg * 3;
         const keep = arr.slice(o + 3, o + 6);
         for (let k = 0; k < 3; k++) arr[o + 3 + k] = arr[o + k] + w * (keep[k] - arr[o + k]);
-        a.addUpdateRange(o + 3, 3);
-        a.needsUpdate = true;
+        markLineFrontierDirty(a, o + 3, 3);
         return keep;
     });
     ud.lineFrontier = { seg, w, saved };
@@ -22319,7 +22339,9 @@ export class ThreeJSViewer {
                     let drawRange = 1.0;
                     const geom = obj.geometry;
                     if (geom) {
-                        if (obj.userData.lineFrontier && obj.userData.isNativeLine) {
+                        if ((obj.userData.isNativeLine || obj.userData.isPolyline) && !obj.userData.isLineSegments
+                            && obj.userData.pickDrawFrac != null) {
+                            // The requested fraction; counts round at a cut and at exact stations.
                             drawRange = obj.userData.pickDrawFrac;
                         } else if (obj.userData.isNativeLine || obj.userData.isPoints) {
                             const total = obj.userData.totalPointCount;
