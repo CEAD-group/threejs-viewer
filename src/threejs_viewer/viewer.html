@@ -5302,6 +5302,8 @@ function markTubeJoins(spine, widths, heights, nSpine, breakMask, tolFrac, eps, 
     for (let i = 0; i < nSpine; i++) {
         outRings[i] = 0;
         if (i === nSpine - 1) break;
+        // The travel move is no incoming direction for the next ribbon.
+        if (breakMask && breakMask[i + 1]) { haveIn = false; continue; }
         let dx = spine[(i + 1) * 3] - spine[i * 3];
         let dy = spine[(i + 1) * 3 + 1] - spine[i * 3 + 1];
         let dz = spine[(i + 1) * 3 + 2] - spine[i * 3 + 2];
@@ -5450,10 +5452,9 @@ const TUBE_TEXTURE_SLOTS = [['url', 'map'], ['normalUrl', 'normalMap'], ['roughn
  * @param {Float32Array} outTangents
  * @param {number} upX @param {number} upY @param {number} upZ
  * @param {number} fbX @param {number} fbY @param {number} fbZ
- * @param {Uint8Array | null} [breakMask] a 1 at index i breaks the ribbon before point i
  */
 function computeMiterFrames(spine, nSpine, outFrames, outMiters, outTangents,
-                            upX, upY, upZ, fbX, fbY, fbZ, breakMask) {
+                            upX, upY, upZ, fbX, fbY, fbZ) {
     const inCone = new Uint8Array(nSpine);
     const nSeg = nSpine - 1;
     // Rolling segment directions — avoids a nSeg*3 scratch buffer on large
@@ -5495,12 +5496,8 @@ function computeMiterFrames(spine, nSpine, outFrames, outMiters, outTangents,
             if (len > 1e-12) { cX = dx / len; cY = dy / len; cZ = dz / len; }
         }
         const isEnd = i === 0 || i === nSpine - 1;
-        // A ribbon ending or starting at a break is square to its own
-        // segment; the travel move across the break does not tilt it.
-        const endsHere = !isEnd && !!breakMask && !!breakMask[i + 1];
-        const startsHere = !isEnd && !endsHere && !!breakMask && !!breakMask[i];
-        const inX  = isEnd || startsHere ? cX : pX, inY  = isEnd || startsHere ? cY : pY, inZ  = isEnd || startsHere ? cZ : pZ;
-        const outX = endsHere ? pX : cX, outY = endsHere ? pY : cY, outZ = endsHere ? pZ : cZ;
+        const inX  = isEnd ? cX : pX, inY  = isEnd ? cY : pY, inZ  = isEnd ? cZ : pZ;
+        const outX = cX, outY = cY, outZ = cZ;
         // Unit-bisector tangent.
         let tx = inX + outX, ty = inY + outY, tz = inZ + outZ;
         const tlen = Math.hypot(tx, ty, tz);
@@ -8215,8 +8212,14 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
             miters[i * 3 + 2] = 0;
         }
     } else {
-        computeMiterFrames(spine, nSpine, localFrames, miters, tangents,
-                           upX, upY, upZ, fbX, fbY, fbZ, breakMask);
+        // Each ribbon gets its own frames: the travel move across a break
+        // must not seed, tilt or freeze the rings on either side of it.
+        for (let a = 0, b = 1; a < nSpine; a = b, b = a + 1) {
+            while (b < nSpine && !(breakMask && breakMask[b])) b++;
+            computeMiterFrames(spine.subarray(a * 3, b * 3), b - a,
+                               localFrames.subarray(a * 6, b * 6), miters.subarray(a * 3, b * 3),
+                               tangents.subarray(a * 3, b * 3), upX, upY, upZ, fbX, fbY, fbZ);
+        }
     }
     // A joined vertex is beveled: its ring is the plain section in the
     // bisector plane, so every ring vertex lies on the revolved body.
@@ -8254,6 +8257,7 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
     // since explicit frames own their own continuity.
     if (!orientations) {
         for (let i = 1; i < nSpine; i++) {
+            if (breakMask && breakMask[i]) continue;   // a new ribbon starts unflipped
             const pUx = localFrames[(i - 1) * 6];
             const pUy = localFrames[(i - 1) * 6 + 1];
             const pUz = localFrames[(i - 1) * 6 + 2];
