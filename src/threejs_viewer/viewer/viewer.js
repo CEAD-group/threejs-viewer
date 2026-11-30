@@ -36,6 +36,7 @@ const VIEWER_FEATURES = Object.freeze([
     'depth_offset',
     'tube_pick',
     'line_draw_frontier',
+    'native_line_draw_frontier',
     'bottom_inset',
     'hover_follows_camera',
     'camera_tracking',
@@ -779,7 +780,7 @@ function makeChannelApply(viewer) {
                 if (obj.userData.isToolpathGroup) {
                     applyToolpathGroupDrawRange(obj, value, viewer._objects);
                 } else if (obj.userData.isNativeLine) {
-                    obj.geometry.setDrawRange(0, Math.round(value * obj.userData.totalPointCount));
+                    applyNativeLineDrawRange(obj, value);
                 } else if (obj.userData.isPolyline) {
                     applyFatLineDrawRange(obj, value);
                 } else if (obj.userData.isParametricTube) {
@@ -7206,6 +7207,53 @@ function applyFatLineDrawRange(obj, value) {
     });
     ud.lineFrontier = { seg, w, saved };
     geom.instanceCount = seg + 1;
+}
+
+/**
+ * Draw range on a native connected line (THREE.Line): as on a fat line, the
+ * last visible segment ends at the exact point. Only the frontier vertex is
+ * rewritten and uploaded, and it is restored when the frontier moves on.
+ * Disjoint segments (THREE.LineSegments) keep whole vertices.
+ * @param {THREE.Object3D} obj @param {number} value
+ */
+function applyNativeLineDrawRange(obj, value) {
+    const line = /** @type {any} */ (obj);
+    const ud = line.userData;
+    const n = ud.totalPointCount;
+    const geom = line.geometry;
+    const clamped = Math.max(0, Math.min(1, value));
+    const frontier = ud.lineFrontier;
+    const attrs = ['position', 'color'].map((k) => geom.getAttribute(k)).filter(Boolean);
+    if (frontier) {
+        attrs.forEach((/** @type {any} */ a, /** @type {number} */ i) => {
+            a.array.set(frontier.saved[i], (frontier.seg + 1) * 3);
+            a.addUpdateRange((frontier.seg + 1) * 3, 3);
+            a.needsUpdate = true;
+        });
+        ud.lineFrontier = null;
+    }
+    if (ud.isLineSegments || !(n > 1)) {
+        geom.setDrawRange(0, Math.round(clamped * n));
+        return;
+    }
+    const f = clamped * (n - 1);
+    const seg = Math.floor(f), w = f - seg;
+    ud.pickDrawFrac = clamped;
+    if (w < 1e-6 || seg >= n - 1) {
+        // A single vertex draws nothing, so 0 hides the line.
+        geom.setDrawRange(0, Math.min(n, seg + 1));
+        return;
+    }
+    const saved = attrs.map((/** @type {any} */ a) => {
+        const arr = a.array, o = seg * 3;
+        const keep = arr.slice(o + 3, o + 6);
+        for (let k = 0; k < 3; k++) arr[o + 3 + k] = arr[o + k] + w * (keep[k] - arr[o + k]);
+        a.addUpdateRange(o + 3, 3);
+        a.needsUpdate = true;
+        return keep;
+    });
+    ud.lineFrontier = { seg, w, saved };
+    geom.setDrawRange(0, seg + 2);
 }
 
 // Back-compat free-function shims — these keep existing call sites simple
@@ -15398,12 +15446,12 @@ class PolylinePickController {
             const endNode = Math.min(n - 1, Math.ceil(f - 1e-9));
             return { endNode, endT: endNode > 0 ? Math.min(1, f - (endNode - 1)) : 1 };
         }
+        if (ud.lineFrontier) {   // line cut inside a segment
+            return { endNode: Math.min(n - 1, ud.lineFrontier.seg + 1), endT: ud.lineFrontier.w };
+        }
         if (ud.isNativeLine) {
             const c = o.geometry.drawRange.count;
             return { endNode: Number.isFinite(c) ? Math.min(n - 1, c - 1) : n - 1, endT: 1 };
-        }
-        if (ud.lineFrontier) {   // fat line cut inside a segment
-            return { endNode: Math.min(n - 1, ud.lineFrontier.seg + 1), endT: ud.lineFrontier.w };
         }
         const ic = o.geometry.instanceCount;   // fat line: drawn segments
         return { endNode: Number.isFinite(ic) ? Math.min(n - 1, ic) : n - 1, endT: 1 };
@@ -20002,7 +20050,7 @@ export class ThreeJSViewer {
         if (obj.userData.isToolpathGroup) {
             applyToolpathGroupDrawRange(obj, value, this._objects);
         } else if (obj.userData.isNativeLine) {
-            obj.geometry.setDrawRange(0, Math.round(value * obj.userData.totalPointCount));
+            applyNativeLineDrawRange(obj, value);
         } else if (obj.userData.isPolyline) {
             applyFatLineDrawRange(obj, value);
         } else if (obj.userData.isParametricTube) {
@@ -22271,7 +22319,9 @@ export class ThreeJSViewer {
                     let drawRange = 1.0;
                     const geom = obj.geometry;
                     if (geom) {
-                        if (obj.userData.isNativeLine || obj.userData.isPoints) {
+                        if (obj.userData.lineFrontier && obj.userData.isNativeLine) {
+                            drawRange = obj.userData.pickDrawFrac;
+                        } else if (obj.userData.isNativeLine || obj.userData.isPoints) {
                             const total = obj.userData.totalPointCount;
                             const cnt = geom.drawRange.count;
                             drawRange = total > 0 && Number.isFinite(cnt) ? Math.min(cnt / total, 1.0) : 1.0;
@@ -23031,8 +23081,12 @@ export class ThreeJSViewer {
                                 obj.material.needsUpdate = true;
                             }
                             if (obj.userData.isNativeLine) {
-                                // Native line: plain per-vertex color attribute.
+                                // Native line: plain per-vertex color attribute;
+                                // a cut frontier vertex is restored and cut again.
+                                const cut = obj.userData.lineFrontier ? obj.userData.pickDrawFrac : null;
+                                if (cut != null) applyNativeLineDrawRange(obj, 1);
                                 obj.geometry.setAttribute('color', new THREE.Float32BufferAttribute(colorData, 3));
+                                if (cut != null) applyNativeLineDrawRange(obj, cut);
                             } else {
                                 // setColors rebuilds the instanceColorStart/End
                                 // instanced attributes on the LineGeometry; a
