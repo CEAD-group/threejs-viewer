@@ -5450,9 +5450,10 @@ const TUBE_TEXTURE_SLOTS = [['url', 'map'], ['normalUrl', 'normalMap'], ['roughn
  * @param {Float32Array} outTangents
  * @param {number} upX @param {number} upY @param {number} upZ
  * @param {number} fbX @param {number} fbY @param {number} fbZ
+ * @param {Uint8Array | null} [breakMask] a 1 at index i breaks the ribbon before point i
  */
 function computeMiterFrames(spine, nSpine, outFrames, outMiters, outTangents,
-                            upX, upY, upZ, fbX, fbY, fbZ) {
+                            upX, upY, upZ, fbX, fbY, fbZ, breakMask) {
     const inCone = new Uint8Array(nSpine);
     const nSeg = nSpine - 1;
     // Rolling segment directions — avoids a nSeg*3 scratch buffer on large
@@ -5494,8 +5495,12 @@ function computeMiterFrames(spine, nSpine, outFrames, outMiters, outTangents,
             if (len > 1e-12) { cX = dx / len; cY = dy / len; cZ = dz / len; }
         }
         const isEnd = i === 0 || i === nSpine - 1;
-        const inX  = isEnd ? cX : pX, inY  = isEnd ? cY : pY, inZ  = isEnd ? cZ : pZ;
-        const outX = cX, outY = cY, outZ = cZ;
+        // A ribbon ending or starting at a break is square to its own
+        // segment; the travel move across the break does not tilt it.
+        const endsHere = !isEnd && !!breakMask && !!breakMask[i + 1];
+        const startsHere = !isEnd && !endsHere && !!breakMask && !!breakMask[i];
+        const inX  = isEnd || startsHere ? cX : pX, inY  = isEnd || startsHere ? cY : pY, inZ  = isEnd || startsHere ? cZ : pZ;
+        const outX = endsHere ? pX : cX, outY = endsHere ? pY : cY, outZ = endsHere ? pZ : cZ;
         // Unit-bisector tangent.
         let tx = inX + outX, ty = inY + outY, tz = inZ + outZ;
         const tlen = Math.hypot(tx, ty, tz);
@@ -8211,7 +8216,7 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
         }
     } else {
         computeMiterFrames(spine, nSpine, localFrames, miters, tangents,
-                           upX, upY, upZ, fbX, fbY, fbZ);
+                           upX, upY, upZ, fbX, fbY, fbZ, breakMask);
     }
     // A joined vertex is beveled: its ring is the plain section in the
     // bisector plane, so every ring vertex lies on the revolved body.

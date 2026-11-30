@@ -2775,3 +2775,37 @@ def test_parametric_tube_texture_color_defaults_to_white_in_viewer(
     settle(viewer_client)
     info = viewer_page.evaluate(_TUBE_UV_INFO, "bare")
     assert info["hasMap"] and info["color"] == 0xFFFFFF
+
+
+@pytest.mark.parametrize("joins", ["miter", "round"])
+def test_ribbon_ends_at_a_break_are_square_to_their_own_segment(
+    viewer_client, viewer_page, joins
+):
+    """The ring before a break and the ring after it ignore the travel move
+    across the break: each ribbon's end rings match that ribbon drawn alone."""
+    first = [[-0.045, 0.0], [-0.001, 0.0], [0.0, 0.0]]
+    second = [[0.0, 0.001], [0.0, 0.016], [0.015, 0.016]]
+    read = """(id) => Array.from(window.threejsViewer._objects.get(id)
+        .geometry.attributes.position.array.slice(0, 36 * 3))"""
+    rings = {}
+    for name, xy, brk in (
+        ("first", first, None),
+        ("second", second, None),
+        ("both", first + second, [k == 3 for k in range(6)]),
+    ):
+        n = len(xy)
+        viewer_client.add_parametric_tube(
+            name,
+            np.column_stack([xy, np.zeros(n)]).astype(np.float32),
+            np.full(n, 0.02),
+            np.full(n, 0.004),
+            anchor="top",
+            lod=False,
+            joins=joins,
+            break_before=brk,
+        )
+        _wait_for_object(viewer_page, name)
+        rings[name] = np.asarray(viewer_page.evaluate(read, name)).reshape(-1, 6, 3)
+    # Six-vertex rings; the deposition bias moves the second ribbon by microns.
+    assert np.abs(rings["both"][:3] - rings["first"][:3]).max() < 1e-5
+    assert np.abs(rings["both"][3:6] - rings["second"][:3]).max() < 1e-4
