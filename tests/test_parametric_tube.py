@@ -2775,3 +2775,70 @@ def test_parametric_tube_texture_color_defaults_to_white_in_viewer(
     settle(viewer_client)
     info = viewer_page.evaluate(_TUBE_UV_INFO, "bare")
     assert info["hasMap"] and info["color"] == 0xFFFFFF
+
+
+_RIBBON_CASES = {
+    # Planar: the travel runs sideways from one ribbon's end to the next start.
+    "planar": [
+        [[-45, 0, 0], [-1, 0, 0], [0, 0, 0]],
+        [[0, 1, 0], [0, 16, 0], [15, 16, 0]],
+    ],
+    # Raster: the return ribbon runs back, then turns 90 degrees.
+    "reversing": [
+        [[0, 0, 0], [50, 0, 0]],
+        [[50, 30, 0], [30, 30, 0], [10, 30, 0], [10, 50, 0]],
+    ],
+    # A vertical ribbon after a horizontal one.
+    "vertical": [
+        [[0, 0, 0], [50, 0, 0]],
+        [[80, 0, 0], [80, 0, 40]],
+    ],
+    # A ribbon starting with a duplicated point for a width change.
+    "duplicate start": [
+        [[0, 0, 0], [0, 30, 0]],
+        [[10, 40, 0], [10, 40, 0], [60, 40, 0]],
+    ],
+}
+
+
+@pytest.mark.parametrize("joins", ["miter", "round"])
+@pytest.mark.parametrize("case", list(_RIBBON_CASES))
+def test_ribbons_across_a_break_match_each_ribbon_alone(
+    viewer_client, viewer_page, joins, case
+):
+    """A travel break separates two ribbons completely: each one's strip rings
+    are the rings of that ribbon drawn alone."""
+    ribbons = [np.asarray(r, np.float32) * 0.001 for r in _RIBBON_CASES[case]]
+    widths = [np.full(len(r), 0.02, np.float32) for r in ribbons]
+    if case == "duplicate start":
+        widths[1][1:] = 0.014
+    read = """([id, n]) => Array.from(window.threejsViewer._objects.get(id)
+        .geometry.attributes.position.array.slice(0, n * 18))"""
+
+    def rings(name, spine, w, brk=None):
+        viewer_client.add_parametric_tube(
+            name,
+            spine,
+            w,
+            np.full(len(spine), 0.004),
+            anchor="top",
+            lod=False,
+            joins=joins,
+            break_before=brk,
+        )
+        _wait_for_object(viewer_page, name)
+        got = viewer_page.evaluate(read, [name, len(spine)])
+        return np.asarray(got).reshape(len(spine), 6, 3)
+
+    n0 = len(ribbons[0])
+    both = rings(
+        "both",
+        np.vstack(ribbons),
+        np.concatenate(widths),
+        [k == n0 for k in range(n0 + len(ribbons[1]))],
+    )
+    first = rings("first", ribbons[0], widths[0])
+    second = rings("second", ribbons[1], widths[1])
+    # The deposition bias, scaled over the whole path, accounts for microns.
+    assert np.abs(both[:n0] - first).max() < 1e-4
+    assert np.abs(both[n0:] - second).max() < 1e-4
