@@ -363,6 +363,58 @@ def test_round_join_budget_coarsens_every_corner_alike(viewer_client, viewer_pag
     assert capped["total"] < opened["total"]
 
 
+def test_round_join_budget_keeps_one_pair_for_every_corner_that_fits(
+    viewer_client, viewer_page
+):
+    """When even one pair per corner exceeds the fan budget but one pair per
+    corner fits, equal corners all keep one pair instead of tying out."""
+    n = 402
+    # Steps exact in float32, so every interior vertex turns by exactly 135 degrees.
+    steps = np.array([[0.125, 0.0], [-0.125, 0.125]])[np.arange(n - 1) % 2]
+    xy = np.vstack([[0.0, 0.0], steps.cumsum(axis=0)])
+    spine = np.column_stack([xy, np.zeros(n)]).astype(np.float32)
+    viewer_client.add_parametric_tube(
+        "zig",
+        spine,
+        np.full(n, 0.02),
+        np.full(n, 0.004),
+        anchor="top",
+        lod=False,
+        joins="round",
+    )
+    _wait_for_object(viewer_page, "zig")
+    got = viewer_page.evaluate(READ, "zig")
+    assert len(got["joints"]) == n - 2
+    assert set(np.diff(got["jointStart"])) == {1}
+
+
+def test_round_join_trim_stays_within_its_ribbon(viewer_client, viewer_page):
+    """A travel break ends the fold trim's search: a second ribbon after the
+    break leaves the first ribbon's vertices where they are without it."""
+    first = [[-0.045, 0.0], [-0.001, 0.0], [0.0, 0.0]]
+    second = [[0.0, 0.001], [0.0, 0.016], [0.015, 0.016]]
+    for name, xy in (("alone", first), ("both", first + second)):
+        n = len(xy)
+        viewer_client.add_parametric_tube(
+            name,
+            np.column_stack([xy, np.zeros(n)]).astype(np.float32),
+            np.full(n, 0.02),
+            np.full(n, 0.004),
+            anchor="top",
+            lod=False,
+            joins="round",
+            break_before=[k == 3 for k in range(n)],
+        )
+        _wait_for_object(viewer_page, name)
+    alone = np.asarray(viewer_page.evaluate(READ, "alone")["positions"])
+    both = np.asarray(viewer_page.evaluate(READ, "both")["positions"])
+    # The first two rings of six vertices (the last one takes its frame from
+    # the break, as a miter does); the deposition bias moves them by microns.
+    m = 2 * 6 * 3
+    moved = np.linalg.norm((both[:m] - alone[:m]).reshape(-1, 3), axis=1)
+    assert moved.max() < 1e-4
+
+
 def _stacked_corner_fixture():
     """A real program excerpt: 801 points, seven layers of 90 degree corners
     with 1 mm stub segments, in metres."""

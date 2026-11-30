@@ -3595,11 +3595,13 @@ function markTubeJoins(spine, widths, heights, nSpine, breakMask, tolFrac, eps, 
         let q = 0;
         for (let i = 0; i < nSpine; i++) if (outRings[i]) ranked[q++] = spikes[i];
         ranked.sort();
-        const cut = ranked[Math.max(0, joints - Math.max(0, Math.floor(maxPairs)) - 1)];
+        const keep = Math.max(0, Math.floor(maxPairs));
+        // Every corner gets one pair when they all fit, ties included.
+        const cut = keep >= joints ? -Infinity : ranked[joints - keep - 1];
         joints = 0;
         for (let i = 0; i < nSpine; i++) {
             if (!outRings[i]) continue;
-            if (spikes[i] > cut && maxPairs >= 1) { outRings[i] = 1; joints++; }
+            if (spikes[i] > cut && keep >= 1) { outRings[i] = 1; joints++; }
             else outRings[i] = 0;
         }
     }
@@ -5856,24 +5858,36 @@ function trimTubeFolds(positions, spine, widths, heights, nSpine, nCs, breakMask
     // Rings that can be folded at all: the ones with a prism in reach and every fan ring.
     const maybe = new Uint8Array(nSeq);
     for (let r = 0; r < nSeq; r++) if (seqRole[r] === 2) maybe[r] = 1;
+    // A ring folds only against prisms of its own connected run: first and
+    // last segment of the run each station belongs to.
+    const runFirst = new Int32Array(nSpine), runLast = new Int32Array(nSpine);
+    for (let i = 0, f = 0; i < nSpine; i++) {
+        if (i && breakMask && breakMask[i]) f = i;
+        runFirst[i] = f;
+    }
+    for (let i = nSpine - 1, l = nSeg - 1; i >= 0; i--) {
+        if (i < nSpine - 1 && breakMask && breakMask[i + 1]) l = i - 1;
+        runLast[i] = l;
+    }
     let anyActive = false;
     for (let r = 0; r < nSeq; r++) {
         const st = seqStation[r], role = seqRole[r], w = reach[st];
+        const kMin = runFirst[st], kMax = runLast[st];
         if (!(w > 0)) continue;
         const pad = (1.25 / TUBE_TRIM_REACH) * w;
         // A joint's own turn already separates its two prisms.
         let k = role === 1 || role === 2 ? st : aheadFrom[st];
-        if (k < nSeg && arc[k] - arc[st] <= w) {
+        if (k <= kMax && arc[k] - arc[st] <= w) {
             const lim = 2 * arc[k] - arc[st] + pad;
             let e = k;
-            while (e + 1 < nSeg && arc[e + 1] <= lim) e++;
+            while (e + 1 <= kMax && arc[e + 1] <= lim) e++;
             ahead0[r] = k; ahead1[r] = e; anyActive = true;
         }
         k = role >= 2 ? st - 1 : behindTo[st];
-        if (k >= 0 && arc[st] - arc[k + 1] <= w) {
+        if (k >= kMin && arc[st] - arc[k + 1] <= w) {
             const lim = 2 * arc[k + 1] - arc[st] - pad;
             let e = k;
-            while (e > 0 && arc[e] >= lim) e--;
+            while (e > kMin && arc[e] >= lim) e--;
             behind0[r] = e; behind1[r] = k; anyActive = true;
         }
         if (behind1[r] < 0 && ahead1[r] < 0) continue;
