@@ -8,6 +8,8 @@ import pytest
 
 from conftest import frames, settle
 
+from threejs_viewer import Animation
+
 pytestmark = pytest.mark.browser
 
 _POSE_JS = "() => window.threejsViewer.getCameraPose()"
@@ -544,6 +546,176 @@ def test_fat_line_recolour_keeps_the_cut(viewer_client, viewer_page):
     assert whole["col"][3:6] == pytest.approx(
         whole["col"][6:9]
     )  # vertex 1 colour restored
+
+
+_NATIVE_FRONTIER_JS = """(id) => { const o = window.threejsViewer.getObject(id);
+    const a = o.geometry.getAttribute('position').array;
+    const c = o.geometry.getAttribute('color').array;
+    return { count: o.geometry.drawRange.count, pos: Array.from(a), col: Array.from(c),
+             frontier: o.userData.lineFrontier ? [o.userData.lineFrontier.seg, o.userData.lineFrontier.w] : null }; }"""
+
+
+def test_native_line_draw_range_cuts_inside_a_segment(viewer_client, viewer_page):
+    """A fractional draw range on a connected native line draws the last segment
+    up to the exact point, as on a fat line: the frontier vertex and its colour
+    are interpolated, restored when the frontier moves on, and picks stop there."""
+    pts = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32)
+    colors = np.array(
+        [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]], dtype=np.uint8
+    )
+    viewer_client.add_polyline("p", pts, colors=colors, fat=False)
+    _top_view(viewer_client)
+    settle(viewer_client)
+    assert viewer_page.evaluate(
+        "() => window.threejsViewer.hasFeature('native_line_draw_frontier')"
+    )
+    full = viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")
+    assert full["count"] == 4
+    viewer_client.set_draw_range("p", 1.25 / 3)  # a quarter into the second segment
+    settle(viewer_client)
+    cut = viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")
+    assert cut["count"] == 3 and cut["frontier"][0] == 1
+    assert cut["frontier"][1] == pytest.approx(0.25, abs=1e-5)
+    assert cut["pos"][6:9] == pytest.approx([1.0, 0.25, 0.0], abs=1e-6)  # vertex 2
+    assert cut["pos"][:6] == full["pos"][:6] and cut["pos"][9:] == full["pos"][9:]
+    lerp = [
+        a + 0.25 * (b - a)
+        for a, b in zip(full["col"][3:6], full["col"][6:9], strict=True)
+    ]
+    assert cut["col"][6:9] == pytest.approx(lerp, abs=1e-5)
+    # Hover beyond the cut finds nothing; before it, the segment.
+    viewer_page.evaluate("() => window.threejsViewer.enablePolylinePicking({})")
+    picks = viewer_page.evaluate(
+        """([a, b]) => { const pp = window.threejsViewer._polylinePick; return [a, b].map(([x, y]) => pp._pickAt(x, y)); }""",
+        [
+            viewer_page.evaluate(_PROJECT_JS, [1, 0.1, 0]),
+            viewer_page.evaluate(_PROJECT_JS, [1, 0.6, 0]),
+        ],
+    )
+    assert picks[0] is not None and picks[0]["segment"] == 1
+    assert picks[1] is None
+    # Moving on restores the vertex; whole values keep whole vertices.
+    viewer_client.set_draw_range("p", 2 / 3)
+    settle(viewer_client)
+    again = viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")
+    assert again["count"] == 3 and again["frontier"] is None
+    assert again["pos"] == full["pos"] and again["col"] == full["col"]
+    # The ends: 0 draws nothing, 1 draws every vertex.
+    viewer_client.set_draw_range("p", 0.0)
+    settle(viewer_client)
+    assert viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")["count"] <= 1
+    viewer_client.set_draw_range("p", 1.0)
+    settle(viewer_client)
+    assert viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")["count"] == 4
+
+
+def test_native_line_reveal_channel_moves_the_frontier_every_step(
+    viewer_client, viewer_page
+):
+    """The draw_ranges animation channel grows a native line smoothly: between
+    two points every playhead position gives its own frontier point."""
+    pts = np.array([[0, 0, 0], [3, 0, 0], [3, 3, 0]], dtype=np.float32)
+    colors = np.array([[255, 0, 0], [0, 255, 0], [0, 0, 255]], dtype=np.uint8)
+    viewer_client.add_polyline("p", pts, colors=colors, fat=False)
+    anim = Animation(loop=False)
+    anim.set_frame_times(np.array([0.0, 2.0]))
+    anim.set_draw_range_data(["p"], np.array([[0.0], [1.0]]))
+    viewer_client.load_animation(anim)
+    settle(viewer_client)
+    viewer_page.evaluate("() => window.threejsViewer.setAnimationPlaying(false)")
+    seen = []
+    for t in (0.2, 0.4, 0.6, 1.5):
+        viewer_page.evaluate("(t) => window.threejsViewer.seekAnimationTime(t)", t)
+        frames(viewer_page, 2)
+        cut = viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")
+        seg = cut["frontier"][0]
+        seen.append((cut["count"], cut["pos"][(seg + 1) * 3 : (seg + 1) * 3 + 3]))
+    assert [c for c, _ in seen] == [2, 2, 2, 3]
+    assert [xyz for _, xyz in seen] == [
+        pytest.approx(xyz, abs=1e-5)
+        for xyz in ([0.6, 0, 0], [1.2, 0, 0], [1.8, 0, 0], [3, 1.5, 0])
+    ]
+    # Vertex 1 is back in place once the frontier is past it.
+    assert viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")["pos"][3:6] == [3, 0, 0]
+
+
+def test_native_line_recolour_keeps_the_cut(viewer_client, viewer_page):
+    """New colours on a native line cut inside a segment keep the cut, with the
+    cut point's colour taken from the new colours."""
+    pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]], dtype=np.float32)
+    viewer_client.add_polyline(
+        "p", pts, colors=np.array([[255, 0, 0]] * 3, dtype=np.uint8), fat=False
+    )
+    viewer_client.set_draw_range("p", 0.25)  # half of the first segment
+    viewer_client.update_polyline_colors(
+        "p", np.array([[0, 0, 1.0], [0, 1.0, 0], [0, 1.0, 0]])
+    )
+    settle(viewer_client)
+    cut = viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")
+    assert cut["count"] == 2 and cut["frontier"][1] == pytest.approx(0.5)
+    assert cut["pos"][3:6] == pytest.approx([0.5, 0, 0], abs=1e-6)
+    start, end = cut["col"][0:3], cut["col"][3:6]
+    assert end[1] > 0 and end[2] > 0 and end[1] < 1 and end[2] < start[2]
+    viewer_client.set_draw_range("p", 1.0)
+    settle(viewer_client)
+    whole = viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")
+    assert whole["count"] == 3 and whole["pos"][3:6] == pytest.approx([1, 0, 0])
+    assert whole["col"][3:6] == pytest.approx(whole["col"][6:9])
+
+
+@pytest.mark.parametrize("fat", [False, True])
+def test_line_cut_before_first_render_keeps_whole_bounds(
+    viewer_client, viewer_page, fat
+):
+    """A hidden line first shown cut short keeps the bounds of the whole line,
+    so the rest is not culled once it is revealed."""
+    pts = np.array([[0, 0, 0], [100, 0, 0]], dtype=np.float32)
+    viewer_client.add_polyline("p", pts, fat=fat, visible=False)
+    viewer_client.set_draw_range("p", 0.1)
+    viewer_client.set_visible("p", True)
+    settle(viewer_client)
+    frames(viewer_page, 2)
+    viewer_client.set_draw_range("p", 1.0)
+    settle(viewer_client)
+    frames(viewer_page, 2)
+    bounds = viewer_page.evaluate(
+        """(id) => { const g = window.threejsViewer.getObject(id).geometry;
+            return [g.boundingSphere.center.x, g.boundingSphere.radius, g.boundingBox.max.x]; }""",
+        "p",
+    )
+    assert bounds == pytest.approx([50, 50, 100], abs=1e-3)
+
+
+@pytest.mark.parametrize("fat", [False, True])
+def test_line_reports_the_requested_draw_range(viewer_client, viewer_page, fat):
+    """query_scene reports the fraction that was set, at a station and between
+    stations alike."""
+    pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], dtype=np.float32)
+    viewer_client.add_polyline("p", pts, fat=fat)
+    settle(viewer_client)
+    for f in (0.0, 1 / 3, 0.5, 2 / 3, 1.0):
+        viewer_client.set_draw_range("p", f)
+        got = viewer_client.query_scene()["objects"]["p"]["drawRange"]
+        assert got == pytest.approx(f), f
+
+
+def test_hidden_line_bounds_its_pending_uploads(viewer_client, viewer_page):
+    """A hidden line is not uploaded, so moving its frontier must not pile up
+    update ranges; the merged range still covers every changed vertex."""
+    pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], dtype=np.float32)
+    viewer_client.add_polyline("p", pts, fat=False)
+    settle(viewer_client)
+    ranges = viewer_page.evaluate(
+        """() => { const v = window.threejsViewer, o = v._objects.get('p');
+            o.visible = false;
+            for (let i = 0; i < 5000; i++) v._setDrawRange('p', i % 2 ? 0.1 : 0.9);
+            return o.geometry.attributes.position.updateRanges.map((r) => [r.start, r.count]); }"""
+    )
+    assert len(ranges) <= 8
+    covered = set()
+    for start, count in ranges:
+        covered.update(range(start, start + count))
+    assert set(range(3, 6)) <= covered and set(range(9, 12)) <= covered
 
 
 def test_bottom_inset_lifts_the_gizmo_stack(viewer_client, viewer_page):
