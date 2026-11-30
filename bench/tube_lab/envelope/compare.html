@@ -1,0 +1,317 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Bead envelope comparisons</title>
+<style>
+  * {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+    background: #f6f5ef;
+    color: #182b31;
+    font:
+      16px system-ui,
+      sans-serif;
+  }
+  main {
+    margin: 28px auto;
+    padding: 0 26px;
+    max-width: 1800px;
+  }
+  h1 {
+    font:
+      500 34px Georgia,
+      serif;
+    margin: 4px 0 14px;
+  }
+  header,
+  .controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 18px;
+  }
+  header {
+    justify-content: space-between;
+  }
+  select,
+  button {
+    font: inherit;
+    color: inherit;
+    background: white;
+    border: 1px solid #bbc6c5;
+    border-radius: 4px;
+    padding: 5px 9px;
+  }
+  #row {
+    display: flex;
+    border: 1px solid #c3ceca;
+    margin-top: 20px;
+    background: #fff;
+  }
+  article {
+    flex: 1;
+    min-width: 0;
+    border-right: 1px solid #c3ceca;
+    padding: 12px 15px;
+  }
+  article:last-child {
+    border: none;
+  }
+  h2 {
+    font-size: 17px;
+    margin: 0 0 4px;
+  }
+  .stat,
+  footer {
+    font-size: 13px;
+    color: #45595d;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: min(59vh, 570px);
+    background: #eef2ee;
+    touch-action: none;
+    cursor: grab;
+  }
+  footer {
+    margin-top: 12px;
+  }
+  #caption {
+    font-size: 17px;
+    max-width: 950px;
+    min-height: 24px;
+    margin: 0;
+  }
+</style>
+<main>
+  <header>
+    <h1>Bead envelope comparisons</h1>
+    <div class="controls">
+      <select id="scene" aria-label="Scene"></select
+      ><label><input id="wire" type="checkbox" /> Mesh edges</label
+      ><button id="reset">Reset view</button>
+    </div>
+  </header>
+  <p id="caption"></p>
+  <div id="row"></div>
+  <canvas id="view"></canvas>
+  <footer>
+    Shared orthographic camera · Drag to rotate · Scroll to zoom · Geometry
+    shown in millimetres
+  </footer>
+</main>
+<script id="bundle" type="application/json">
+  PAYLOAD
+</script>
+<script>
+  const bundle = JSON.parse(document.querySelector("#bundle").textContent);
+  const canvas = document.querySelector("#view"),
+    select = document.querySelector("#scene"),
+    wire = document.querySelector("#wire");
+  const gl = canvas.getContext("webgl2", {
+    antialias: true,
+    preserveDrawingBuffer: true,
+  });
+  if (!gl) throw Error("WebGL 2 required");
+  const vs = `#version 300 es
+in vec3 position;
+uniform vec3 center,right,up,eye;
+uniform vec2 scale;
+out vec3 pos;
+void main(){vec3 p=position-center;pos=position;gl_Position=vec4(dot(p,right)*scale.x,dot(p,up)*scale.y,-dot(p,eye)/3000.,1.);gl_PointSize=4.;}`;
+  const fs = `#version 300 es
+precision highp float;
+in vec3 pos;uniform int mode; uniform vec3 eye;out vec4 color;
+void main(){if(mode==1){color=vec4(.12,.31,.34,1.);return;}if(mode==2){color=vec4(.72,.29,.09,1.);return;}vec3 n=normalize(cross(dFdx(pos),dFdy(pos)));float l=.36+.64*max(0.,dot(n,normalize(vec3(-.4,-.35,.85))));color=vec4(vec3(.25,.62,.66)*l+.13,1.);}`;
+  const prog = gl.createProgram();
+  for (const [type, src] of [
+    [gl.VERTEX_SHADER, vs],
+    [gl.FRAGMENT_SHADER, fs],
+  ]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+      throw Error(gl.getShaderInfoLog(s));
+    gl.attachShader(prog, s);
+  }
+  gl.linkProgram(prog);
+  gl.useProgram(prog);
+  const attr = gl.getAttribLocation(prog, "position");
+  const loc = Object.fromEntries(
+    ["right", "up", "eye", "center", "scale", "mode"].map((k) => [
+      k,
+      gl.getUniformLocation(prog, k),
+    ]),
+  );
+  const labels = {
+    input: "Input spine",
+    viewer: "Viewer baseline",
+    solid: "3D swept union",
+    lift: "Projected solid + lift",
+    offset: "2D offsets + lift",
+    sector: "Local joint sectors",
+  };
+  const views = bundle.views;
+  for (const key of Object.keys(views)) {
+    const o = new Option(views[key].title, key);
+    select.add(o);
+  }
+  let state,
+    az,
+    el,
+    extent,
+    center,
+    generation = 0,
+    panels = [];
+  async function array(encoded, Type) {
+    const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+    const stream = new Blob([bytes])
+      .stream()
+      .pipeThrough(new DecompressionStream("deflate"));
+    return new Type(await new Response(stream).arrayBuffer());
+  }
+  function buffer(data, target) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(target, b);
+    gl.bufferData(target, data, gl.STATIC_DRAW);
+    return b;
+  }
+  async function load(key) {
+    window.ready = false;
+    const token = ++generation;
+    state = views[key];
+    select.value = key;
+    document.querySelector("#caption").textContent = state.caption;
+    const model = bundle.scenes[state.scene];
+    const next = [];
+    for (const [method, m] of Object.entries(model)) {
+      const v = await array(m.v, Float32Array),
+        f = await array(m.f, Uint32Array);
+      const edge = method === "input" ? f : new Uint32Array(2 * f.length);
+      if (method !== "input")
+        for (let i = 0, j = 0; i < f.length; i += 3) {
+          edge.set([f[i], f[i + 1], f[i + 1], f[i + 2], f[i + 2], f[i]], j);
+          j += 6;
+        }
+      const line = buffer(edge, gl.ELEMENT_ARRAY_BUFFER);
+      next.push({
+        method,
+        stat: m.stat,
+        v: buffer(v, gl.ARRAY_BUFFER),
+        f: buffer(f, gl.ELEMENT_ARRAY_BUFFER),
+        line,
+        n: f.length,
+        ne: edge.length,
+        nv: v.length / 3,
+      });
+    }
+    function drop(list) {
+      for (const p of list)
+        for (const k of ["v", "f", "line"]) gl.deleteBuffer(p[k]);
+    }
+    if (token !== generation) {
+      drop(next);
+      return;
+    }
+    drop(panels);
+    panels = next;
+    row.replaceChildren();
+    for (const p of panels) {
+      const item = document.createElement("article");
+      const h = document.createElement("h2"),
+        s = document.createElement("span");
+      h.textContent = labels[p.method];
+      s.className = "stat";
+      s.textContent = p.stat;
+      item.append(h, s);
+      row.append(item);
+    }
+    resetView();
+    window.ready = true;
+  }
+  function resetView() {
+    [az, el, extent] = state.camera;
+    center = state.center;
+    draw();
+  }
+  function draw() {
+    const dpr = window.devicePixelRatio || 1,
+      w = Math.round(canvas.clientWidth * dpr),
+      h = Math.round(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    gl.clearColor(0.93, 0.95, 0.94, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    const ca = Math.cos(az),
+      sa = Math.sin(az),
+      ce = Math.cos(el),
+      se = Math.sin(el);
+    gl.uniform3fv(loc.eye, [ca * ce, sa * ce, se]);
+    gl.uniform3fv(loc.right, [-sa, ca, 0]);
+    gl.uniform3fv(loc.up, [-ca * se, -sa * se, ce]);
+    gl.uniform3fv(loc.center, center);
+    for (let i = 0; i < panels.length; i++) {
+      const p = panels[i],
+        x = Math.round((w * i) / panels.length),
+        dw = Math.round((w * (i + 1)) / panels.length) - x;
+      gl.viewport(x, 0, dw, h);
+      gl.uniform2f(loc.scale, 2 / extent, (2 * dw) / (extent * h));
+      gl.bindBuffer(gl.ARRAY_BUFFER, p.v);
+      gl.enableVertexAttribArray(attr);
+      gl.vertexAttribPointer(attr, 3, gl.FLOAT, false, 0, 0);
+      if (p.method === "input") {
+        gl.uniform1i(loc.mode, 1);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, p.f);
+        gl.drawElements(gl.LINES, p.n, gl.UNSIGNED_INT, 0);
+        gl.depthFunc(gl.LEQUAL);
+        gl.uniform1i(loc.mode, 2);
+        gl.drawArrays(gl.POINTS, 0, p.nv);
+        gl.depthFunc(gl.LESS);
+      } else {
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset(1, 1);
+        gl.uniform1i(loc.mode, 0);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, p.f);
+        gl.drawElements(gl.TRIANGLES, p.n, gl.UNSIGNED_INT, 0);
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        if (wire.checked) {
+          gl.uniform1i(loc.mode, 1);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, p.line);
+          gl.drawElements(gl.LINES, p.ne, gl.UNSIGNED_INT, 0);
+        }
+      }
+    }
+  }
+  let last;
+  canvas.onpointerdown = (e) => {
+    last = [e.clientX, e.clientY];
+    canvas.setPointerCapture(e.pointerId);
+  };
+  canvas.onpointermove = (e) => {
+    if (!last) return;
+    az -= (e.clientX - last[0]) * 0.009;
+    el = Math.min(1.56, Math.max(-1.56, el + (e.clientY - last[1]) * 0.009));
+    last = [e.clientX, e.clientY];
+    draw();
+  };
+  canvas.onpointerup = canvas.onpointercancel = () => (last = null);
+  canvas.onwheel = (e) => {
+    e.preventDefault();
+    extent = Math.max(1, Math.min(1500, extent * Math.exp(0.001 * e.deltaY)));
+    draw();
+  };
+  document.querySelector("#reset").onclick = resetView;
+  wire.onchange = draw;
+  select.onchange = () => load(select.value);
+  window.addEventListener("resize", () => {
+    if (panels.length) draw();
+  });
+  window.showScene = load;
+  load(Object.keys(views)[0]);
+</script>
