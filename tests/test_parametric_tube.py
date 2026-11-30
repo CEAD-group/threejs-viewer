@@ -2801,6 +2801,7 @@ _RIBBON_CASES = {
 }
 
 
+@pytest.mark.browser
 @pytest.mark.parametrize("joins", ["miter", "round"])
 @pytest.mark.parametrize("case", list(_RIBBON_CASES))
 def test_ribbons_across_a_break_match_each_ribbon_alone(
