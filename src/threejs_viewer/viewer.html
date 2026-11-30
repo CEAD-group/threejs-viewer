@@ -7610,6 +7610,10 @@ function trimTubeFolds(positions, spine, widths, heights, nSpine, nCs, breakMask
     // Those ranges cut down to the prisms the ring's own vertices can touch
     // (even r behind, odd r ahead).
     const near0 = new Int32Array(nSeq * 2), near1 = new Int32Array(nSeq * 2).fill(-1);
+    const ringOff = new Float64Array(nCs * 2);
+    // Rings that can be folded at all: the ones with a prism in reach and every fan ring.
+    const maybe = new Uint8Array(nSeq);
+    for (let r = 0; r < nSeq; r++) if (seqRole[r] === 2) maybe[r] = 1;
     let anyActive = false;
     for (let r = 0; r < nSeq; r++) {
         const st = seqStation[r], role = seqRole[r], w = reach[st];
@@ -7631,12 +7635,13 @@ function trimTubeFolds(positions, spine, widths, heights, nSpine, nCs, breakMask
             behind0[r] = e; behind1[r] = k; anyActive = true;
         }
         if (behind1[r] < 0 && ahead1[r] < 0) continue;
-        // The ring's largest distance from its station bounds what it touches.
+        // The ring's vertices relative to its station, and the farthest one.
         const cx = px[st], cy = py[st];
         let ext = 0;
         for (let j = 0; j < nCs; j++) {
             const o = (seqBase[r] + j) * 3, x = positions[o], y = positions[o + 1], z = positions[o + 2];
             const dx = x * e1x + y * e1y + z * e1z - cx, dy = x * e2x + y * e2y + z * e2z - cy;
+            ringOff[j * 2] = dx; ringOff[j * 2 + 1] = dy;
             if (dx * dx + dy * dy > ext) ext = dx * dx + dy * dy;
         }
         ext = Math.sqrt(ext);
@@ -7648,12 +7653,26 @@ function trimTubeFolds(positions, spine, widths, heights, nSpine, nCs, breakMask
                 const rx = cx - px[c], ry = cy - py[c];
                 const along = rx * sdx[c] + ry * sdy[c];
                 const len = slen[c] > 0 ? slen[c] : Math.hypot(px[c + 1] - px[c], py[c + 1] - py[c]);
-                if (Math.abs(rx * sdy[c] - ry * sdx[c]) >= half + ext
+                const lat = rx * sdy[c] - ry * sdx[c];
+                if (Math.abs(lat) >= half + ext
                     || along <= -half * overA[c] - ext || along >= len + half * overB[c] + ext) continue;
+                // A gentle curve passes that test all along, but none of its
+                // ring vertices is between this prism's end planes.
+                const bx = cx - px[c + 1], by = cy - py[c + 1], body = isJoint[c + 1] ? half * half : -1;
+                let any = false;
+                for (let j = 0; j < nCs && !any; j++) {
+                    const ox = ringOff[j * 2], oy = ringOff[j * 2 + 1];
+                    const ex = bx + ox, ey = by + oy;
+                    any = (Math.abs(lat + ox * sdy[c] - oy * sdx[c]) < half
+                        && (rx + ox) * sax[c] + (ry + oy) * say[c] > 0 && ex * sbx[c] + ey * sby[c] < 0)
+                        || ex * ex + ey * ey < body;
+                }
+                if (!any) continue;
                 if (n1 < 0) n0 = c;
                 n1 = c;
             }
             near0[r * 2 + side] = n0; near1[r * 2 + side] = n1;
+            if (n1 >= 0) maybe[r] = 1;
         }
     }
     if (!anyActive) return 0;
@@ -7968,7 +7987,7 @@ function trimTubeFolds(positions, spine, widths, heights, nSpine, nCs, breakMask
                 if (runStart >= 0) trimRun(group, runStart, r - 1, hasA, ownA, false, -1);
                 runStart = -1; piece = r;
             }
-            if (folded(r, j)) {
+            if (maybe[r] && folded(r, j)) {
                 if (runStart < 0) {
                     runStart = r; hasA = r > piece;
                     if (hasA) { edgePoint(SA, group, r - 1, r - 1, 0); ownA = edgeSegment(r - 1, r); }
