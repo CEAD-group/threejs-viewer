@@ -7036,6 +7036,7 @@ ${earcut2D.toString()}
 const MESH_CAP_HOLE_RATIO = ${MESH_CAP_HOLE_RATIO};
 const MESH_CAP_BOUNDARY_RATIO = ${MESH_CAP_BOUNDARY_RATIO};
 ${sliceMeshClipCap.toString()}
+${tubeKeepBreakStations.toString()}
 
 
 // ---- Geometry build (plain math, no Three.js) ----
@@ -7251,16 +7252,17 @@ self.onmessage = function(e) {
     }
 
     // Merge kept indices (deduplicate boundaries)
-    const keptRaw = new Uint32Array(totalKept);
+    const merged = new Uint32Array(totalKept);
     let j = 0;
     for (let ci = 0; ci < nChunks; ci++) {
         const kept = cached.chunkIndices[ci];
         for (let k = 0; k < kept.length; k++) {
-            if (j > 0 && kept[k] === keptRaw[j-1]) continue;
-            keptRaw[j++] = kept[k];
+            if (j > 0 && kept[k] === merged[j-1]) continue;
+            merged[j++] = kept[k];
         }
     }
-    const nRed = j;
+    const keptRaw = tubeKeepBreakStations(merged.subarray(0, j), tube.breakMask);
+    const nRed = keptRaw.length;
     const keptIndices = keptRaw.subarray(0, nRed);
 
     // Extract reduced arrays
@@ -7431,6 +7433,24 @@ function _augPerpDistSqSync(spine, widths, heights, ringColors, iP, iA, iB, wCol
  * @param {number} camX @param {number} camY @param {number} camZ
  * @param {number} [epsilonDivisor] Optional override; defaults to LOD_EPSILON_DIVISOR.
  */
+// LOD keeps both stations of every travel break, so the reduced pair across
+// a break is the travel move itself and the reveal passes it like the full
+// spine does. Shared with the LOD worker via toString(): keep it dependency-free.
+/**
+ * @param {ArrayLike<number>} kept - sorted kept spine indices
+ * @param {Uint8Array | null} breakMask
+ * @returns {Uint32Array}
+ */
+function tubeKeepBreakStations(kept, breakMask) {
+    const all = Array.from(kept);
+    for (let k = 1; breakMask && k < breakMask.length; k++) if (breakMask[k]) all.push(k - 1, k);
+    all.sort((a, b) => a - b);
+    const out = new Uint32Array(all.length);
+    let n = 0;
+    for (const v of all) if (n === 0 || out[n - 1] !== v) out[n++] = v;
+    return out.slice(0, n);
+}
+
 function distanceWeightedRDP(spine, widths, heights, ringColors, boundingRadius, nPoints, camX, camY, camZ, epsilonDivisor) {
     if (nPoints <= 2) {
         const indices = nPoints < 1 ? new Uint32Array(0)
@@ -25978,11 +25998,12 @@ class ThreeJSViewer {
                             }
                             const boundingRadius = Math.sqrt(_maxR2) + _maxHalfExtent;
                             const cam = this._camera;
-                            const { indices: keptIndices, minDist: _lodMinDist, maxDist: _lodMaxDist } = distanceWeightedRDP(
+                            const { indices: rdpIndices, minDist: _lodMinDist, maxDist: _lodMaxDist } = distanceWeightedRDP(
                                 spine, widths, heights, ringColors, boundingRadius, n,
                                 cam.position.x, cam.position.y, cam.position.z,
                                 lodCfg.epsilonDivisor,
                             );
+                            const keptIndices = tubeKeepBreakStations(rdpIndices, breakMask || null);
                             const nRed = keptIndices.length;
                             // Extract reduced arrays
                             buildSpine = new Float32Array(nRed * 3);

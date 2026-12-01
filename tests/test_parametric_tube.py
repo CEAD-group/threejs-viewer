@@ -814,6 +814,59 @@ def test_round_reveal_on_a_travel_move_stops_at_the_finished_bead(
     assert ends["bMin"] == pytest.approx(4.8, abs=1e-3), ends
 
 
+def _drawn_max_x(page, obj_id):
+    return page.evaluate(
+        """(id) => {
+            const g = window.threejsViewer._objects.get(id).geometry;
+            const idx = g.getIndex().array, pos = g.getAttribute('position').array;
+            const end = Math.min(idx.length, g.drawRange.start + g.drawRange.count);
+            let m = -Infinity;
+            for (let i = g.drawRange.start; i < end; i++) m = Math.max(m, pos[idx[i] * 3]);
+            return m;
+        }""",
+        obj_id,
+    )
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("lod", [False, True])
+def test_round_reveal_across_a_travel_move_with_lod(viewer_client, viewer_page, lod):
+    """LOD keeps the two stations of a travel break, so with LOD on the reveal
+    passes the travel move like it does at full resolution instead of treating
+    a whole simplified span as travel."""
+    x = np.concatenate([np.linspace(0, 9, 10), np.linspace(20, 30, 11)])
+    n = x.shape[0]
+    spine = np.column_stack([x, np.zeros(n), np.zeros(n)]).astype(np.float32)
+    mask = np.zeros(n, dtype=bool)
+    mask[10] = True
+    viewer_client.add_parametric_tube(
+        "tube",
+        spine=spine,
+        widths=np.full(n, 1.0, np.float32),
+        heights=np.full(n, 0.2, np.float32),
+        break_before=mask,
+        lod={"threshold": 0} if lod else False,
+        joins="round",
+    )
+    _wait_for_object(viewer_page, "tube")
+    if lod:
+        # The worker's rebuild, not only the main thread's first reduction:
+        # dispatch is armed by a camera move.
+        viewer_client.set_camera(position=[2000, -2000, 2000], target=[15, 0, 0])
+        settle(viewer_client)
+        viewer_page.evaluate("() => { window.threejsViewer._lodDirty = true; }")
+        viewer_page.wait_for_function(
+            "() => !!window.threejsViewer._objects.get('tube').userData.tubeLOD.lastTiming",
+            timeout=10000,
+        )
+    pairs = n - 1
+    # Before the travel, on it, and well into the second bead.
+    for frac, want in ((4.0 / pairs, 4.5), (9.5 / pairs, 9.5), (16.0 / pairs, 26.5)):
+        viewer_client.set_draw_range("tube", frac)
+        settle(viewer_client)
+        assert _drawn_max_x(viewer_page, "tube") == pytest.approx(want, abs=1e-3), frac
+
+
 @pytest.mark.browser
 def test_parametric_tube_break_before_survives_lod(viewer_client, viewer_page):
     """The break mask is remapped onto the LOD-reduced spine: with LOD forced
