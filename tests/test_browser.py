@@ -11477,6 +11477,26 @@ def _axis_control_state(viewer_page, id):
     )
 
 
+def _hover_axis_control(viewer_page, id):
+    """Move the pointer onto a control's handle until the viewer reports it hovered."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    viewer_page.evaluate(_GIZMO_TOPDOWN)
+    frames(viewer_page)
+    hovered = f"() => window.threejsViewer._axisControls.controls.get('{id}')._hovered === true"
+    # Re-aim on a miss: a slow runner can render a frame that moves the handle
+    # between projecting it and the pointer event arriving.
+    for attempt in range(5):
+        p = viewer_page.evaluate(_AXIS_CONTROL_HANDLE_PX, id)
+        viewer_page.mouse.move(p["x"] + attempt % 2, p["y"])
+        try:
+            _wait_for(viewer_page, hovered, timeout=1000)
+            return
+        except PlaywrightTimeoutError:
+            frames(viewer_page)
+    _wait_for(viewer_page, hovered)
+
+
 def _drag_axis_control(viewer_page, id, dx, dy, steps=10):
     viewer_page.evaluate(_GIZMO_TOPDOWN)
     p = viewer_page.evaluate(_AXIS_CONTROL_HANDLE_PX, id)
@@ -11738,14 +11758,7 @@ def test_axis_control_hover_highlights_handle(viewer_client, viewer_page):
     _wait_for(
         viewer_page, "() => window.threejsViewer._axisControls.controls.has('elz')"
     )
-    viewer_page.evaluate(_GIZMO_TOPDOWN)
-
-    p = viewer_page.evaluate(_AXIS_CONTROL_HANDLE_PX, "elz")
-    viewer_page.mouse.move(p["x"], p["y"])
-    _wait_for(
-        viewer_page,
-        "() => window.threejsViewer._axisControls.controls.get('elz')._hovered === true",
-    )
+    _hover_axis_control(viewer_page, "elz")
     # A fixed corner, not an offset from the handle: an offset risks landing
     # outside the default viewport, where a synthetic mouse move may not
     # deliver a real 'pointermove' at all.
@@ -11776,7 +11789,6 @@ def test_axis_control_custom_hover_color(viewer_client, viewer_page):
     _wait_for(
         viewer_page, "() => window.threejsViewer._axisControls.controls.has('elz')"
     )
-    viewer_page.evaluate(_GIZMO_TOPDOWN)
 
     def colors():
         return viewer_page.evaluate(
@@ -11788,12 +11800,7 @@ def test_axis_control_custom_hover_color(viewer_client, viewer_page):
     base = colors()
     assert base == {"line": 0x4488FF, "handle": 0x4488FF}
 
-    p = viewer_page.evaluate(_AXIS_CONTROL_HANDLE_PX, "elz")
-    viewer_page.mouse.move(p["x"], p["y"])
-    _wait_for(
-        viewer_page,
-        "() => window.threejsViewer._axisControls.controls.get('elz')._hovered === true",
-    )
+    _hover_axis_control(viewer_page, "elz")
     assert colors() == {"line": 0xFF0000, "handle": 0xFF0000}
 
     viewer_page.mouse.move(20, 20)
