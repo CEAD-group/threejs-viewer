@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.83
+
+### Volume-preserving bead ends, now the default (#374)
+
+- **Default change.** Round tube ends no longer add material. With the new `bead_ends="volume"` default, the strip stops short of each end point and the rounded end holds exactly the material of the strip it replaces, so a bead's volume is its path length times its section. A long bead five times as wide as high ends about 0.15 of its width past its end point instead of half its width. A bead shorter than about 0.7 of its width becomes an ellipse shorter than its width. Tapered beads keep their material too.
+- `bead_ends="nozzle"` gives the previous shape: a half disc reaching half the bead width past the end point.
+- The rule covers the tube's start and end, and with `joins="round"` both sides of every travel break. The progressive reveal follows the same rule using only the deposited path, so the revealed part of a bead has the shape of a bead that long, from the first frame on. Explicit section orientations are kept at the ends.
+- `bead_ends` is the last parameter of `add_parametric_tube` (and is forwarded by `add_toolpath`), so existing positional calls are unaffected.
+
+### Round caps at travel breaks (#373)
+
+- With `joins="round"`, both bead ends at a `break_before` get the same round cap as the tube's own start and end. With `joins="miter"`, breaks keep their flat caps at the spine points.
+- LOD simplification keeps both spine points around every break, on the main thread and in the LOD worker, so playback passes a travel move at every LOD level instead of freezing on the simplified span.
+
 ## 0.0.82
 
 ### Round tube joins (#367)
