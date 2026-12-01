@@ -692,10 +692,13 @@ def _tube_geom_probe(page, obj_id):
 
 
 @pytest.mark.browser
-def test_parametric_tube_break_before_splits_and_caps(viewer_client, viewer_page):
-    """A break_before at a spatial gap splits the tube into two strips, each
-    closed by a round cap like the tube's own ends: no triangle bridges the
-    gap, and the break's slot holds two revolution caps."""
+@pytest.mark.parametrize("joins", ["miter", "round"])
+def test_parametric_tube_break_before_splits_and_caps(
+    viewer_client, viewer_page, joins
+):
+    """A break_before at a spatial gap splits the tube into two closed strips
+    and no triangle bridges the gap. Mitered tubes close them with flat caps in
+    the pair's own slot; round joins close them with revolution caps."""
     n_cs = 6
     # Two collinear parts with a 4-unit gap: A at x∈[0,1], B at x∈[5,6].
     part_a = np.linspace(0.0, 1.0, 10, dtype=np.float32)
@@ -710,7 +713,12 @@ def test_parametric_tube_break_before_splits_and_caps(viewer_client, viewer_page
 
     # Same spine, no break → the reference (bridged) geometry.
     viewer_client.add_parametric_tube(
-        "tube_nobreak", spine=spine, widths=widths, heights=heights, lod=False
+        "tube_nobreak",
+        spine=spine,
+        widths=widths,
+        heights=heights,
+        lod=False,
+        joins=joins,
     )
     viewer_client.add_parametric_tube(
         "tube_break",
@@ -719,6 +727,7 @@ def test_parametric_tube_break_before_splits_and_caps(viewer_client, viewer_page
         heights=heights,
         break_before=mask,
         lod=False,
+        joins=joins,
     )
     _wait_for_object(viewer_page, "tube_nobreak")
     _wait_for_object(viewer_page, "tube_break")
@@ -726,24 +735,27 @@ def test_parametric_tube_break_before_splits_and_caps(viewer_client, viewer_page
     ref = _tube_geom_probe(viewer_page, "tube_nobreak")
     brk = _tube_geom_probe(viewer_page, "tube_break")
 
-    # The break's slot holds two caps of 8 revolution rings instead of one pair.
-    n_cap_rings = 8
-    cap_indices = n_cap_rings * n_cs * 6
-    assert brk["totalIndex"] == ref["totalIndex"] + 2 * cap_indices - n_cs * 6, (
-        ref,
-        brk,
-    )
+    if joins == "round":
+        # The break's slot holds two caps of 8 revolution rings instead of one pair.
+        n_cap_rings = 8
+        extra_idx = 2 * n_cap_rings * n_cs * 6 - n_cs * 6
+        extra_verts = 2 * n_cap_rings * n_cs
+        a_end, b_start = 1.2, 4.8  # half the width past each strip end
+    else:
+        # Flat fans in the pair's own slot, on one rim ring per side.
+        extra_idx, extra_verts = 0, 2 * n_cs
+        a_end, b_start = 1.0, 5.0
+    assert brk["totalIndex"] == ref["totalIndex"] + extra_idx, (ref, brk)
     assert brk["indexCount"] == brk["totalIndex"], brk
-    assert brk["vertexCount"] == ref["vertexCount"] + 2 * n_cap_rings * n_cs, (ref, brk)
+    assert brk["vertexCount"] == ref["vertexCount"] + extra_verts, (ref, brk)
     # The un-broken tube bridges the 4-unit gap (a long stray quad edge); the
     # broken tube must not — its longest edge stays within a single part.
     assert ref["maxEdge"] > 3.5, ref
     assert brk["maxEdge"] < 1.5, brk
 
-    # Round, not flat: each cap reaches half the bead width past its strip end.
     ends = _drawn_x_extent(viewer_page, "tube_break")
-    assert ends["aMax"] == pytest.approx(1.2, abs=1e-3), ends
-    assert ends["bMin"] == pytest.approx(4.8, abs=1e-3), ends
+    assert ends["aMax"] == pytest.approx(a_end, abs=1e-3), ends
+    assert ends["bMin"] == pytest.approx(b_start, abs=1e-3), ends
 
 
 def _drawn_x_extent(page, obj_id):
@@ -765,10 +777,12 @@ def _drawn_x_extent(page, obj_id):
 
 
 @pytest.mark.browser
-def test_reveal_on_a_travel_move_stops_at_the_finished_bead(viewer_client, viewer_page):
-    """While the draw range is on a travel move, the finished bead shows its
-    round end cap and nothing of the next bead is drawn; once the next bead
-    starts, its round start cap is drawn too."""
+def test_round_reveal_on_a_travel_move_stops_at_the_finished_bead(
+    viewer_client, viewer_page
+):
+    """With round joins, while the draw range is on a travel move the finished
+    bead shows its round end cap and nothing of the next bead is drawn; once
+    the next bead starts, its round start cap is drawn too."""
     part_a = np.linspace(0.0, 1.0, 10, dtype=np.float32)
     part_b = np.linspace(5.0, 6.0, 10, dtype=np.float32)
     x = np.concatenate([part_a, part_b])
@@ -783,6 +797,7 @@ def test_reveal_on_a_travel_move_stops_at_the_finished_bead(viewer_client, viewe
         heights=np.full(n, 0.2, np.float32),
         break_before=mask,
         lod=False,
+        joins="round",
     )
     _wait_for_object(viewer_page, "tube")
     pairs = n - 1

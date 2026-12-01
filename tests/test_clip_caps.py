@@ -632,8 +632,9 @@ def test_tube_cap_along_a_cornered_bead_follows_draw_range(
 
 
 @pytest.mark.browser
+@pytest.mark.parametrize("joins", ["miter", "round"])
 @pytest.mark.parametrize("worker", [False, True])
-def test_tube_break_pair_gets_no_cap(viewer_client, viewer_page, worker):
+def test_tube_break_pair_gets_no_cap(viewer_client, viewer_page, worker, joins):
     """A plane through a travel hop caps the bridging cone of an unbroken
     tube but nothing on a tube broken there."""
     page = viewer_page
@@ -644,13 +645,13 @@ def test_tube_break_pair_gets_no_cap(viewer_client, viewer_page, worker):
     mask[4] = 1  # break before (40, 0): the 30 -> 40 hop is not stitched
     w, h = np.full(n, 8.0), np.full(n, 3.0)
     viewer_client.add_parametric_tube(
-        "broken", spine, w, h, lod=False, break_before=mask
+        "broken", spine, w, h, lod=False, break_before=mask, joins=joins
     )
     viewer_client.add_parametric_tube(
         "bridged", spine, w, h, lod=False, position=[0, 20, 0]
     )
     viewer_client.set_clipping_caps(True)
-    # Between the two round caps, which reach 4 (half the width) into the hop.
+    # Between the two caps: round ones reach 4 (half the width) into the hop.
     viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=35, show_helper=False)
     settle(viewer_client)
     _wait_object(page, "broken")
