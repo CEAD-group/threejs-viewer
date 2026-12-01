@@ -3655,10 +3655,16 @@ class ViewerClient:
                 a genuine interior discontinuity (a rapid/travel hop between two
                 separate parts, or an end-wipe across empty space) renders as
                 two disconnected strips instead of a stray cone bridging the
-                gap. Each break's two open ends are closed with a flat cap so
-                the strips read as solid. ``break_before[0]`` has no pair before
-                it and is ignored. Breaks survive LOD simplification (they are
-                remapped onto the reduced spine). ``None`` (default) → the
+                gap. With ``joins="miter"`` each break's two open ends are
+                closed with a flat cap at the spine points. With
+                ``joins="round"`` they get the same round cap as the tube's
+                own start and end, which reaches half the bead width past
+                each spine point into the gap; leave at least the bead width
+                between two beads that must not touch. ``break_before[0]``
+                has no pair before it and is ignored. Breaks survive LOD
+                simplification: both spine points around a break are kept,
+                so the reveal passes the travel move at every LOD level.
+                ``None`` (default) → the
                 current fully-connected tube, byte-identical on the wire.
             texture: Optional image (path, or encoded PNG/JPEG/WebP bytes)
                 wrapped around the bead and repeated endlessly along it. The

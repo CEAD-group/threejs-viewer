@@ -4,6 +4,7 @@ import time
 
 import numpy as np
 import pytest
+from conftest import settle
 
 from threejs_viewer import Animation
 
@@ -691,10 +692,13 @@ def _tube_geom_probe(page, obj_id):
 
 
 @pytest.mark.browser
-def test_parametric_tube_break_before_splits_and_caps(viewer_client, viewer_page):
-    """A break_before at a spatial gap splits the tube into two capped strips:
-    no triangle bridges the gap, index layout (pacing) is unchanged vs the
-    un-broken tube, and the two flat caps add exactly 2*nCs vertices."""
+@pytest.mark.parametrize("joins", ["miter", "round"])
+def test_parametric_tube_break_before_splits_and_caps(
+    viewer_client, viewer_page, joins
+):
+    """A break_before at a spatial gap splits the tube into two closed strips
+    and no triangle bridges the gap. Mitered tubes close them with flat caps in
+    the pair's own slot; round joins close them with revolution caps."""
     n_cs = 6
     # Two collinear parts with a 4-unit gap: A at x∈[0,1], B at x∈[5,6].
     part_a = np.linspace(0.0, 1.0, 10, dtype=np.float32)
@@ -709,7 +713,12 @@ def test_parametric_tube_break_before_splits_and_caps(viewer_client, viewer_page
 
     # Same spine, no break → the reference (bridged) geometry.
     viewer_client.add_parametric_tube(
-        "tube_nobreak", spine=spine, widths=widths, heights=heights, lod=False
+        "tube_nobreak",
+        spine=spine,
+        widths=widths,
+        heights=heights,
+        lod=False,
+        joins=joins,
     )
     viewer_client.add_parametric_tube(
         "tube_break",
@@ -718,6 +727,7 @@ def test_parametric_tube_break_before_splits_and_caps(viewer_client, viewer_page
         heights=heights,
         break_before=mask,
         lod=False,
+        joins=joins,
     )
     _wait_for_object(viewer_page, "tube_nobreak")
     _wait_for_object(viewer_page, "tube_break")
@@ -725,15 +735,136 @@ def test_parametric_tube_break_before_splits_and_caps(viewer_client, viewer_page
     ref = _tube_geom_probe(viewer_page, "tube_nobreak")
     brk = _tube_geom_probe(viewer_page, "tube_break")
 
-    # Pacing parity: same index count / totalIndex (caps ride in the pair slot).
-    assert brk["indexCount"] == ref["indexCount"], (ref, brk)
-    assert brk["totalIndex"] == ref["totalIndex"], (ref, brk)
-    # One break adds two flat caps = 2 * nCs rim verts.
-    assert brk["vertexCount"] == ref["vertexCount"] + 2 * n_cs, (ref, brk)
+    if joins == "round":
+        # The break's slot holds two caps of 8 revolution rings instead of one pair.
+        n_cap_rings = 8
+        extra_idx = 2 * n_cap_rings * n_cs * 6 - n_cs * 6
+        extra_verts = 2 * n_cap_rings * n_cs
+        a_end, b_start = 1.2, 4.8  # half the width past each strip end
+    else:
+        # Flat fans in the pair's own slot, on one rim ring per side.
+        extra_idx, extra_verts = 0, 2 * n_cs
+        a_end, b_start = 1.0, 5.0
+    assert brk["totalIndex"] == ref["totalIndex"] + extra_idx, (ref, brk)
+    assert brk["indexCount"] == brk["totalIndex"], brk
+    assert brk["vertexCount"] == ref["vertexCount"] + extra_verts, (ref, brk)
     # The un-broken tube bridges the 4-unit gap (a long stray quad edge); the
     # broken tube must not — its longest edge stays within a single part.
     assert ref["maxEdge"] > 3.5, ref
     assert brk["maxEdge"] < 1.5, brk
+
+    ends = _drawn_x_extent(viewer_page, "tube_break")
+    assert ends["aMax"] == pytest.approx(a_end, abs=1e-3), ends
+    assert ends["bMin"] == pytest.approx(b_start, abs=1e-3), ends
+
+
+def _drawn_x_extent(page, obj_id):
+    """Largest drawn x of part A (x < 3) and smallest drawn x of part B."""
+    return page.evaluate(
+        """(id) => {
+            const g = window.threejsViewer._objects.get(id).geometry;
+            const idx = g.getIndex().array, pos = g.getAttribute('position').array;
+            const end = Math.min(idx.length, g.drawRange.start + g.drawRange.count);
+            let aMax = -Infinity, bMin = Infinity;
+            for (let i = g.drawRange.start; i < end; i++) {
+                const x = pos[idx[i] * 3];
+                if (x < 3) aMax = Math.max(aMax, x); else bMin = Math.min(bMin, x);
+            }
+            return { aMax, bMin: bMin === Infinity ? null : bMin };
+        }""",
+        obj_id,
+    )
+
+
+@pytest.mark.browser
+def test_round_reveal_on_a_travel_move_stops_at_the_finished_bead(
+    viewer_client, viewer_page
+):
+    """With round joins, while the draw range is on a travel move the finished
+    bead shows its round end cap and nothing of the next bead is drawn; once
+    the next bead starts, its round start cap is drawn too."""
+    part_a = np.linspace(0.0, 1.0, 10, dtype=np.float32)
+    part_b = np.linspace(5.0, 6.0, 10, dtype=np.float32)
+    x = np.concatenate([part_a, part_b])
+    n = x.shape[0]
+    spine = np.column_stack([x, np.zeros(n, np.float32), np.zeros(n, np.float32)])
+    mask = np.zeros(n, dtype=bool)
+    mask[10] = True
+    viewer_client.add_parametric_tube(
+        "tube",
+        spine=spine,
+        widths=np.full(n, 0.4, np.float32),
+        heights=np.full(n, 0.2, np.float32),
+        break_before=mask,
+        lod=False,
+        joins="round",
+    )
+    _wait_for_object(viewer_page, "tube")
+    pairs = n - 1
+    for frac in (9.0 / pairs, 9.5 / pairs, 10.0 / pairs):
+        viewer_client.set_draw_range("tube", frac)
+        settle(viewer_client)
+        ends = _drawn_x_extent(viewer_page, "tube")
+        assert ends["aMax"] == pytest.approx(1.2, abs=1e-3), (frac, ends)
+        assert ends["bMin"] is None, (frac, ends)
+    viewer_client.set_draw_range("tube", 10.5 / pairs)
+    settle(viewer_client)
+    ends = _drawn_x_extent(viewer_page, "tube")
+    assert ends["aMax"] == pytest.approx(1.2, abs=1e-3), ends
+    assert ends["bMin"] == pytest.approx(4.8, abs=1e-3), ends
+
+
+def _drawn_max_x(page, obj_id):
+    return page.evaluate(
+        """(id) => {
+            const g = window.threejsViewer._objects.get(id).geometry;
+            const idx = g.getIndex().array, pos = g.getAttribute('position').array;
+            const end = Math.min(idx.length, g.drawRange.start + g.drawRange.count);
+            let m = -Infinity;
+            for (let i = g.drawRange.start; i < end; i++) m = Math.max(m, pos[idx[i] * 3]);
+            return m;
+        }""",
+        obj_id,
+    )
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("lod", [False, True])
+def test_round_reveal_across_a_travel_move_with_lod(viewer_client, viewer_page, lod):
+    """LOD keeps the two stations of a travel break, so with LOD on the reveal
+    passes the travel move like it does at full resolution instead of treating
+    a whole simplified span as travel."""
+    x = np.concatenate([np.linspace(0, 9, 10), np.linspace(20, 30, 11)])
+    n = x.shape[0]
+    spine = np.column_stack([x, np.zeros(n), np.zeros(n)]).astype(np.float32)
+    mask = np.zeros(n, dtype=bool)
+    mask[10] = True
+    viewer_client.add_parametric_tube(
+        "tube",
+        spine=spine,
+        widths=np.full(n, 1.0, np.float32),
+        heights=np.full(n, 0.2, np.float32),
+        break_before=mask,
+        lod={"threshold": 0} if lod else False,
+        joins="round",
+    )
+    _wait_for_object(viewer_page, "tube")
+    if lod:
+        # The worker's rebuild, not only the main thread's first reduction:
+        # dispatch is armed by a camera move.
+        viewer_client.set_camera(position=[2000, -2000, 2000], target=[15, 0, 0])
+        settle(viewer_client)
+        viewer_page.evaluate("() => { window.threejsViewer._lodDirty = true; }")
+        viewer_page.wait_for_function(
+            "() => !!window.threejsViewer._objects.get('tube').userData.tubeLOD.lastTiming",
+            timeout=10000,
+        )
+    pairs = n - 1
+    # Before the travel, on it, and well into the second bead.
+    for frac, want in ((4.0 / pairs, 4.5), (9.5 / pairs, 9.5), (16.0 / pairs, 26.5)):
+        viewer_client.set_draw_range("tube", frac)
+        settle(viewer_client)
+        assert _drawn_max_x(viewer_page, "tube") == pytest.approx(want, abs=1e-3), frac
 
 
 @pytest.mark.browser

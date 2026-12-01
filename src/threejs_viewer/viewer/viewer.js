@@ -4047,7 +4047,7 @@ function tubeUVPeriod(arc, n, length) {
 }
 
 // Fill the whole uv buffer of a tube geometry, in its vertex layout:
-// rings | start cap | end cap | break-cap rims (two per break, ascending).
+// rings | start cap | end cap | break caps (two per break, ascending).
 // `arc` is the per-ring arc length along the (full-resolution) spine. Shared
 // with the LOD worker via toString() injection; sampleChamferedRect resolves
 // to each scope's own copy.
@@ -4067,9 +4067,10 @@ function tubeUVPeriod(arc, n, length) {
  * @param {Uint32Array | null} jointStart - rings before each joint (see buildTubeArrays)
  * @param {Float32Array | null} jointTurns - per joint: turn angle, inside side
  * @param {Uint8Array | null} mirror - per-ring flags from tubeTexMirrorFlags, or null
+ * @param {boolean} roundBreaks - break caps are revolution caps (round joins), else flat rims
  */
 function writeTubeUVs(uv, alt, arc, widths, heights, nSpine, nCs, nCapRings, breakMask, period,
-                      jointVerts, jointVertBase, jointStart, jointTurns, mirror) {
+                      jointVerts, jointVertBase, jointStart, jointTurns, mirror, roundBreaks) {
     const texV = new Float32Array(nCs);
     const section = new Float32Array(nCs * 2);
     // v across ring i, mirrored where the ring's U runs against the
@@ -4096,16 +4097,27 @@ function writeTubeUVs(uv, alt, arc, widths, heights, nSpine, nCs, nCapRings, bre
         }
     }
     if (breakMask) {
-        // Break-cap rims copy the strip-end rings they close.
+        // Break caps: the end of ring i-1, then the start of ring i.
         let cap = endCapBase + nCapRings * nCs;
-        for (let i = 1; i < nSpine; i++) {
-            if (!breakMask[i]) continue;
-            uv.copyWithin(cap * 2, (i - 1) * nCs * 2, i * nCs * 2);
-            alt.copyWithin(cap, (i - 1) * nCs, i * nCs);
-            cap += nCs;
-            uv.copyWithin(cap * 2, i * nCs * 2, (i + 1) * nCs * 2);
-            alt.copyWithin(cap, i * nCs, (i + 1) * nCs);
-            cap += nCs;
+        for (let b = 1; b < nSpine; b++) {
+            if (!breakMask[b]) continue;
+            if (!roundBreaks) {
+                // Flat rims copy the strip-end rings they close.
+                uv.copyWithin(cap * 2, (b - 1) * nCs * 2, (b + 1) * nCs * 2);
+                alt.copyWithin(cap, (b - 1) * nCs, (b + 1) * nCs);
+                cap += 2 * nCs;
+                continue;
+            }
+            for (let e = 0; e < 2; e++) {
+                const i = b - 1 + e;
+                sampleChamferedRect(section, widths[i], heights[i]);
+                ringTexV(i);
+                for (let k = 0; k < nCapRings; k++) {
+                    const sinT = Math.sin(((k + 1) / nCapRings) * (Math.PI * 0.5)) * (e === 0 ? 1 : -1);
+                    writeTubeRingUVs(uv, alt, cap + k * nCs, nCs, texV, arc[i], section, sinT, period);
+                }
+                cap += nCapRings * nCs;
+            }
         }
     }
     if (jointVerts && jointVerts.length && jointStart && jointTurns) {
@@ -5028,7 +5040,7 @@ function fillRGBBlock(colors, floatBase, count, r, g, b) {
 
 // Colours of every tube vertex that is not a ring, in the vertex layout of
 // buildTubeArrays: both revolution caps (the end rings' colours), the
-// break-cap rims (the rings they close) and the round-join bodies (their
+// break caps (the rings they close) and the round-join bodies (their
 // vertex's ring). Used by the build and by update_parametric_tube_colors, so
 // a colour swap recolours the whole mesh. Shared with the LOD worker via
 // toString() injection: keep it dependency-free.
@@ -5042,9 +5054,10 @@ function fillRGBBlock(colors, floatBase, count, r, g, b) {
  * @param {Uint32Array | null} jointVerts
  * @param {number} jointVertBase
  * @param {Uint32Array | null} jointStart - rings before each joint (see buildTubeArrays)
+ * @param {boolean} roundBreaks - break caps are revolution caps (round joins), else flat rims
  */
 function writeTubeAuxColors(colors, ringColors, nSpine, nCs, nCapRings, breakMask,
-                            jointVerts, jointVertBase, jointStart) {
+                            jointVerts, jointVertBase, jointStart, roundBreaks) {
     const capVerts = nCapRings * nCs;
     const startCapBase = nSpine * nCs;
     const endCapBase = startCapBase + capVerts;
@@ -5055,10 +5068,11 @@ function writeTubeAuxColors(colors, ringColors, nSpine, nCs, nCapRings, breakMas
     if (breakMask) {
         for (let i = 1; i < nSpine; i++) {
             if (!breakMask[i]) continue;
-            fillRGBBlock(colors, v * 3, nCs, ringColors[(i - 1) * 3], ringColors[(i - 1) * 3 + 1], ringColors[(i - 1) * 3 + 2]);
-            v += nCs;
-            fillRGBBlock(colors, v * 3, nCs, ringColors[i * 3], ringColors[i * 3 + 1], ringColors[i * 3 + 2]);
-            v += nCs;
+            const breakVerts = roundBreaks ? capVerts : nCs;
+            fillRGBBlock(colors, v * 3, breakVerts, ringColors[(i - 1) * 3], ringColors[(i - 1) * 3 + 1], ringColors[(i - 1) * 3 + 2]);
+            v += breakVerts;
+            fillRGBBlock(colors, v * 3, breakVerts, ringColors[i * 3], ringColors[i * 3 + 1], ringColors[i * 3 + 2]);
+            v += breakVerts;
         }
     }
     if (jointVerts && jointStart) {
@@ -5264,6 +5278,7 @@ ${earcut2D.toString()}
 const MESH_CAP_HOLE_RATIO = ${MESH_CAP_HOLE_RATIO};
 const MESH_CAP_BOUNDARY_RATIO = ${MESH_CAP_BOUNDARY_RATIO};
 ${sliceMeshClipCap.toString()}
+${tubeKeepBreakStations.toString()}
 
 
 // ---- Geometry build (plain math, no Three.js) ----
@@ -5479,16 +5494,17 @@ self.onmessage = function(e) {
     }
 
     // Merge kept indices (deduplicate boundaries)
-    const keptRaw = new Uint32Array(totalKept);
+    const merged = new Uint32Array(totalKept);
     let j = 0;
     for (let ci = 0; ci < nChunks; ci++) {
         const kept = cached.chunkIndices[ci];
         for (let k = 0; k < kept.length; k++) {
-            if (j > 0 && kept[k] === keptRaw[j-1]) continue;
-            keptRaw[j++] = kept[k];
+            if (j > 0 && kept[k] === merged[j-1]) continue;
+            merged[j++] = kept[k];
         }
     }
-    const nRed = j;
+    const keptRaw = tubeKeepBreakStations(merged.subarray(0, j), tube.breakMask);
+    const nRed = keptRaw.length;
     const keptIndices = keptRaw.subarray(0, nRed);
 
     // Extract reduced arrays
@@ -5539,7 +5555,8 @@ self.onmessage = function(e) {
         uvPeriod = tubeUVPeriod(redArc, nRed, tube.texLength);
         texMirror = tubeTexMirrorFlags(geo.localFrames, geo.tangents, nRed);
         writeTubeUVs(uv, uvAlt, redArc, redWidths, redHeights, nRed, N_CS, N_CAP_RINGS, redBreakMask, uvPeriod,
-                     geo.jointVerts, geo.jointVertBase, geo.jointStart, geo.jointTurns, texMirror);
+                     geo.jointVerts, geo.jointVertBase, geo.jointStart, geo.jointTurns, texMirror,
+                     geo.breakSlots.length > 0);
     }
 
     // Strand-collapse pass on the reduced spine. The reduced mesh sees
@@ -5560,6 +5577,7 @@ self.onmessage = function(e) {
     // Transfer ownership of large buffers
     const transfer = [geo.positions.buffer, geo.normals.buffer, geo.indices.buffer, geo.localFrames.buffer,
                       geo.miters.buffer, geo.tangents.buffer, geo.jointVerts.buffer, geo.jointStart.buffer, geo.jointFrames.buffer,
+                      geo.breakSlots.buffer,
                       geo.endCapPattern.buffer, keptRaw.buffer, redSpine.buffer, redWidths.buffer, redHeights.buffer];
     if (geo.colors) transfer.push(geo.colors.buffer);
     if (redColors) transfer.push(redColors.buffer);
@@ -5579,7 +5597,7 @@ self.onmessage = function(e) {
         capIndicesPerCap: geo.capIndicesPerCap, endCapBase: geo.endCapBase,
         totalIndexCount: geo.totalIndexCount, breakMask: redBreakMask,
         jointVerts: geo.jointVerts, jointVertBase: geo.jointVertBase,
-        jointStart: geo.jointStart, jointFrames: geo.jointFrames,
+        jointStart: geo.jointStart, jointFrames: geo.jointFrames, breakSlots: geo.breakSlots,
         nSpine: geo.nSpine, is32bit: geo.is32bit,
         keptIndices: keptRaw.subarray(0, nRed),
         reducedSpine: redSpine, reducedWidths: redWidths, reducedHeights: redHeights,
@@ -5657,6 +5675,24 @@ function _augPerpDistSqSync(spine, widths, heights, ringColors, iP, iA, iB, wCol
  * @param {number} camX @param {number} camY @param {number} camZ
  * @param {number} [epsilonDivisor] Optional override; defaults to LOD_EPSILON_DIVISOR.
  */
+// LOD keeps both stations of every travel break, so the reduced pair across
+// a break is the travel move itself and the reveal passes it like the full
+// spine does. Shared with the LOD worker via toString(): keep it dependency-free.
+/**
+ * @param {ArrayLike<number>} kept - sorted kept spine indices
+ * @param {Uint8Array | null} breakMask
+ * @returns {Uint32Array}
+ */
+function tubeKeepBreakStations(kept, breakMask) {
+    const all = Array.from(kept);
+    for (let k = 1; breakMask && k < breakMask.length; k++) if (breakMask[k]) all.push(k - 1, k);
+    all.sort((a, b) => a - b);
+    const out = new Uint32Array(all.length);
+    let n = 0;
+    for (const v of all) if (n === 0 || out[n - 1] !== v) out[n++] = v;
+    return out.slice(0, n);
+}
+
 function distanceWeightedRDP(spine, widths, heights, ringColors, boundingRadius, nPoints, camX, camY, camZ, epsilonDivisor) {
     if (nPoints <= 2) {
         const indices = nPoints < 1 ? new Uint32Array(0)
@@ -6281,7 +6317,7 @@ function trimTubeFolds(positions, spine, widths, heights, nSpine, nCs, breakMask
 // one definition (the worker injects this function via toString()).
 //
 // Vertex layout:
-//   rings (nSpine·nCs) | start cap | end cap | break-cap rims | joints
+//   rings (nSpine·nCs) | start cap | end cap | break caps | joints
 // Index layout:
 //   start cap | pair 0 | [joint at vertex 1] | pair 1 | ... | pair n-2 | end cap
 //
@@ -6291,11 +6327,13 @@ function trimTubeFolds(positions, spine, widths, heights, nSpine, nCs, breakMask
 // At θ=90° the ring collapses to a vertical line segment, closing the cap
 // without a pole vertex.
 //
-// Breaks (breakMask[i], i>=1): the ring pair (i-1, i) is not stitched; the two
-// open strip ends get a flat fan cap built on dedicated rim verts (copies of
-// the ring positions with axial ±T normals) emitted inside the broken pair's
-// own fixed 36-index slot, so the pair→index layout is identical to the
-// un-broken tube. null mask ⇒ byte-identical geometry.
+// Breaks (breakMask[i], i>=1): the ring pair (i-1, i) is not stitched. With
+// round joins its index slot holds two revolution caps (the end of ring i-1,
+// then the start of ring i), so every bead ends round like the tube itself;
+// the slot is 2·capIndicesPerCap long and tubePairOffset counts it via
+// `breakSlots`. Mitered tubes keep flat fan caps on dedicated rim verts inside
+// the pair's own 36-index slot, padded with degenerate triangles.
+// null mask ⇒ byte-identical geometry.
 //
 // Round joins (issues #277, #278): a deposited bead is the union of one
 // straight prism per spine segment and one revolved bead body per vertex
@@ -6378,6 +6416,9 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
     }
     const nBreaks = breakPairs.length;
     const breakCapBase = revCapEnd;
+    const roundBreaks = joinTol > 0;
+    // Per break: the end cap, then the start cap (one rim ring each when flat).
+    const breakCapVerts = roundBreaks ? 2 * nCapRings * nCs : 2 * nCs;
 
     // Round joins: which vertices get a fan, and how many ring pairs each.
     // Explicit orientations own every ring's frame, so they get no joints.
@@ -6402,7 +6443,7 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
             q++;
         }
     }
-    const jointVertBase = revCapEnd + nBreaks * 2 * nCs;
+    const jointVertBase = revCapEnd + nBreaks * breakCapVerts;
     const totalVerts = jointVertBase + jointStart[nJoints] * nCs;
     // Outgoing frame per joint, stride 9: U, V, T. The frontier morph reads
     // it as the lerp-from frame of the pair after the joint.
@@ -6690,6 +6731,12 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
     }
     buildEndCap(0, startCapBase, -1);
     buildEndCap(nSpine - 1, endCapBase, +1);
+    for (let s = 0; roundBreaks && s < nBreaks; s++) {
+        const bi = breakPairs[s];
+        const capA = breakCapBase + s * breakCapVerts;
+        buildEndCap(bi - 1, capA, +1);
+        buildEndCap(bi, capA + nCapRings * nCs, -1);
+    }
 
     // --- Joint fans ---
     // Frame of fan ring k of joint q, written as [U, V] at fanFrame: the
@@ -6761,32 +6808,21 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
                       jointVerts, jointStart, jointVertBase, upX, upY, upZ);
     }
 
-    // --- Flat break-cap rim vertices ---
-    // Rim positions copy the strip-end ring's final vertices; the axial normal
-    // is written in the normal pass below. Order matches the ring-pair loop's
-    // break slots so index emission can address caps by slot index.
-    for (let s = 0; s < nBreaks; s++) {
+    // Flat break caps: rims copy the strip-end rings they close.
+    for (let s = 0; !roundBreaks && s < nBreaks; s++) {
         const bi = breakPairs[s];
-        const capA = breakCapBase + s * 2 * nCs;  // ring bi-1 end (+T)
-        const capB = capA + nCs;                  // ring bi start (-T)
-        const ringAv = (bi - 1) * nCs;
-        const ringBv = bi * nCs;
-        for (let j = 0; j < nCs; j++) {
-            const da = (capA + j) * 3, ra = (ringAv + j) * 3;
-            positions[da] = positions[ra]; positions[da + 1] = positions[ra + 1]; positions[da + 2] = positions[ra + 2];
-            const db = (capB + j) * 3, rb = (ringBv + j) * 3;
-            positions[db] = positions[rb]; positions[db + 1] = positions[rb + 1]; positions[db + 2] = positions[rb + 2];
-        }
+        positions.copyWithin((breakCapBase + s * breakCapVerts) * 3, (bi - 1) * nCs * 3, (bi + 1) * nCs * 3);
     }
     if (colors) {
         writeTubeAuxColors(colors, ringColors, nSpine, nCs, nCapRings, breakMask,
-                           jointVerts, jointVertBase, jointStart);
+                           jointVerts, jointVertBase, jointStart, roundBreaks);
     }
 
     // --- Index buffer ---
     const ringPairs = nSpine - 1;
     const indicesPerRingPair = nCs * 6;
-    const totalIndexCount = 2 * capIndicesPerCap + (ringPairs + jointStart[nJoints]) * indicesPerRingPair;
+    const totalIndexCount = 2 * capIndicesPerCap + (ringPairs + jointStart[nJoints]) * indicesPerRingPair
+        + (roundBreaks ? nBreaks * (2 * capIndicesPerCap - indicesPerRingPair) : 0);
     const IndexCtor = totalVerts > 65535 ? Uint32Array : Uint16Array;
     const indices = new IndexCtor(totalIndexCount);
     let p = 0;
@@ -6855,14 +6891,17 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
             jq++;
         }
         const b0 = (i + 1) * nCs;
-        // Break before vertex i+1 ⇒ do not stitch this pair. Emit the two flat
-        // cap fans (strip-A end at ring i, strip-B start at ring i+1) into this
-        // pair's fixed 36-index slot, padding the remainder with a degenerate
-        // (zero-area) triangle so ring-pair index pacing stays identical.
+        // Break before vertex i+1: no stitch, the two caps take the slot.
         if (breakMask && breakMask[i + 1]) {
-            const capA = breakCapBase + bp * 2 * nCs;  // ring i end (+T)
-            const capB = capA + nCs;                   // ring i+1 start (-T)
+            const capA = breakCapBase + bp * breakCapVerts;
             bp++;
+            if (roundBreaks) {
+                buildSpokeIndices(i * nCs, capA, nCapRings, false);
+                buildSpokeIndices((i + 1) * nCs, capA + nCapRings * nCs, nCapRings, true);
+                continue;
+            }
+            // Flat fans, padded with a degenerate triangle to the pair's size.
+            const capB = capA + nCs;
             let q = 0;
             for (let j = 1; j < nCs - 1; j++) {
                 indices[p++] = capA; indices[p++] = capA + j; indices[p++] = capA + j + 1; q += 3;
@@ -6957,26 +6996,31 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
             }
         }
     }
-    // Break-cap rim normals: axial (±T) so each flat cap shades as an end face.
     for (let s = 0; s < nBreaks; s++) {
         const bi = breakPairs[s];
-        const capA = breakCapBase + s * 2 * nCs;
-        const capB = capA + nCs;
-        const iA = bi - 1;
-        const tAx = tangents[iA * 3], tAy = tangents[iA * 3 + 1], tAz = tangents[iA * 3 + 2];
-        const tBx = tangents[bi * 3], tBy = tangents[bi * 3 + 1], tBz = tangents[bi * 3 + 2];
+        const capA = breakCapBase + s * breakCapVerts;
+        if (roundBreaks) {
+            revolutionNormals(bi - 1, capA, +1, capAngles, localFrames, (bi - 1) * 6,
+                              tangents[(bi - 1) * 3], tangents[(bi - 1) * 3 + 1], tangents[(bi - 1) * 3 + 2]);
+            revolutionNormals(bi, capA + nCapRings * nCs, -1, capAngles, localFrames, bi * 6,
+                              tangents[bi * 3], tangents[bi * 3 + 1], tangents[bi * 3 + 2]);
+            continue;
+        }
+        // Flat rims: axial (±T) so each cap shades as an end face.
         for (let j = 0; j < nCs; j++) {
-            const a = (capA + j) * 3;
-            normals[a] = tAx; normals[a + 1] = tAy; normals[a + 2] = tAz;
-            const b = (capB + j) * 3;
-            normals[b] = -tBx; normals[b + 1] = -tBy; normals[b + 2] = -tBz;
+            const a = (capA + j) * 3, b = (capA + nCs + j) * 3;
+            normals[a] = tangents[(bi - 1) * 3]; normals[a + 1] = tangents[(bi - 1) * 3 + 1]; normals[a + 2] = tangents[(bi - 1) * 3 + 2];
+            normals[b] = -tangents[bi * 3]; normals[b + 1] = -tangents[bi * 3 + 1]; normals[b + 2] = -tangents[bi * 3 + 2];
         }
     }
     orientTubeTriangles(indices, positions, normals, 0, indices.length);
     endCapPattern.set(indices.subarray(endCapOffset, endCapOffset + capIndicesPerCap));
+    // Ring pairs whose slot holds round break caps, ascending (see tubePairOffset).
+    const breakSlots = new Uint32Array(roundBreaks ? nBreaks : 0);
+    for (let s = 0; s < breakSlots.length; s++) breakSlots[s] = breakPairs[s] - 1;
 
     return {
-        positions, normals, colors, indices,
+        positions, normals, colors, indices, breakSlots,
         localFrames, miters, tangents, capAngles, endCapPattern,
         ringPairs, indicesPerRingPair, capIndicesPerCap, endCapBase, totalIndexCount,
         jointVerts, jointVertBase, jointStart, jointTurns, jointFrames,
@@ -7020,6 +7064,7 @@ function buildParametricTubeGeometry(
         totalIndexCount: g.totalIndexCount,
         jointVerts: g.jointVerts, jointVertBase: g.jointVertBase,
         jointStart: g.jointStart, jointTurns: g.jointTurns, jointFrames: g.jointFrames,
+        breakSlots: g.breakSlots,
     };
 }
 
@@ -7173,13 +7218,15 @@ function applyTubeDrawCap(mesh, baseMaterial) {
 
 // Index offset of ring pair k in a tube's index buffer (k = ringPairs gives
 // the end cap). Joint fans sit between pairs, so the offset also counts the
-// fan ring pairs at vertices <= k (binary search over the sorted joint list).
+// fan ring pairs at vertices <= k (binary search over the sorted joint list),
+// and a break's slot holds two caps instead of one pair.
 /**
  * @param {any} ud - the tube mesh's userData
  * @param {number} k
  */
 function tubePairOffset(ud, k) {
-    let off = ud.tubeCapIndicesPerCap + k * ud.tubeIndicesPerRingPair;
+    const perPair = ud.tubeIndicesPerRingPair;
+    let off = ud.tubeCapIndicesPerCap + k * perPair;
     const jv = ud.tubeJointVerts;
     if (jv && jv.length) {
         let lo = 0, hi = jv.length;
@@ -7187,9 +7234,34 @@ function tubePairOffset(ud, k) {
             const mid = (lo + hi) >>> 1;
             if (jv[mid] <= k) lo = mid + 1; else hi = mid;
         }
-        off += ud.tubeJointStart[lo] * ud.tubeIndicesPerRingPair;
+        off += ud.tubeJointStart[lo] * perPair;
+    }
+    const bs = ud.tubeBreakSlots;
+    if (bs && bs.length) {
+        let lo = 0, hi = bs.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (bs[mid] < k) lo = mid + 1; else hi = mid;
+        }
+        off += lo * (2 * ud.tubeCapIndicesPerCap - perPair);
     }
     return off;
+}
+
+// True when ring pair k is a travel break, whose slot holds two caps.
+/**
+ * @param {any} ud - the tube mesh's userData
+ * @param {number} k
+ */
+function tubeIsBreakSlot(ud, k) {
+    const bs = ud.tubeBreakSlots;
+    if (!bs || !bs.length) return false;
+    let lo = 0, hi = bs.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (bs[mid] < k) lo = mid + 1; else hi = mid;
+    }
+    return lo < bs.length && bs[lo] === k;
 }
 
 // Position of spine vertex v in a tube's sorted joint list, or -1 when the
@@ -7297,6 +7369,7 @@ class ParametricTube {
         ud.tubeJointVerts = msg.jointVerts;
         ud.tubeJointVertBase = msg.jointVertBase;
         ud.tubeJointStart = msg.jointStart;
+        ud.tubeBreakSlots = msg.breakSlots;
 
         ud.tubeMorphData = {
             spine: msg.reducedSpine,
@@ -7759,7 +7832,9 @@ class ParametricTube {
         // Right after the last visible pair's slot: the joint of the frontier
         // vertex (if any) is overwritten while the cap sits there and comes
         // back when the frontier moves on.
-        const offset = visiblePairs > 0 ? tubePairOffset(ud, visiblePairs - 1) + perPair : capPer;
+        const last = visiblePairs - 1;
+        const offset = visiblePairs > 0
+            ? tubePairOffset(ud, last) + (tubeIsBreakSlot(ud, last) ? 2 * capPer : perPair) : capPer;
         md.savedCapIndices.set(idx.subarray(offset, offset + capPer));
         md.savedCapOffset = offset;
         md.savedCapPairs = visiblePairs;
@@ -7828,6 +7903,17 @@ class ParametricTube {
             this.restoreFrontierRing();
             this.restoreRelocatedEndCap();
             obj.geometry.setDrawRange(0, 0);
+            return;
+        }
+
+        // On a travel move the finished bead ends with its own break cap and
+        // the next bead has not started: draw up to that cap, nothing moves.
+        const whole = Math.floor(fracRingPairs);
+        const travel = fracRingPairs - whole > 1e-6 ? whole : whole - 1;
+        if (clamped < 1 && travel >= 0 && tubeIsBreakSlot(ud, travel)) {
+            this.restoreFrontierRing();
+            this.restoreRelocatedEndCap();
+            obj.geometry.setDrawRange(0, tubePairOffset(ud, travel) + capPer);
             return;
         }
 
@@ -10741,7 +10827,7 @@ function buildSweptClipCap(geometry, layout, out) {
  * two rings: ring pairs, revolution cap bands, joint bands and the relocated
  * end cap alike. A band is close to the convex hull of its two rings, so its
  * section is the hull of its edge crossings, and the cap is the union of
- * those fans. A break slot (flat end fans padded with (a, a, a) triangles)
+ * those fans. A flat break slot (end fans padded with (a, a, a) triangles)
  * has no volume and is skipped. Every fan faces -n.
  * @param {ArrayLike<number>} pos @param {ArrayLike<number> | null} col
  * @param {ArrayLike<number>} idx @param {number} end  drawn index count
@@ -19042,16 +19128,10 @@ export class ThreeJSViewer {
                             out[base + j * 3] = r; out[base + j * 3 + 1] = g; out[base + j * 3 + 2] = b;
                         }
                     }
-                    // Fill cap colors (start cap = first ring color, end cap = last ring color)
-                    const posCount = colAttr.count;
-                    const capVertsPerCap = (posCount - nRed * nCs) / 2;
-                    const startCapBase = nRed * nCs;
-                    const endCapBase = startCapBase + capVertsPerCap;
-                    const lr = (nRed - 1) * 3;
-                    for (let j = 0; j < capVertsPerCap; j++) {
-                        out[(startCapBase + j) * 3]     = redRc[0]; out[(startCapBase + j) * 3 + 1] = redRc[1]; out[(startCapBase + j) * 3 + 2] = redRc[2];
-                        out[(endCapBase + j) * 3]       = redRc[lr]; out[(endCapBase + j) * 3 + 1] = redRc[lr + 1]; out[(endCapBase + j) * 3 + 2] = redRc[lr + 2];
-                    }
+                    const ud = obj.userData;
+                    writeTubeAuxColors(out, redRc, nRed, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
+                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart,
+                                       !!(ud.tubeBreakSlots && ud.tubeBreakSlots.length));
                     colAttr.clearUpdateRanges();
                     colAttr.needsUpdate = true;
                 }
@@ -24160,11 +24240,12 @@ export class ThreeJSViewer {
                             }
                             const boundingRadius = Math.sqrt(_maxR2) + _maxHalfExtent;
                             const cam = this._camera;
-                            const { indices: keptIndices, minDist: _lodMinDist, maxDist: _lodMaxDist } = distanceWeightedRDP(
+                            const { indices: rdpIndices, minDist: _lodMinDist, maxDist: _lodMaxDist } = distanceWeightedRDP(
                                 spine, widths, heights, ringColors, boundingRadius, n,
                                 cam.position.x, cam.position.y, cam.position.z,
                                 lodCfg.epsilonDivisor,
                             );
+                            const keptIndices = tubeKeepBreakStations(rdpIndices, breakMask || null);
                             const nRed = keptIndices.length;
                             // Extract reduced arrays
                             buildSpine = new Float32Array(nRed * 3);
@@ -24245,7 +24326,7 @@ export class ThreeJSViewer {
                             strandCollapseCfg = Object.keys(cfg).length ? cfg : true;
                         }
                         const { geometry, ringPairs, indicesPerRingPair, localFrames, miters, tangents: builtTangents, capAngles, capIndicesPerCap, endCapBase, endCapPattern,
-                                totalIndexCount, jointVerts, jointVertBase, jointStart, jointTurns, jointFrames } = buildParametricTubeGeometry(
+                                totalIndexCount, jointVerts, jointVertBase, jointStart, jointTurns, jointFrames, breakSlots } = buildParametricTubeGeometry(
                             buildSpine, buildWidths, buildHeights,
                             buildOrientations, upVector, buildRingColors, buildVOffs, buildBreakMask,
                             joinTol, joinEps, joinRings, joinBudget,
@@ -24259,7 +24340,8 @@ export class ThreeJSViewer {
                             texMirror = tubeTexMirrorFlags(localFrames, builtTangents, buildN);
                             writeTubeUVs(uv, uvAlt, buildArc, buildWidths, buildHeights, buildN, nCs,
                                          capAngles.length, buildBreakMask, uvPeriod,
-                                         jointVerts, jointVertBase, jointStart, jointTurns, texMirror);
+                                         jointVerts, jointVertBase, jointStart, jointTurns, texMirror,
+                                         breakSlots.length > 0);
                             geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
                             geometry.setAttribute('uvAlt', new THREE.BufferAttribute(uvAlt, 1));
                         }
@@ -24311,6 +24393,7 @@ export class ThreeJSViewer {
                         mesh.userData.tubeJointVerts = jointVerts;
                         mesh.userData.tubeJointVertBase = jointVertBase;
                         mesh.userData.tubeJointStart = jointStart;
+                        mesh.userData.tubeBreakSlots = breakSlots;
                         // Picking: expose the FULL-resolution spine (1:1 with the
                         // caller's per-spine-point data arrays, independent of LOD)
                         // plus references to the width/height arrays. Everything
@@ -24651,14 +24734,16 @@ export class ThreeJSViewer {
                                 if (existing) {
                                     expandRingColors(redPacked, n, nCs, existing.array);
                                     writeTubeAuxColors(existing.array, redRc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart);
+                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart,
+                                       !!(ud.tubeBreakSlots && ud.tubeBreakSlots.length));
                                     existing.clearUpdateRanges();
                                     existing.needsUpdate = true;
                                 } else {
                                     const allColors = new Float32Array(obj.geometry.getAttribute('position').count * 3);
                                     expandRingColors(redPacked, n, nCs, allColors);
                                     writeTubeAuxColors(allColors, redRc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart);
+                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart,
+                                       !!(ud.tubeBreakSlots && ud.tubeBreakSlots.length));
                                     obj.geometry.setAttribute('color', new THREE.BufferAttribute(allColors, 3));
                                 }
                                 obj.material.vertexColors = true;
@@ -24684,14 +24769,16 @@ export class ThreeJSViewer {
                                 if (existing) {
                                     expandRingColors(packed, n, nCs, existing.array);
                                     writeTubeAuxColors(existing.array, rc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart);
+                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart,
+                                       !!(ud.tubeBreakSlots && ud.tubeBreakSlots.length));
                                     existing.clearUpdateRanges();
                                     existing.needsUpdate = true;
                                 } else {
                                     const allColors = new Float32Array(obj.geometry.getAttribute('position').count * 3);
                                     expandRingColors(packed, n, nCs, allColors);
                                     writeTubeAuxColors(allColors, rc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart);
+                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart,
+                                       !!(ud.tubeBreakSlots && ud.tubeBreakSlots.length));
                                     obj.geometry.setAttribute('color', new THREE.BufferAttribute(allColors, 3));
                                 }
                                 obj.material.vertexColors = true;
