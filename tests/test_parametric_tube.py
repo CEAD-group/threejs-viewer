@@ -336,6 +336,19 @@ def test_add_parametric_tube_join_tolerance_in_header_when_changed():
     assert abs(header["joinTolerance"] - 0.02) < 1e-6
 
 
+def test_add_parametric_tube_bead_ends_header():
+    c = _capture_client()
+    spine, widths, heights = _simple_tube_args()
+    c.add_parametric_tube("t", spine, widths, heights, bead_ends="nozzle")
+    header, _ = c._binary_messages[-1]
+    assert "beadEnds" not in header
+    c.add_parametric_tube("t", spine, widths, heights, bead_ends="volume")
+    header, _ = c._binary_messages[-1]
+    assert header["beadEnds"] == "volume"
+    with pytest.raises(ValueError, match="bead_ends"):
+        c.add_parametric_tube("t", spine, widths, heights, bead_ends="round")
+
+
 @pytest.mark.parametrize("bad", ["bevel", "", True])
 def test_add_parametric_tube_joins_rejects_unknown(bad):
     c = _capture_client()
@@ -2974,3 +2987,114 @@ def test_ribbons_across_a_break_match_each_ribbon_alone(
     # The deposition bias, scaled over the whole path, accounts for microns.
     assert np.abs(both[:n0] - first).max() < 1e-4
     assert np.abs(both[n0:] - second).max() < 1e-4
+
+
+def _drawn_volume_and_x_range(page, obj_id):
+    """Enclosed volume and x range of the drawn triangles."""
+    return page.evaluate(
+        """(id) => {
+            const g = window.threejsViewer._objects.get(id).geometry;
+            const idx = g.getIndex().array, p = g.getAttribute('position').array;
+            const end = Math.min(idx.length, g.drawRange.start + g.drawRange.count);
+            let vol = 0, lo = Infinity, hi = -Infinity;
+            for (let i = g.drawRange.start; i + 2 < end; i += 3) {
+                const a = idx[i] * 3, b = idx[i + 1] * 3, c = idx[i + 2] * 3;
+                vol += (p[a] * (p[b + 1] * p[c + 2] - p[b + 2] * p[c + 1])
+                      - p[a + 1] * (p[b] * p[c + 2] - p[b + 2] * p[c])
+                      + p[a + 2] * (p[b] * p[c + 1] - p[b + 1] * p[c])) / 6;
+                for (const v of [a, b, c]) { lo = Math.min(lo, p[v]); hi = Math.max(hi, p[v]); }
+            }
+            return { vol: Math.abs(vol), lo, hi };
+        }""",
+        obj_id,
+    )
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("joins", ["miter", "round"])
+def test_volume_bead_ends_keep_the_path_material(viewer_client, viewer_page, joins):
+    """With bead_ends="volume" a bead holds its path length times its section,
+    and its two round ends reach equally far past its end points."""
+    w, h = 1.0, 0.2
+    res = {}
+    for length in (0.1, 2.0, 4.0):
+        n = 21
+        x = np.linspace(0.0, length, n, dtype=np.float32)
+        spine = np.column_stack([x, np.zeros(n, np.float32), np.zeros(n, np.float32)])
+        oid = f"t{length}"
+        viewer_client.add_parametric_tube(
+            oid,
+            spine=spine,
+            widths=np.full(n, w, np.float32),
+            heights=np.full(n, h, np.float32),
+            lod=False,
+            joins=joins,
+            bead_ends="volume",
+        )
+        _wait_for_object(viewer_page, oid)
+        res[length] = r = _drawn_volume_and_x_range(viewer_page, oid)
+        assert r["hi"] - length == pytest.approx(-r["lo"], abs=1e-4), r
+    # A long bead ends past its points, by less than the nozzle's w/2.
+    assert 0 < -res[2.0]["lo"] < 0.2 * w, res
+    section = (res[4.0]["vol"] - res[2.0]["vol"]) / 2
+    for length in (0.1, 2.0):
+        assert res[length]["vol"] == pytest.approx(section * length, rel=1e-2), res
+    # A short bead is an ellipse shorter than its width.
+    assert res[0.1]["hi"] - res[0.1]["lo"] < 0.2 * w, res
+
+
+@pytest.mark.browser
+def test_volume_bead_ends_reveal_grows_by_the_same_rule(viewer_client, viewer_page):
+    """The revealed part of a bead has the shape of a bead that long; before
+    the strip passes the start cap's base only the start cap shows."""
+    w, n = 1.0, 21
+    x = np.linspace(0.0, 10.0, n, dtype=np.float32)
+    spine = np.column_stack([x, np.zeros(n, np.float32), np.zeros(n, np.float32)])
+    viewer_client.add_parametric_tube(
+        "tube",
+        spine=spine,
+        widths=np.full(n, w, np.float32),
+        heights=np.full(n, 0.2, np.float32),
+        lod=False,
+        bead_ends="volume",
+    )
+    _wait_for_object(viewer_page, "tube")
+    full = _drawn_volume_and_x_range(viewer_page, "tube")
+    over = -full["lo"]  # how far each end reaches past its point
+    for frac, hi in ((1.0, 10.0 + over), (0.5, 5.0 + over), (0.01, w / 2 - over)):
+        viewer_client.set_draw_range("tube", frac)
+        settle(viewer_client)
+        r = _drawn_volume_and_x_range(viewer_page, "tube")
+        assert r["lo"] == pytest.approx(-over, abs=5e-4), (frac, r)
+        assert r["hi"] == pytest.approx(hi, abs=5e-4), (frac, r)
+    viewer_client.set_draw_range("tube", 1.0)
+    settle(viewer_client)
+    assert _drawn_volume_and_x_range(viewer_page, "tube")["vol"] == pytest.approx(
+        full["vol"], rel=1e-4
+    )
+
+
+@pytest.mark.browser
+def test_volume_bead_ends_survive_lod(viewer_client, viewer_page):
+    """The LOD worker builds the same volume-preserving ends as the main thread."""
+    n = 41
+    x = np.linspace(0.0, 4.0, n, dtype=np.float32)
+    spine = np.column_stack([x, np.zeros(n, np.float32), np.zeros(n, np.float32)])
+    for oid, lod in (("full", False), ("lod", {"threshold": 0})):
+        viewer_client.add_parametric_tube(
+            oid,
+            spine=spine,
+            widths=np.full(n, 1.0, np.float32),
+            heights=np.full(n, 0.2, np.float32),
+            lod=lod,
+            bead_ends="volume",
+        )
+        _wait_for_object(viewer_page, oid)
+    viewer_page.wait_for_function(
+        "() => !!window.threejsViewer._objects.get('lod').userData.tubeLOD?.keptIndices"
+    )
+    full = _drawn_volume_and_x_range(viewer_page, "full")
+    red = _drawn_volume_and_x_range(viewer_page, "lod")
+    assert red["lo"] == pytest.approx(full["lo"], abs=1e-4), (full, red)
+    assert red["hi"] == pytest.approx(full["hi"], abs=1e-4), (full, red)
+    assert red["vol"] == pytest.approx(full["vol"], rel=1e-3), (full, red)

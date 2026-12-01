@@ -398,6 +398,8 @@ _LOD_DEFAULT = object()  # sentinel: header "lod" key omitted
 _ALLOWED_TUBE_JOINS = frozenset({"round", "miter"})
 _TUBE_JOIN_TOLERANCE_DEFAULT = 0.015
 _TUBE_JOIN_BUDGET_DEFAULT = 1.0
+# add_parametric_tube(bead_ends=...): "nozzle" (the viewer default) or "volume".
+_ALLOWED_TUBE_BEAD_ENDS = frozenset({"nozzle", "volume"})
 _LOD_ALLOWED_KEYS = {"epsilon_divisor", "threshold"}
 
 # add_points(lod=...) option keys (distinct from the parametric-tube lod).
@@ -3490,6 +3492,7 @@ class ViewerClient:
         joins: Optional[str] = None,
         join_tolerance: float = 0.015,
         join_budget: Optional[float] = 1.0,
+        bead_ends: str = "nozzle",
         clip_cap: Optional[bool] = None,
         render_order: Optional[float] = None,
         depth_offset: Optional[float] = None,
@@ -3624,6 +3627,16 @@ class ViewerClient:
                 path is never starved. The cap keeps a noisy path, where
                 every vertex turns sharply, at twice the strip's cost
                 instead of eleven times it. ``None`` lifts the cap.
+            bead_ends: Shape of the round ends of each bead: the start and
+                end of the tube, and with ``joins="round"`` both sides of
+                every ``break_before``. ``"nozzle"`` (default) adds the
+                footprint of a nozzle standing still: a half disc reaching
+                half the bead width past the path point. ``"volume"`` keeps
+                the material of the path: the strip stops short of the
+                point and the rounded end replaces exactly what it removed,
+                so a long bead ends 0.107 of its width past the point and a
+                bead shorter than its width becomes an ellipse of 4/pi its
+                length. The progressive reveal follows the same rule.
             pickable: When True (default), this tube participates in
                 polyline/tube picking once picking is enabled (see
                 ``enable_polyline_picking`` / ``on_polyline_pick``) — a click
@@ -3720,6 +3733,11 @@ class ViewerClient:
         if joins not in _ALLOWED_TUBE_JOINS:
             raise ValueError(
                 f"joins must be one of {sorted(_ALLOWED_TUBE_JOINS)}, got {joins!r}"
+            )
+        if bead_ends not in _ALLOWED_TUBE_BEAD_ENDS:
+            raise ValueError(
+                f"bead_ends must be one of {sorted(_ALLOWED_TUBE_BEAD_ENDS)}, "
+                f"got {bead_ends!r}"
             )
         if joins == "round" and strand_collapse:
             raise ValueError(
@@ -3823,6 +3841,8 @@ class ViewerClient:
             join_budget, _TUBE_JOIN_BUDGET_DEFAULT, rel_tol=1e-6
         ):
             header["joinBudget"] = join_budget
+        if bead_ends != "nozzle":
+            header["beadEnds"] = bead_ends
         sc_header = _serialize_strand_collapse(strand_collapse)
         if sc_header:
             header["strandCollapse"] = sc_header
