@@ -3661,9 +3661,11 @@ class ViewerClient:
                 gap. With ``joins="miter"`` each break's two open ends are
                 closed with a flat cap at the spine points. With
                 ``joins="round"`` they get the same round cap as the tube's
-                own start and end, which reaches half the bead width past
+                own start and end, shaped by ``bead_ends``. With
+                ``bead_ends="nozzle"`` it reaches half the bead width past
                 each spine point into the gap; leave at least the bead width
-                between two beads that must not touch. ``break_before[0]``
+                between two beads that must not touch. With the default
+                ``"volume"`` it reaches less far (see ``bead_ends``). ``break_before[0]``
                 has no pair before it and is ignored. Breaks survive LOD
                 simplification: both spine points around a break are kept,
                 so the reveal passes the travel move at every LOD level.
@@ -3693,9 +3695,9 @@ class ViewerClient:
                 every ``break_before``. ``"volume"`` (default) keeps the
                 material of the path: the strip stops short of the point
                 and the rounded end replaces exactly what it removed, so a
-                long bead ends about 0.15 of its width past the point and a
-                bead shorter than about 0.7 of its width becomes an ellipse
-                shorter than its width. The progressive reveal follows the
+                long bead five times as wide as high ends about 0.15 of its
+                width past the point, and a bead shorter than about 0.7 of
+                its width becomes an ellipse shorter than its width. The progressive reveal follows the
                 same rule. ``"nozzle"`` adds the footprint of a nozzle
                 standing still: a half disc reaching half the bead width
                 past the path point.

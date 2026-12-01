@@ -7056,6 +7056,8 @@ ${tubeKeepBreakStations.toString()}
 ${tubeSectionArea.toString()}
 ${tubeCapReach.toString()}
 ${tubePairAt.toString()}
+${tubePairVolume.toString()}
+${tubeStripCumulative.toString()}
 ${tubeStripVolume.toString()}
 ${tubeVolumeEnd.toString()}
 
@@ -7488,27 +7490,46 @@ function tubePairAt(arc, lo, hi, p) {
     return a;
 }
 
-// Material of the strip between arc lengths p0 <= p1 of a bead on rings
-// lo..hi. Width and height lerp along a pair, so the area is quadratic in
-// arc length and Simpson's rule is exact.
+// Material of pair i between arc lengths s0 <= s1. Width and height lerp
+// along a pair, so the area is quadratic in arc length and Simpson's rule is
+// exact.
 /**
  * @param {ArrayLike<number>} arc @param {ArrayLike<number>} widths @param {ArrayLike<number>} heights
- * @param {number} lo @param {number} hi @param {number} p0 @param {number} p1
+ * @param {number} i @param {number} s0 @param {number} s1
  */
-function tubeStripVolume(arc, widths, heights, lo, hi, p0, p1) {
-    let v = 0;
-    for (let i = tubePairAt(arc, lo, hi, p0); i < hi && arc[i] < p1; i++) {
-        const len = arc[i + 1] - arc[i];
-        const s0 = Math.max(p0, arc[i]), s1 = Math.min(p1, arc[i + 1]);
-        if (!(s1 > s0) || !(len > 0)) continue;
-        const dw = widths[i + 1] - widths[i], dh = heights[i + 1] - heights[i];
-        const area = (/** @type {number} */ s) => {
-            const t = (s - arc[i]) / len;
-            return tubeSectionArea(widths[i] + dw * t, heights[i] + dh * t);
-        };
-        v += (s1 - s0) * (area(s0) + 4 * area((s0 + s1) / 2) + area(s1)) / 6;
-    }
-    return v;
+function tubePairVolume(arc, widths, heights, i, s0, s1) {
+    const len = arc[i + 1] - arc[i];
+    if (!(s1 > s0) || !(len > 0)) return 0;
+    const dw = widths[i + 1] - widths[i], dh = heights[i + 1] - heights[i];
+    const area = (/** @type {number} */ s) => {
+        const t = (s - arc[i]) / len;
+        return tubeSectionArea(widths[i] + dw * t, heights[i] + dh * t);
+    };
+    return (s1 - s0) * (area(s0) + 4 * area((s0 + s1) / 2) + area(s1)) / 6;
+}
+
+// Material from station 0 to each station, so a strip's volume is two
+// partial pairs plus a difference instead of a scan.
+/** @param {ArrayLike<number>} arc @param {ArrayLike<number>} widths @param {ArrayLike<number>} heights */
+function tubeStripCumulative(arc, widths, heights) {
+    const cum = new Float64Array(arc.length);
+    for (let i = 1; i < arc.length; i++) cum[i] = cum[i - 1] + tubePairVolume(arc, widths, heights, i - 1, arc[i - 1], arc[i]);
+    return cum;
+}
+
+// Material of the strip between arc lengths p0 <= p1 of a bead on rings
+// lo..hi; cum is tubeStripCumulative of the same arrays.
+/**
+ * @param {ArrayLike<number>} arc @param {ArrayLike<number>} widths @param {ArrayLike<number>} heights
+ * @param {ArrayLike<number>} cum @param {number} lo @param {number} hi @param {number} p0 @param {number} p1
+ */
+function tubeStripVolume(arc, widths, heights, cum, lo, hi, p0, p1) {
+    if (!(p1 > p0) || hi <= lo) return 0;
+    const i0 = tubePairAt(arc, lo, hi, p0), i1 = tubePairAt(arc, lo, hi, p1);
+    if (i0 === i1) return tubePairVolume(arc, widths, heights, i0, Math.max(p0, arc[i0]), Math.min(p1, arc[i0 + 1]));
+    return tubePairVolume(arc, widths, heights, i0, Math.max(p0, arc[i0]), arc[i0 + 1])
+         + (cum[i1] - cum[i0 + 1])
+         + tubePairVolume(arc, widths, heights, i1, arc[i1], Math.min(p1, arc[i1 + 1]));
 }
 
 // A volume-preserving end at arc length e of the bead on rings lo..hi. Its
@@ -7518,10 +7539,10 @@ function tubeStripVolume(arc, widths, heights, lo, hi, p0, p1) {
 // cap along T so it holds that strip exactly.
 /**
  * @param {ArrayLike<number>} arc @param {ArrayLike<number>} widths @param {ArrayLike<number>} heights
- * @param {number} lo @param {number} hi @param {number} e @param {number} side @param {number} cap
- * @param {Float64Array} out
+ * @param {ArrayLike<number>} cum @param {number} lo @param {number} hi @param {number} e @param {number} side
+ * @param {number} cap @param {Float64Array} out
  */
-function tubeVolumeEnd(arc, widths, heights, lo, hi, e, side, cap, out) {
+function tubeVolumeEnd(arc, widths, heights, cum, lo, hi, e, side, cap, out) {
     if (hi <= lo) { out[0] = 0; out[1] = 0; out[2] = lo; out[3] = 0; return out; }
     // Strip volume minus what a round cap at Q holds, for an inset d.
     const excess = (/** @type {number} */ d) => {
@@ -7532,8 +7553,8 @@ function tubeVolumeEnd(arc, widths, heights, lo, hi, e, side, cap, out) {
         const w = widths[j] + (widths[j + 1] - widths[j]) * t;
         const h = heights[j] + (heights[j + 1] - heights[j]) * t;
         const held = tubeCapReach(w, h) * tubeSectionArea(w, h);
-        const v = side > 0 ? tubeStripVolume(arc, widths, heights, lo, hi, q, e)
-                           : tubeStripVolume(arc, widths, heights, lo, hi, e, q);
+        const v = side > 0 ? tubeStripVolume(arc, widths, heights, cum, lo, hi, q, e)
+                           : tubeStripVolume(arc, widths, heights, cum, lo, hi, e, q);
         out[0] = d; out[1] = held > 0 ? v / held : 0; out[2] = j; out[3] = t;
         return v - held;
     };
@@ -8655,7 +8676,7 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
     // Per ring, stride 4: inset and T scale of a cap starting, then ending, there.
     const capInfo = new Float32Array(nSpine * 4);
     for (let i = 0; i < nSpine; i++) { capInfo[i * 4 + 1] = 1; capInfo[i * 4 + 3] = 1; }
-    let arcL = null, beadA = null, beadB = null;
+    let arcL = null, beadA = null, beadB = null, cumV = null;
     if (volumeEnds) {
         arcL = new Float64Array(nSpine);
         beadA = new Int32Array(nSpine); beadB = new Int32Array(nSpine);
@@ -8666,6 +8687,7 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
         }
         beadB[nSpine - 1] = nSpine - 1;
         for (let i = nSpine - 2; i >= 0; i--) beadB[i] = breakMask && breakMask[i + 1] ? i : beadB[i + 1];
+        cumV = tubeStripCumulative(arcL, widths, heights);
     }
     const endOut = new Float64Array(4);
     const jointIndexAt = (v) => {
@@ -8688,9 +8710,9 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
             const startDomed = a === 0 || (roundBreaks && !!breakMask && breakMask[a] === 1);
             const endDomed = b === nSpine - 1 || (roundBreaks && !!breakMask && breakMask[b + 1] === 1);
             const startCap = endDomed ? L / 2 : L;
-            const dS = startDomed ? tubeVolumeEnd(arcL, widths, heights, a, b, arcL[a], -1, startCap, endOut)[0] : 0;
-            if (side < 0) tubeVolumeEnd(arcL, widths, heights, a, b, arcL[a], -1, startCap, endOut);
-            else tubeVolumeEnd(arcL, widths, heights, a, b, arcL[b], 1, L - dS, endOut);
+            const dS = startDomed ? tubeVolumeEnd(arcL, widths, heights, cumV, a, b, arcL[a], -1, startCap, endOut)[0] : 0;
+            if (side < 0) tubeVolumeEnd(arcL, widths, heights, cumV, a, b, arcL[a], -1, startCap, endOut);
+            else tubeVolumeEnd(arcL, widths, heights, cumV, a, b, arcL[b], 1, L - dS, endOut);
             d = endOut[0]; k = endOut[1];
             const j = endOut[2], t = endOut[3];
             if (d > 0) {
@@ -9002,9 +9024,10 @@ function tubeVolumeReveal(md, fracRingPairs) {
         beadB[n - 1] = n - 1;
         for (let i = n - 2; i >= 0; i--) beadB[i] = bm && bm[i + 1] ? i : beadB[i + 1];
         md.volArc = arc; md.volBeadA = beadA; md.volBeadB = beadB;
+        md.volCum = tubeStripCumulative(arc, md.widths, md.heights);
         md.volOut = new Float64Array(4);
     }
-    const arc = md.volArc, out = md.volOut;
+    const arc = md.volArc, cum = md.volCum, out = md.volOut;
     const iA = Math.max(0, Math.min(Math.floor(fracRingPairs), n - 2));
     const a = md.volBeadA[iA], b = md.volBeadB[iA];
     if (b <= a) return { startup: false, frac: fracRingPairs, kE: 1 };
@@ -9013,15 +9036,15 @@ function tubeVolumeReveal(md, fracRingPairs) {
     const deposited = s - arc[a];
     const dS = md.capInfo[a * 4];
     if (dS > 0 && deposited < 2 * dS) {
-        tubeVolumeEnd(arc, md.widths, md.heights, a, b, arc[a], -1, deposited / 2, out);
+        tubeVolumeEnd(arc, md.widths, md.heights, cum, a, b, arc[a], -1, deposited / 2, out);
         const kS = out[1], j = out[2], t = out[3];
         const w = md.widths[j] + (md.widths[j + 1] - md.widths[j]) * t;
         const h = md.heights[j] + (md.heights[j + 1] - md.heights[j]) * t;
         const held = tubeCapReach(w, h) * tubeSectionArea(w, h);
-        const vE = tubeStripVolume(arc, md.widths, md.heights, a, b, arc[a] + deposited / 2, s);
+        const vE = tubeStripVolume(arc, md.widths, md.heights, cum, a, b, arc[a] + deposited / 2, s);
         return { startup: true, a, j, t, kS, kE: held > 0 ? vE / held : 0 };
     }
-    tubeVolumeEnd(arc, md.widths, md.heights, a, b, s, 1, deposited - dS, out);
+    tubeVolumeEnd(arc, md.widths, md.heights, cum, a, b, s, 1, deposited - dS, out);
     // Keep the frontier inside the pair so the ring at the cap base is always morphed.
     return { startup: false, frac: out[2] + Math.min(Math.max(out[3], 1e-5), 1 - 1e-5), kE: out[1] };
 }

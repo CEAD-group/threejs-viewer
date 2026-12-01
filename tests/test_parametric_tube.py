@@ -3287,3 +3287,33 @@ def test_volume_reveal_startup_after_a_round_break(viewer_client, viewer_page):
         alone,
     )
     assert both["hi"] == pytest.approx(alone["hi"], abs=1e-3), (both, alone)
+
+
+@pytest.mark.browser
+def test_volume_reveal_cost_does_not_grow_with_the_deposited_length(
+    viewer_client, viewer_page
+):
+    """Moving the frontier of a volume-ended bead costs the same on a long
+    bead as on a short one: playback must not rescan the deposited path."""
+    for oid, n in (("short", 2_001), ("long", 200_001)):
+        _straight_tube(
+            viewer_client, viewer_page, oid, np.linspace(0, n / 100, n), np.ones(n)
+        )
+    settle(viewer_client)
+    per_call = viewer_page.evaluate(
+        """() => {
+            const v = window.threejsViewer, out = {};
+            for (const id of ['short', 'long']) {
+                let best = Infinity;
+                for (let rep = 0; rep < 5; rep++) {
+                    const t0 = performance.now();
+                    for (let k = 0; k < 20; k++) v._setDrawRange(id, 0.9 + k * 1e-4);
+                    best = Math.min(best, (performance.now() - t0) / 20);
+                }
+                out[id] = best;
+            }
+            return out;
+        }"""
+    )
+    # Brute force scales with the deposited length (about 100x here).
+    assert per_call["long"] < 8 * per_call["short"] + 0.05, per_call
