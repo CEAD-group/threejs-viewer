@@ -641,7 +641,7 @@ def test_tube_break_pair_gets_no_cap(viewer_client, viewer_page, worker):
     spine = _line((0, 0), (30, 0), (50, 0), (80, 0), step=10)
     n = len(spine)
     mask = np.zeros(n, dtype=np.uint8)
-    mask[4] = 1  # break before (50, 0): the 30 -> 50 hop is not stitched
+    mask[4] = 1  # break before (40, 0): the 30 -> 40 hop is not stitched
     w, h = np.full(n, 8.0), np.full(n, 3.0)
     viewer_client.add_parametric_tube(
         "broken", spine, w, h, lod=False, break_before=mask
@@ -650,7 +650,8 @@ def test_tube_break_pair_gets_no_cap(viewer_client, viewer_page, worker):
         "bridged", spine, w, h, lod=False, position=[0, 20, 0]
     )
     viewer_client.set_clipping_caps(True)
-    viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=40, show_helper=False)
+    # Between the two round caps, which reach 4 (half the width) into the hop.
+    viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=35, show_helper=False)
     settle(viewer_client)
     _wait_object(page, "broken")
     _wait_caps(page, "bridged", 1)
