@@ -339,12 +339,13 @@ def test_add_parametric_tube_join_tolerance_in_header_when_changed():
 def test_add_parametric_tube_bead_ends_header():
     c = _capture_client()
     spine, widths, heights = _simple_tube_args()
+    for kw in ({}, {"bead_ends": "volume"}):
+        c.add_parametric_tube("t", spine, widths, heights, **kw)
+        header, _ = c._binary_messages[-1]
+        assert "beadEnds" not in header
     c.add_parametric_tube("t", spine, widths, heights, bead_ends="nozzle")
     header, _ = c._binary_messages[-1]
-    assert "beadEnds" not in header
-    c.add_parametric_tube("t", spine, widths, heights, bead_ends="volume")
-    header, _ = c._binary_messages[-1]
-    assert header["beadEnds"] == "volume"
+    assert header["beadEnds"] == "nozzle"
     with pytest.raises(ValueError, match="bead_ends"):
         c.add_parametric_tube("t", spine, widths, heights, bead_ends="round")
 
@@ -624,6 +625,7 @@ def test_parametric_tube_builds_expected_geometry(viewer_client, viewer_page):
         spine=spine,
         widths=widths,
         heights=heights,
+        bead_ends="nozzle",
     )
     _wait_for_object(viewer_page, "tube")
 
@@ -741,6 +743,7 @@ def test_parametric_tube_break_before_splits_and_caps(
         break_before=mask,
         lod=False,
         joins=joins,
+        bead_ends="nozzle",
     )
     _wait_for_object(viewer_page, "tube_nobreak")
     _wait_for_object(viewer_page, "tube_break")
@@ -811,6 +814,7 @@ def test_round_reveal_on_a_travel_move_stops_at_the_finished_bead(
         break_before=mask,
         lod=False,
         joins="round",
+        bead_ends="nozzle",
     )
     _wait_for_object(viewer_page, "tube")
     pairs = n - 1
@@ -943,6 +947,7 @@ def test_parametric_tube_draw_range_morphs_frontier(viewer_client, viewer_page):
         spine=spine,
         widths=widths,
         heights=heights,
+        bead_ends="nozzle",
     )
     _wait_for_object(viewer_page, "tube2")
 
@@ -973,6 +978,7 @@ def test_parametric_tube_frontier_morph_positions(viewer_client, viewer_page):
         spine=spine,
         widths=widths,
         heights=heights,
+        bead_ends="nozzle",
     )
     _wait_for_object(viewer_page, "tube_morph")
 
@@ -1009,6 +1015,7 @@ def test_parametric_tube_frontier_restores_on_full(viewer_client, viewer_page):
         spine=spine,
         widths=widths,
         heights=heights,
+        bead_ends="nozzle",
     )
     _wait_for_object(viewer_page, "tube_restore")
 
@@ -2694,7 +2701,13 @@ def test_parametric_tube_texture_uvs_follow_arc_length(viewer_client, viewer_pag
     h = np.full(n, 2.0, dtype=np.float32)
     png = _png_bytes()
     viewer_client.add_parametric_tube(
-        "bead", spine, w, h, texture=png, texture_length=10
+        "bead",
+        spine,
+        w,
+        h,
+        texture=png,
+        texture_length=10,
+        bead_ends="nozzle",
     )
     viewer_client.add_parametric_tube(
         "twin",
@@ -2705,8 +2718,11 @@ def test_parametric_tube_texture_uvs_follow_arc_length(viewer_client, viewer_pag
         texture_length=10,
         normal_map=png,
         roughness_map=_png_bytes(4, 4),
+        bead_ends="nozzle",
     )
-    viewer_client.add_parametric_tube("plain", spine + [0, 0, 40], w, h)
+    viewer_client.add_parametric_tube(
+        "plain", spine + [0, 0, 40], w, h, bead_ends="nozzle"
+    )
     settle(viewer_client)
 
     info = viewer_page.evaluate(_TUBE_UV_INFO, "bead")
@@ -2784,6 +2800,7 @@ def test_parametric_tube_texture_uvs_survive_lod(viewer_client, viewer_page):
         np.full(n, 2.0, dtype=np.float32),
         texture=_png_bytes(),
         lod={"threshold": 0},
+        bead_ends="nozzle",
     )
     settle(viewer_client)
     arc = _arc(spine)
@@ -2831,6 +2848,7 @@ def test_parametric_tube_texture_u_wraps_on_long_bead(viewer_client, viewer_page
         np.full(n, 2.0, dtype=np.float32),
         texture=_png_bytes(),
         lod=False,
+        bead_ends="nozzle",
     )
     settle(viewer_client)
     info = viewer_page.evaluate(
@@ -2970,6 +2988,7 @@ def test_ribbons_across_a_break_match_each_ribbon_alone(
             lod=False,
             joins=joins,
             break_before=brk,
+            bead_ends="nozzle",
         )
         _wait_for_object(viewer_page, name)
         got = viewer_page.evaluate(read, [name, len(spine)])

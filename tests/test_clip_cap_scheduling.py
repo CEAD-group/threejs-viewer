@@ -254,7 +254,12 @@ def test_revealed_tube_cap_reaches_the_frontier(
     spine = np.zeros((points, 3), dtype=np.float32)
     spine[:, 0] = np.linspace(0, 100, points)
     viewer_client.add_parametric_tube(
-        "t", spine, np.full(points, 8.0), np.full(points, 3.0), lod=False
+        "t",
+        spine,
+        np.full(points, 8.0),
+        np.full(points, 3.0),
+        lod=False,
+        bead_ends="nozzle",
     )
     viewer_client.set_camera(position=[50, -150, 40], target=[50, 0, 0])
     viewer_client.set_clipping_caps(True)

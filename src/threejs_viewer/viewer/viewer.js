@@ -6868,7 +6868,7 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
             else { j = b - 1; while (j > a && arcL[j] > sQ) j--; }
             const len = arcL[j + 1] - arcL[j];
             const t = len > 1e-12 ? Math.min(1, Math.max(0, (sQ - arcL[j]) / len)) : 1;
-            // The same lerp as the reveal frontier (morphFrontierRing).
+            // Point, size and frame along pair j, as the reveal frontier lerps them.
             const jq = jointIndexAt(j);
             const fA = jq >= 0 ? jointFrames : localFrames, fo = jq >= 0 ? jq * 9 : j * 6;
             const tA = jq >= 0 ? jointFrames : tangents, to = jq >= 0 ? jq * 9 + 6 : j * 3;
@@ -6887,26 +6887,18 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
             vy = fA[fo + 4] * (1 - t) + localFrames[n * 6 + 4] * t;
             vz = fA[fo + 5] * (1 - t) + localFrames[n * 6 + 5] * t;
             l = Math.hypot(vx, vy, vz); if (l > 1e-12) { vx /= l; vy /= l; vz /= l; }
-            tx = tA[to] * (1 - t) + tangents[n * 3] * t;
-            ty = tA[to + 1] * (1 - t) + tangents[n * 3 + 1] * t;
-            tz = tA[to + 2] * (1 - t) + tangents[n * 3 + 2] * t;
-            l = Math.hypot(tx, ty, tz); if (l > 1e-12) { tx /= l; ty /= l; tz /= l; }
-            // Miter lerp as in morphFrontierRing.
-            const sA = jq < 0 ? miters[j * 3] : 1, sB = miters[n * 3];
-            mS = sA * (1 - t) + sB * t;
-            if (mS !== 1) {
-                const muA = jq < 0 ? miters[j * 3 + 1] : 1, mvA = jq < 0 ? miters[j * 3 + 2] : 0;
-                const muB = miters[n * 3 + 1], mvB = miters[n * 3 + 2];
-                if (sA === 1) { mU = muB; mV = mvB; }
-                else if (sB === 1) { mU = muA; mV = mvA; }
-                else {
-                    const sgn = (muA * muB + mvA * mvB) < 0 ? -1 : 1;
-                    mU = muA * (1 - t) + sgn * muB * t;
-                    mV = mvA * (1 - t) + sgn * mvB * t;
-                    const dl = Math.hypot(mU, mV);
-                    if (dl > 1e-12) { mU /= dl; mV /= dl; } else { mU = 1; mV = 0; }
-                }
-            }
+            // The pair between two strip rings is a straight prism, so its
+            // section at the base point is the plain section across the
+            // segment, not a blend of the end rings' miters.
+            tx = spine[n * 3] - spine[j * 3]; ty = spine[n * 3 + 1] - spine[j * 3 + 1]; tz = spine[n * 3 + 2] - spine[j * 3 + 2];
+            l = Math.hypot(tx, ty, tz);
+            if (l > 1e-12) { tx /= l; ty /= l; tz /= l; }
+            else { tx = tA[to] * (1 - t) + tangents[n * 3] * t; ty = tA[to + 1] * (1 - t) + tangents[n * 3 + 1] * t; tz = tA[to + 2] * (1 - t) + tangents[n * 3 + 2] * t; }
+            l = ux * tx + uy * ty + uz * tz; ux -= l * tx; uy -= l * ty; uz -= l * tz;
+            l = Math.hypot(ux, uy, uz); if (l > 1e-12) { ux /= l; uy /= l; uz /= l; }
+            const vt = vx * tx + vy * ty + vz * tz, vu = vx * ux + vy * uy + vz * uz;
+            vx -= vt * tx + vu * ux; vy -= vt * ty + vu * uy; vz -= vt * tz + vu * uz;
+            l = Math.hypot(vx, vy, vz); if (l > 1e-12) { vx /= l; vy /= l; vz /= l; }
             // Collapse the strip and joints between the base point and the path end.
             sampleChamferedRect(section, w, h);
             const m0 = side < 0 ? a : j + 1, m1 = side < 0 ? j : b;
@@ -7836,6 +7828,7 @@ class ParametricTube {
         sampleChamferedRect(md.section, w, h);
         const ecBase = ud.tubeEndCapBase;
         const capK = md.capK === undefined ? 1 : md.capK;
+        if (md.capInfo && !md.staticEndCap) md.staticEndCap = this._snapshotEndCap();
         for (let k = 0; k < nCapRings; k++) {
             const theta = md.capAngles[k];
             const cosT = Math.cos(theta);
@@ -7957,6 +7950,43 @@ class ParametricTube {
         norAttr.needsUpdate = true;
     }
 
+    // The finished end cap of a volume-ended tube sits inside the bead, where
+    // no frontier state reproduces it exactly, so the reveal keeps a copy.
+    _snapshotEndCap() {
+        const g = this._mesh.geometry, ud = this._mesh.userData;
+        const n = ud.tubeMorphData.capAngles.length * ud.tubeNCs;
+        const base = ud.tubeEndCapBase;
+        /** @type {Record<string, Float32Array>} */
+        const snap = {};
+        for (const name of ['position', 'normal', 'uv', 'uvAlt']) {
+            const a = g.getAttribute(name);
+            if (a) snap[name] = a.array.slice(base * a.itemSize, (base + n) * a.itemSize);
+        }
+        return snap;
+    }
+
+    _restoreStaticEndCap() {
+        const md = this._mesh.userData.tubeMorphData;
+        if (!md || !md.staticEndCap) return;
+        const g = this._mesh.geometry, base = this._mesh.userData.tubeEndCapBase;
+        for (const [name, arr] of Object.entries(md.staticEndCap)) {
+            const a = g.getAttribute(name);
+            if (!a) continue;
+            a.array.set(arr, base * a.itemSize);
+            a.addUpdateRange(base * a.itemSize, arr.length);
+            a.needsUpdate = true;
+        }
+        // Colours may have been updated since: the cap takes the last ring's.
+        const col = g.getAttribute('color');
+        if (col) {
+            const nCs = this._mesh.userData.tubeNCs, n = md.capAngles.length * nCs;
+            const src = (this._mesh.userData.tubeNumSpinePoints - 1) * nCs * 3;
+            fillRGBBlock(col.array, base * 3, n, col.array[src], col.array[src + 1], col.array[src + 2]);
+            this._markColorDirty(col, base * 3, n * 3);
+        }
+        md.staticEndCap = null;
+    }
+
     // Restore end cap indices that were relocated by a previous relocateEndCap.
     restoreRelocatedEndCap() {
         const obj = this._mesh;
@@ -8072,6 +8102,14 @@ class ParametricTube {
             return;
         }
 
+        // A finished volume-ended tube is its static geometry.
+        if (ud.tubeMorphData.capInfo && clamped >= 1) {
+            this.restoreFrontierRing();
+            this.restoreRelocatedEndCap();
+            this._restoreStaticEndCap();
+            obj.geometry.setDrawRange(0, tubePairOffset(ud, ringPairs) + capPer);
+            return;
+        }
         let capK = 1;
         if (ud.tubeMorphData.capInfo) [fracRingPairs, capK] = tubeVolumeFrontier(ud.tubeMorphData, fracRingPairs);
         ud.tubeMorphData.capK = capK;
@@ -24317,7 +24355,7 @@ export class ThreeJSViewer {
                         const joinBudget = data.joinBudget === null ? Infinity
                             : (typeof data.joinBudget === 'number' && data.joinBudget > 0
                                 ? data.joinBudget : TUBE_JOIN_BUDGET);
-                        const volumeEnds = data.beadEnds === 'volume';
+                        const volumeEnds = data.beadEnds !== 'nozzle';
                         let joinEps = null;
 
                         // Per-ring anchor offset along V, captured from the heights
