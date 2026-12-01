@@ -3444,16 +3444,18 @@ function computeSectionNormals(section, nCs, out) {
  * @param {Float32Array} sectionScratch
  * @param {Float32Array} sectionNormalsScratch
  * @param {number} Tx @param {number} Ty @param {number} Tz
+ * @param {number} tScale - the cap's extent along T as a fraction of the round one
  */
 function writeAnalyticCapNormals(normalArr, capBaseVert, nCs, nCapRings, capAngles,
                                  width, height, Ux, Uy, Uz, Vx, Vy, Vz, tSign,
                                  sectionScratch, sectionNormalsScratch,
-                                 Tx, Ty, Tz) {
+                                 Tx, Ty, Tz, tScale) {
     sampleChamferedRect(sectionScratch, width, height);
     computeSectionNormals(sectionScratch, nCs, sectionNormalsScratch);
     for (let k = 0; k < nCapRings; k++) {
         const theta = capAngles[k];
-        const c = Math.cos(theta);
+        // A cap compressed along T by tScale is a spheroid: its normal tilts toward T.
+        const c = Math.cos(theta) * tScale;
         const s = Math.sin(theta) * tSign;
         for (let j = 0; j < nCs; j++) {
             const nu = sectionNormalsScratch[j * 2], nv = sectionNormalsScratch[j * 2 + 1];
@@ -4068,9 +4070,10 @@ function tubeUVPeriod(arc, n, length) {
  * @param {Float32Array | null} jointTurns - per joint: turn angle, inside side
  * @param {Uint8Array | null} mirror - per-ring flags from tubeTexMirrorFlags, or null
  * @param {boolean} roundBreaks - break caps are revolution caps (round joins), else flat rims
+ * @param {Float32Array | null} capInfo - per ring: start inset, start T scale, end inset, end T scale
  */
 function writeTubeUVs(uv, alt, arc, widths, heights, nSpine, nCs, nCapRings, breakMask, period,
-                      jointVerts, jointVertBase, jointStart, jointTurns, mirror, roundBreaks) {
+                      jointVerts, jointVertBase, jointStart, jointTurns, mirror, roundBreaks, capInfo) {
     const texV = new Float32Array(nCs);
     const section = new Float32Array(nCs * 2);
     // v across ring i, mirrored where the ring's U runs against the
@@ -4079,9 +4082,21 @@ function writeTubeUVs(uv, alt, arc, widths, heights, nSpine, nCs, nCapRings, bre
         tubeSectionTexV(texV, widths[i], heights[i]);
         if (mirror && mirror[i]) for (let k = 0; k < nCs; k++) texV[k] = 1 - texV[k];
     };
+    // A volume-preserving end starts its cap d inside the bead; the rings
+    // collapsed onto that base take its arc length.
+    const capU = (i, side) => capInfo ? arc[i] - side * capInfo[i * 4 + (side < 0 ? 0 : 2)] : arc[i];
+    const capK = (i, side) => capInfo ? capInfo[i * 4 + (side < 0 ? 1 : 3)] : 1;
+    const beadEnd = capInfo ? new Int32Array(nSpine) : null;
+    for (let i = nSpine - 1; beadEnd && i >= 0; i--) {
+        beadEnd[i] = i === nSpine - 1 || (breakMask && breakMask[i + 1]) ? i : beadEnd[i + 1];
+    }
+    let beadStart = 0;
     for (let i = 0; i < nSpine; i++) {
+        if (breakMask && breakMask[i]) beadStart = i;
+        let u = arc[i];
+        if (beadEnd) u = Math.min(Math.max(u, capU(beadStart, -1)), capU(beadEnd[i], 1));
         ringTexV(i);
-        writeTubeRingUVs(uv, alt, i * nCs, nCs, texV, arc[i], null, 0, period);
+        writeTubeRingUVs(uv, alt, i * nCs, nCs, texV, u, null, 0, period);
     }
     const startCapBase = nSpine * nCs;
     const endCapBase = startCapBase + nCapRings * nCs;
@@ -4092,8 +4107,8 @@ function writeTubeUVs(uv, alt, arc, widths, heights, nSpine, nCs, nCapRings, bre
         sampleChamferedRect(section, widths[i], heights[i]);
         ringTexV(i);
         for (let k = 0; k < nCapRings; k++) {
-            const sinT = Math.sin(((k + 1) / nCapRings) * (Math.PI * 0.5)) * tSign;
-            writeTubeRingUVs(uv, alt, capBase + k * nCs, nCs, texV, arc[i], section, sinT, period);
+            const sinT = Math.sin(((k + 1) / nCapRings) * (Math.PI * 0.5)) * tSign * capK(i, tSign);
+            writeTubeRingUVs(uv, alt, capBase + k * nCs, nCs, texV, capU(i, tSign), section, sinT, period);
         }
     }
     if (breakMask) {
@@ -4112,9 +4127,10 @@ function writeTubeUVs(uv, alt, arc, widths, heights, nSpine, nCs, nCapRings, bre
                 const i = b - 1 + e;
                 sampleChamferedRect(section, widths[i], heights[i]);
                 ringTexV(i);
+                const side = e === 0 ? 1 : -1;
                 for (let k = 0; k < nCapRings; k++) {
-                    const sinT = Math.sin(((k + 1) / nCapRings) * (Math.PI * 0.5)) * (e === 0 ? 1 : -1);
-                    writeTubeRingUVs(uv, alt, cap + k * nCs, nCs, texV, arc[i], section, sinT, period);
+                    const sinT = Math.sin(((k + 1) / nCapRings) * (Math.PI * 0.5)) * side * capK(i, side);
+                    writeTubeRingUVs(uv, alt, cap + k * nCs, nCs, texV, capU(i, side), section, sinT, period);
                 }
                 cap += nCapRings * nCs;
             }
@@ -5279,14 +5295,22 @@ const MESH_CAP_HOLE_RATIO = ${MESH_CAP_HOLE_RATIO};
 const MESH_CAP_BOUNDARY_RATIO = ${MESH_CAP_BOUNDARY_RATIO};
 ${sliceMeshClipCap.toString()}
 ${tubeKeepBreakStations.toString()}
+${tubeSectionArea.toString()}
+${tubeCapReach.toString()}
+${tubePairAt.toString()}
+${tubePairVolume.toString()}
+${tubeStripCumulative.toString()}
+${tubeStripVolume.toString()}
+${tubeVolumeEnd.toString()}
 
 
 // ---- Geometry build (plain math, no Three.js) ----
 
 function buildGeometry(spine, widths, heights, upVec, ringColors, vOffs, breakMask,
-                       joinTol, joinEps, joinRings, joinBudget) {
+                       joinTol, joinEps, joinRings, joinBudget, volumeEnds) {
     return buildTubeArrays(spine, widths, heights, null, upVec, ringColors, vOffs, breakMask || null,
-                           joinTol || 0, joinEps || null, joinRings || 1, joinBudget || TUBE_JOIN_BUDGET);
+                           joinTol || 0, joinEps || null, joinRings || 1, joinBudget || TUBE_JOIN_BUDGET,
+                           !!volumeEnds);
 }
 
 // ---- Per-tube state cache ----
@@ -5386,6 +5410,7 @@ self.onmessage = function(e) {
             joinTol: msg.joinTol || 0,
             joinRings: msg.joinRings || 1,
             joinBudget: msg.joinBudget || TUBE_JOIN_BUDGET,
+            volumeEnds: !!msg.volumeEnds,
         });
         _rdpCache.delete(msg.tubeId);
         return;
@@ -5544,7 +5569,7 @@ self.onmessage = function(e) {
     // Build geometry in worker
     const tBuild0 = performance.now();
     const geo = buildGeometry(redSpine, redWidths, redHeights, upVec, redColors, redVOffs, redBreakMask,
-                              tube.joinTol, joinEps, tube.joinRings, tube.joinBudget);
+                              tube.joinTol, joinEps, tube.joinRings, tube.joinBudget, tube.volumeEnds);
 
     // Texture coordinates (textured tubes only): the kept points keep their
     // full-resolution arc length, so the image stays put across LOD levels.
@@ -5556,7 +5581,7 @@ self.onmessage = function(e) {
         texMirror = tubeTexMirrorFlags(geo.localFrames, geo.tangents, nRed);
         writeTubeUVs(uv, uvAlt, redArc, redWidths, redHeights, nRed, N_CS, N_CAP_RINGS, redBreakMask, uvPeriod,
                      geo.jointVerts, geo.jointVertBase, geo.jointStart, geo.jointTurns, texMirror,
-                     geo.breakSlots.length > 0);
+                     geo.breakSlots.length > 0, geo.capInfo);
     }
 
     // Strand-collapse pass on the reduced spine. The reduced mesh sees
@@ -5580,6 +5605,7 @@ self.onmessage = function(e) {
                       geo.breakSlots.buffer,
                       geo.endCapPattern.buffer, keptRaw.buffer, redSpine.buffer, redWidths.buffer, redHeights.buffer];
     if (geo.colors) transfer.push(geo.colors.buffer);
+    if (geo.capInfo) transfer.push(geo.capInfo.buffer);
     if (redColors) transfer.push(redColors.buffer);
     if (redVOffs) transfer.push(redVOffs.buffer);
     if (uncollapsedPositions) transfer.push(uncollapsedPositions.buffer);
@@ -5598,6 +5624,7 @@ self.onmessage = function(e) {
         totalIndexCount: geo.totalIndexCount, breakMask: redBreakMask,
         jointVerts: geo.jointVerts, jointVertBase: geo.jointVertBase,
         jointStart: geo.jointStart, jointFrames: geo.jointFrames, breakSlots: geo.breakSlots,
+        capInfo: geo.capInfo,
         nSpine: geo.nSpine, is32bit: geo.is32bit,
         keptIndices: keptRaw.subarray(0, nRed),
         reducedSpine: redSpine, reducedWidths: redWidths, reducedHeights: redHeights,
@@ -5675,6 +5702,112 @@ function _augPerpDistSqSync(spine, widths, heights, ringColors, iP, iA, iB, wCol
  * @param {number} camX @param {number} camY @param {number} camZ
  * @param {number} [epsilonDivisor] Optional override; defaults to LOD_EPSILON_DIVISOR.
  */
+// ---- Volume-preserving bead ends ----
+// Shared with the LOD worker via toString(): keep these dependency-free.
+
+// Area of sampleChamferedRect's section.
+/** @param {number} w @param {number} h */
+function tubeSectionArea(w, h) {
+    const c = Math.min(w, h) / 2;
+    return w * h - 2 * c * c;
+}
+
+// Length of strip whose material a full round cap of this section holds:
+// π/2 times the centroid of the section's +U half (Pappus), πw/8 for a
+// rectangle.
+/** @param {number} w @param {number} h */
+function tubeCapReach(w, h) {
+    if (!(w > 0 && h > 0)) return 0;
+    const hw = w / 2, hh = h / 2;
+    const m1 = w >= h ? 2 * hw * hh - hh * hh : 2 * hw * (hh - hw) + hw * hw;
+    const m2 = w >= h ? (hw ** 3 - (hw - hh) ** 3) / 3 : hw * hw * (hh - hw) + hw ** 3 / 3;
+    return Math.PI / 2 * m2 / m1;
+}
+
+// Pair lo <= j < hi of a bead on rings lo..hi that holds arc length p.
+/** @param {ArrayLike<number>} arc @param {number} lo @param {number} hi @param {number} p */
+function tubePairAt(arc, lo, hi, p) {
+    let a = lo, b = Math.max(lo, hi - 1);
+    while (a < b) { const m = (a + b + 1) >>> 1; if (arc[m] <= p) a = m; else b = m - 1; }
+    return a;
+}
+
+// Material of pair i between arc lengths s0 <= s1. Width and height lerp
+// along a pair, so the area is quadratic in arc length and Simpson's rule is
+// exact.
+/**
+ * @param {ArrayLike<number>} arc @param {ArrayLike<number>} widths @param {ArrayLike<number>} heights
+ * @param {number} i @param {number} s0 @param {number} s1
+ */
+function tubePairVolume(arc, widths, heights, i, s0, s1) {
+    const len = arc[i + 1] - arc[i];
+    if (!(s1 > s0) || !(len > 0)) return 0;
+    const dw = widths[i + 1] - widths[i], dh = heights[i + 1] - heights[i];
+    const area = (/** @type {number} */ s) => {
+        const t = (s - arc[i]) / len;
+        return tubeSectionArea(widths[i] + dw * t, heights[i] + dh * t);
+    };
+    return (s1 - s0) * (area(s0) + 4 * area((s0 + s1) / 2) + area(s1)) / 6;
+}
+
+// Material from station 0 to each station, so a strip's volume is two
+// partial pairs plus a difference instead of a scan.
+/** @param {ArrayLike<number>} arc @param {ArrayLike<number>} widths @param {ArrayLike<number>} heights */
+function tubeStripCumulative(arc, widths, heights) {
+    const cum = new Float64Array(arc.length);
+    for (let i = 1; i < arc.length; i++) cum[i] = cum[i - 1] + tubePairVolume(arc, widths, heights, i - 1, arc[i - 1], arc[i]);
+    return cum;
+}
+
+// Material of the strip between arc lengths p0 <= p1 of a bead on rings
+// lo..hi; cum is tubeStripCumulative of the same arrays.
+/**
+ * @param {ArrayLike<number>} arc @param {ArrayLike<number>} widths @param {ArrayLike<number>} heights
+ * @param {ArrayLike<number>} cum @param {number} lo @param {number} hi @param {number} p0 @param {number} p1
+ */
+function tubeStripVolume(arc, widths, heights, cum, lo, hi, p0, p1) {
+    if (!(p1 > p0) || hi <= lo) return 0;
+    const i0 = tubePairAt(arc, lo, hi, p0), i1 = tubePairAt(arc, lo, hi, p1);
+    if (i0 === i1) return tubePairVolume(arc, widths, heights, i0, Math.max(p0, arc[i0]), Math.min(p1, arc[i0 + 1]));
+    return tubePairVolume(arc, widths, heights, i0, Math.max(p0, arc[i0]), arc[i0 + 1])
+         + (cum[i1] - cum[i0 + 1])
+         + tubePairVolume(arc, widths, heights, i1, arc[i1], Math.min(p1, arc[i1 + 1]));
+}
+
+// A volume-preserving end at arc length e of the bead on rings lo..hi. Its
+// base point Q lies d into the bead (after e for side -1, before it for +1),
+// where a full round cap of the section at Q holds the strip between Q and
+// e, and at most `cap` in. Writes [d, k, pair, t of Q] to out; k scales the
+// cap along T so it holds that strip exactly.
+/**
+ * @param {ArrayLike<number>} arc @param {ArrayLike<number>} widths @param {ArrayLike<number>} heights
+ * @param {ArrayLike<number>} cum @param {number} lo @param {number} hi @param {number} e @param {number} side
+ * @param {number} cap @param {Float64Array} out
+ */
+function tubeVolumeEnd(arc, widths, heights, cum, lo, hi, e, side, cap, out) {
+    if (hi <= lo) { out[0] = 0; out[1] = 0; out[2] = lo; out[3] = 0; return out; }
+    // Strip volume minus what a round cap at Q holds, for an inset d.
+    const excess = (/** @type {number} */ d) => {
+        const q = e - side * d;
+        const j = tubePairAt(arc, lo, hi, q);
+        const len = arc[j + 1] - arc[j];
+        const t = len > 1e-12 ? Math.min(1, Math.max(0, (q - arc[j]) / len)) : 1;
+        const w = widths[j] + (widths[j + 1] - widths[j]) * t;
+        const h = heights[j] + (heights[j + 1] - heights[j]) * t;
+        const held = tubeCapReach(w, h) * tubeSectionArea(w, h);
+        const v = side > 0 ? tubeStripVolume(arc, widths, heights, cum, lo, hi, q, e)
+                           : tubeStripVolume(arc, widths, heights, cum, lo, hi, e, q);
+        out[0] = d; out[1] = held > 0 ? v / held : 0; out[2] = j; out[3] = t;
+        return v - held;
+    };
+    const c = Math.max(0, cap);
+    if (excess(c) <= 0) return out;
+    let a = 0, b = c;
+    for (let it = 0; it < 40; it++) { const m = (a + b) / 2; if (excess(m) < 0) a = m; else b = m; }
+    excess(b);
+    return out;
+}
+
 // LOD keeps both stations of every travel break, so the reduced pair across
 // a break is the travel move itself and the reveal passes it like the full
 // spine does. Shared with the LOD worker via toString(): keep it dependency-free.
@@ -6387,9 +6520,10 @@ function trimTubeFolds(positions, spine, widths, heights, nSpine, nCs, breakMask
  * @param {Float32Array | null} joinEps - per-vertex absolute tolerance floor, or null
  * @param {number} joinRings - fan steps per quarter turn at the tolerance
  * @param {number} joinBudget - fan ring pairs allowed as a fraction of the strip's, Infinity for no limit
+ * @param {boolean} volumeEnds - round bead ends keep the path's material (see Round bead ends)
  */
 function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors, vOffs, breakMask,
-                         joinTol, joinEps, joinRings, joinBudget) {
+                         joinTol, joinEps, joinRings, joinBudget, volumeEnds) {
     const nCs = N_CROSS_SECTION;
     const nSpine = spine.length / 3;
     if (nSpine < 2) {
@@ -6697,47 +6831,6 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
         }
     }
 
-    // --- Revolution bodies: end caps and joints ---
-    // `angles.length` revolution rings about V through (sx,sy,sz) in frame
-    // (U, V, T), written from `capBaseVert`; tSign = -1 sweeps toward -T, +1
-    // toward +T. `scale` shrinks the section about its anchored centre (joint
-    // bodies are inset). The θ=0 ring is the strip ring the body closes.
-    /**
-     * @param {number} capBaseVert
-     * @param {number} tangentSign
-     * @param {Float32Array} angles
-     * @param {number} scale
-     * @param {number} sx @param {number} sy @param {number} sz
-     * @param {Float32Array} fr @param {number} fo - frame array and offset of U (V follows)
-     * @param {number} tx @param {number} ty @param {number} tz
-     * @param {number} w @param {number} h @param {number} vOff
-     */
-    function buildRevolution(capBaseVert, tangentSign, angles, scale, sx, sy, sz, fr, fo, tx, ty, tz, w, h, vOff) {
-        sampleChamferedRect(section, w * scale, h * scale);
-        for (let k = 0; k < angles.length; k++) {
-            const cosT = Math.cos(angles[k]);
-            const sinT = Math.sin(angles[k]) * tangentSign;
-            writeCapRingVerts(positions, (capBaseVert + k * nCs) * 3, section, nCs,
-                              fr[fo], fr[fo + 1], fr[fo + 2], fr[fo + 3], fr[fo + 4], fr[fo + 5], tx, ty, tz,
-                              sx, sy, sz, cosT, sinT, vOff, 1, 1, 0);
-        }
-    }
-    /** @param {number} i @param {number} capBaseVert @param {number} tangentSign */
-    function buildEndCap(i, capBaseVert, tangentSign) {
-        buildRevolution(capBaseVert, tangentSign, capAngles, 1,
-                        spine[i * 3], spine[i * 3 + 1], spine[i * 3 + 2], localFrames, i * 6,
-                        tangents[i * 3], tangents[i * 3 + 1], tangents[i * 3 + 2],
-                        widths[i], heights[i], vOffs ? vOffs[i] : 0);
-    }
-    buildEndCap(0, startCapBase, -1);
-    buildEndCap(nSpine - 1, endCapBase, +1);
-    for (let s = 0; roundBreaks && s < nBreaks; s++) {
-        const bi = breakPairs[s];
-        const capA = breakCapBase + s * breakCapVerts;
-        buildEndCap(bi - 1, capA, +1);
-        buildEndCap(bi, capA + nCapRings * nCs, -1);
-    }
-
     // --- Joint fans ---
     // Frame of fan ring k of joint q, written as [U, V] at fanFrame: the
     // incoming tangent turned toward the outgoing one by k/F of the turn,
@@ -6806,6 +6899,130 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
     if (nJoints) {
         trimTubeFolds(positions, spine, widths, heights, nSpine, nCs, breakMask,
                       jointVerts, jointStart, jointVertBase, upX, upY, upZ);
+    }
+
+    // --- Round bead ends ---
+    // Every cap closes one strip-end ring: the tube's start and end, and with
+    // round joins both sides of each break. With `volumeEnds` the strip stops
+    // short of the path point at the base point Q found by tubeVolumeEnd, and
+    // the cap, scaled along T, holds the material of the strip it replaces;
+    // the rings and joints past Q collapse onto the cap's base ring.
+    const capRing = [0, nSpine - 1], capSide = [-1, 1], capVert = [startCapBase, endCapBase];
+    for (let s = 0; roundBreaks && s < nBreaks; s++) {
+        const bi = breakPairs[s], capA = breakCapBase + s * breakCapVerts;
+        capRing.push(bi - 1, bi); capSide.push(1, -1); capVert.push(capA, capA + nCapRings * nCs);
+    }
+    const nCaps = capRing.length;
+    // Per cap, stride 19: centre, U, V, T, width, height, vOff, miter [s, u, v], T scale.
+    const capParams = new Float64Array(nCaps * 19);
+    // Per ring, stride 4: inset and T scale of a cap starting, then ending, there.
+    const capInfo = new Float32Array(nSpine * 4);
+    for (let i = 0; i < nSpine; i++) { capInfo[i * 4 + 1] = 1; capInfo[i * 4 + 3] = 1; }
+    let arcL = null, beadA = null, beadB = null, cumV = null;
+    if (volumeEnds) {
+        arcL = new Float64Array(nSpine);
+        beadA = new Int32Array(nSpine); beadB = new Int32Array(nSpine);
+        for (let i = 1; i < nSpine; i++) {
+            arcL[i] = arcL[i - 1] + Math.hypot(spine[i * 3] - spine[i * 3 - 3],
+                spine[i * 3 + 1] - spine[i * 3 - 2], spine[i * 3 + 2] - spine[i * 3 - 1]);
+            beadA[i] = breakMask && breakMask[i] ? i : beadA[i - 1];
+        }
+        beadB[nSpine - 1] = nSpine - 1;
+        for (let i = nSpine - 2; i >= 0; i--) beadB[i] = breakMask && breakMask[i + 1] ? i : beadB[i + 1];
+        cumV = tubeStripCumulative(arcL, widths, heights);
+    }
+    const endOut = new Float64Array(4);
+    const jointIndexAt = (v) => {
+        let lo = 0, hi = nJoints;
+        while (lo < hi) { const m = (lo + hi) >>> 1; if (jointVerts[m] < v) lo = m + 1; else hi = m; }
+        return lo < nJoints && jointVerts[lo] === v ? lo : -1;
+    };
+    for (let c = 0; c < nCaps; c++) {
+        const i = capRing[c], side = capSide[c], o = c * 19;
+        let sx = spine[i * 3], sy = spine[i * 3 + 1], sz = spine[i * 3 + 2];
+        let ux = localFrames[i * 6], uy = localFrames[i * 6 + 1], uz = localFrames[i * 6 + 2];
+        let vx = localFrames[i * 6 + 3], vy = localFrames[i * 6 + 4], vz = localFrames[i * 6 + 5];
+        let tx = tangents[i * 3], ty = tangents[i * 3 + 1], tz = tangents[i * 3 + 2];
+        let w = widths[i], h = heights[i], vOff = vOffs ? vOffs[i] : 0;
+        let mS = 1, mU = 1, mV = 0, k = 1, d = 0;
+        if (volumeEnds) {
+            // The start cap takes up to half the bead when the end is domed
+            // too; the end cap then takes what the start left.
+            const a = beadA[i], b = beadB[i], L = arcL[b] - arcL[a];
+            const startDomed = a === 0 || (roundBreaks && !!breakMask && breakMask[a] === 1);
+            const endDomed = b === nSpine - 1 || (roundBreaks && !!breakMask && breakMask[b + 1] === 1);
+            const startCap = endDomed ? L / 2 : L;
+            const dS = startDomed ? tubeVolumeEnd(arcL, widths, heights, cumV, a, b, arcL[a], -1, startCap, endOut)[0] : 0;
+            if (side < 0) tubeVolumeEnd(arcL, widths, heights, cumV, a, b, arcL[a], -1, startCap, endOut);
+            else tubeVolumeEnd(arcL, widths, heights, cumV, a, b, arcL[b], 1, L - dS, endOut);
+            d = endOut[0]; k = endOut[1];
+            const j = endOut[2], t = endOut[3];
+            if (d > 0) {
+                // Point, size and frame along pair j, as the reveal frontier lerps them.
+                const jq = jointIndexAt(j);
+                const fA = jq >= 0 ? jointFrames : localFrames, fo = jq >= 0 ? jq * 9 : j * 6;
+                const tA = jq >= 0 ? jointFrames : tangents, to = jq >= 0 ? jq * 9 + 6 : j * 3;
+                const n = j + 1;
+                sx = spine[j * 3] * (1 - t) + spine[n * 3] * t;
+                sy = spine[j * 3 + 1] * (1 - t) + spine[n * 3 + 1] * t;
+                sz = spine[j * 3 + 2] * (1 - t) + spine[n * 3 + 2] * t;
+                w = widths[j] * (1 - t) + widths[n] * t;
+                h = heights[j] * (1 - t) + heights[n] * t;
+                vOff = vOffs ? vOffs[j] * (1 - t) + vOffs[n] * t : 0;
+                ux = fA[fo] * (1 - t) + localFrames[n * 6] * t;
+                uy = fA[fo + 1] * (1 - t) + localFrames[n * 6 + 1] * t;
+                uz = fA[fo + 2] * (1 - t) + localFrames[n * 6 + 2] * t;
+                let l = Math.hypot(ux, uy, uz); if (l > 1e-12) { ux /= l; uy /= l; uz /= l; }
+                vx = fA[fo + 3] * (1 - t) + localFrames[n * 6 + 3] * t;
+                vy = fA[fo + 4] * (1 - t) + localFrames[n * 6 + 4] * t;
+                vz = fA[fo + 5] * (1 - t) + localFrames[n * 6 + 5] * t;
+                l = Math.hypot(vx, vy, vz); if (l > 1e-12) { vx /= l; vy /= l; vz /= l; }
+                tx = tA[to] * (1 - t) + tangents[n * 3] * t;
+                ty = tA[to + 1] * (1 - t) + tangents[n * 3 + 1] * t;
+                tz = tA[to + 2] * (1 - t) + tangents[n * 3 + 2] * t;
+                l = Math.hypot(tx, ty, tz); if (l > 1e-12) { tx /= l; ty /= l; tz /= l; }
+                if (!orientations) {
+                    // The pair between two strip rings is a straight prism, so
+                    // its section at Q is the plain section across the segment,
+                    // not a blend of the end rings' miters. An explicit frame
+                    // is the caller's and is kept.
+                    const ex = spine[n * 3] - spine[j * 3], ey = spine[n * 3 + 1] - spine[j * 3 + 1];
+                    const ez = spine[n * 3 + 2] - spine[j * 3 + 2], el = Math.hypot(ex, ey, ez);
+                    if (el > 1e-12) { tx = ex / el; ty = ey / el; tz = ez / el; }
+                    l = ux * tx + uy * ty + uz * tz; ux -= l * tx; uy -= l * ty; uz -= l * tz;
+                    l = Math.hypot(ux, uy, uz); if (l > 1e-12) { ux /= l; uy /= l; uz /= l; }
+                    const vt = vx * tx + vy * ty + vz * tz, vu = vx * ux + vy * uy + vz * uz;
+                    vx -= vt * tx + vu * ux; vy -= vt * ty + vu * uy; vz -= vt * tz + vu * uz;
+                    l = Math.hypot(vx, vy, vz); if (l > 1e-12) { vx /= l; vy /= l; vz /= l; }
+                }
+                // Collapse the strip and joints between Q and the path end.
+                sampleChamferedRect(section, w, h);
+                const m0 = side < 0 ? a : j + 1, m1 = side < 0 ? j : b;
+                for (let m = m0; m <= m1; m++) {
+                    writeRingVerts(positions, m * nCs * 3, section, nCs, ux, uy, uz, vx, vy, vz,
+                                   sx, sy, sz, vOff, mS, mU, mV);
+                    const q = jointIndexAt(m);
+                    for (let r = q >= 0 ? jointStart[q] : 0; q >= 0 && r < jointStart[q + 1]; r++) {
+                        writeRingVerts(positions, (jointVertBase + r * nCs) * 3, section, nCs, ux, uy, uz, vx, vy, vz,
+                                       sx, sy, sz, vOff, mS, mU, mV);
+                    }
+                }
+            }
+        }
+        capInfo[i * 4 + (side < 0 ? 0 : 2)] = d;
+        capInfo[i * 4 + (side < 0 ? 1 : 3)] = k;
+        capParams[o] = sx; capParams[o + 1] = sy; capParams[o + 2] = sz;
+        capParams[o + 3] = ux; capParams[o + 4] = uy; capParams[o + 5] = uz;
+        capParams[o + 6] = vx; capParams[o + 7] = vy; capParams[o + 8] = vz;
+        capParams[o + 9] = tx; capParams[o + 10] = ty; capParams[o + 11] = tz;
+        capParams[o + 12] = w; capParams[o + 13] = h; capParams[o + 14] = vOff;
+        capParams[o + 15] = mS; capParams[o + 16] = mU; capParams[o + 17] = mV; capParams[o + 18] = k;
+        sampleChamferedRect(section, w, h);
+        for (let r = 0; r < nCapRings; r++) {
+            writeCapRingVerts(positions, (capVert[c] + r * nCs) * 3, section, nCs,
+                              ux, uy, uz, vx, vy, vz, tx, ty, tz, sx, sy, sz,
+                              Math.cos(capAngles[r]), Math.sin(capAngles[r]) * side * k, vOff, mS, mU, mV);
+        }
     }
 
     // Flat break caps: rims copy the strip-end rings they close.
@@ -6950,25 +7167,12 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
             normals[rb + j * 3 + 2] = nu * Uz + nv * Vz;
         }
     }
-    /**
-     * @param {number} spineIdx
-     * @param {number} capBaseVert
-     * @param {number} tSign
-     * @param {Float32Array} angles
-     * @param {Float32Array} fr @param {number} fo - frame array and offset of U
-     * @param {number} tx @param {number} ty @param {number} tz
-     */
-    function revolutionNormals(spineIdx, capBaseVert, tSign, angles, fr, fo, tx, ty, tz) {
-        writeAnalyticCapNormals(normals, capBaseVert, nCs, angles.length, angles,
-            widths[spineIdx], heights[spineIdx],
-            fr[fo], fr[fo + 1], fr[fo + 2], fr[fo + 3], fr[fo + 4], fr[fo + 5], tSign,
-            section, sectionNormals, tx, ty, tz);
+    for (let c = 0; c < nCaps; c++) {
+        const o = c * 19, P = capParams;
+        writeAnalyticCapNormals(normals, capVert[c], nCs, nCapRings, capAngles, P[o + 12], P[o + 13],
+            P[o + 3], P[o + 4], P[o + 5], P[o + 6], P[o + 7], P[o + 8], capSide[c],
+            section, sectionNormals, P[o + 9], P[o + 10], P[o + 11], P[o + 18]);
     }
-    revolutionNormals(0, startCapBase, -1, capAngles, localFrames, 0,
-                      tangents[0], tangents[1], tangents[2]);
-    const last = nSpine - 1;
-    revolutionNormals(last, endCapBase, +1, capAngles, localFrames, last * 6,
-                      tangents[last * 3], tangents[last * 3 + 1], tangents[last * 3 + 2]);
     for (let q = 0; q < nJoints; q++) {
         const v = jointVerts[q];
         const base = jointVertBase + jointStart[q] * nCs;
@@ -6999,13 +7203,7 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
     for (let s = 0; s < nBreaks; s++) {
         const bi = breakPairs[s];
         const capA = breakCapBase + s * breakCapVerts;
-        if (roundBreaks) {
-            revolutionNormals(bi - 1, capA, +1, capAngles, localFrames, (bi - 1) * 6,
-                              tangents[(bi - 1) * 3], tangents[(bi - 1) * 3 + 1], tangents[(bi - 1) * 3 + 2]);
-            revolutionNormals(bi, capA + nCapRings * nCs, -1, capAngles, localFrames, bi * 6,
-                              tangents[bi * 3], tangents[bi * 3 + 1], tangents[bi * 3 + 2]);
-            continue;
-        }
+        if (roundBreaks) continue;   // written with the other caps above
         // Flat rims: axial (±T) so each cap shades as an end face.
         for (let j = 0; j < nCs; j++) {
             const a = (capA + j) * 3, b = (capA + nCs + j) * 3;
@@ -7020,7 +7218,7 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
     for (let s = 0; s < breakSlots.length; s++) breakSlots[s] = breakPairs[s] - 1;
 
     return {
-        positions, normals, colors, indices, breakSlots,
+        positions, normals, colors, indices, breakSlots, capInfo: volumeEnds ? capInfo : null,
         localFrames, miters, tangents, capAngles, endCapPattern,
         ringPairs, indicesPerRingPair, capIndicesPerCap, endCapBase, totalIndexCount,
         jointVerts, jointVertBase, jointStart, jointTurns, jointFrames,
@@ -7044,14 +7242,97 @@ function buildTubeArrays(spine, widths, heights, orientations, upVec, ringColors
  * @param {number} joinRings
  * @param {number} joinBudget
  */
+// Reveal of a tube with volume-preserving ends: the revealed part of a bead
+// has the ends a bead of the deposited length would have, from the deposited
+// path alone. Until a start cap's worth is deposited (startup) both ends
+// share the deposited strip at its midpoint; afterwards the start cap is the
+// finished bead's and the frontier's cap is found like a finished end cap.
+// Returns the frontier as fractional ring pairs and the end cap's T scale,
+// or for startup the base point (pair j, t) and both caps' T scales.
+/**
+ * @param {any} md - tubeMorphData with capInfo
+ * @param {number} fracRingPairs
+ */
+function tubeVolumeReveal(md, fracRingPairs) {
+    const n = md.spine.length / 3;
+    if (!md.volArc) {
+        const sp = md.spine, bm = md.breakMask;
+        const arc = new Float64Array(n), beadA = new Int32Array(n), beadB = new Int32Array(n);
+        for (let i = 1; i < n; i++) {
+            arc[i] = arc[i - 1] + Math.hypot(sp[i * 3] - sp[i * 3 - 3], sp[i * 3 + 1] - sp[i * 3 - 2],
+                                             sp[i * 3 + 2] - sp[i * 3 - 1]);
+            beadA[i] = bm && bm[i] ? i : beadA[i - 1];
+        }
+        beadB[n - 1] = n - 1;
+        for (let i = n - 2; i >= 0; i--) beadB[i] = bm && bm[i + 1] ? i : beadB[i + 1];
+        md.volArc = arc; md.volBeadA = beadA; md.volBeadB = beadB;
+        md.volCum = tubeStripCumulative(arc, md.widths, md.heights);
+        md.volOut = new Float64Array(4);
+    }
+    const arc = md.volArc, cum = md.volCum, out = md.volOut;
+    const iA = Math.max(0, Math.min(Math.floor(fracRingPairs), n - 2));
+    const a = md.volBeadA[iA], b = md.volBeadB[iA];
+    if (b <= a) return { startup: false, frac: fracRingPairs, kE: 1 };
+    // On a mitered travel move the frontier waits at the finished bead's end.
+    const s = Math.min(arc[iA] + (fracRingPairs - iA) * (arc[iA + 1] - arc[iA]), arc[b]);
+    const deposited = s - arc[a];
+    const dS = md.capInfo[a * 4];
+    if (dS > 0 && deposited < 2 * dS) {
+        tubeVolumeEnd(arc, md.widths, md.heights, cum, a, b, arc[a], -1, deposited / 2, out);
+        const kS = out[1], j = out[2], t = out[3];
+        const w = md.widths[j] + (md.widths[j + 1] - md.widths[j]) * t;
+        const h = md.heights[j] + (md.heights[j + 1] - md.heights[j]) * t;
+        const held = tubeCapReach(w, h) * tubeSectionArea(w, h);
+        const vE = tubeStripVolume(arc, md.widths, md.heights, cum, a, b, arc[a] + deposited / 2, s);
+        return { startup: true, a, j, t, kS, kE: held > 0 ? vE / held : 0 };
+    }
+    tubeVolumeEnd(arc, md.widths, md.heights, cum, a, b, s, 1, deposited - dS, out);
+    // Keep the frontier inside the pair so the ring at the cap base is always morphed.
+    return { startup: false, frac: out[2] + Math.min(Math.max(out[3], 1e-5), 1 - 1e-5), kE: out[1] };
+}
+
+// Point, size and frame of the bead at fraction t of pair j, as buildTubeArrays
+// places an inset end: the plain section across the segment unless the
+// caller gave explicit frames.
+/** @param {any} md @param {any} ud @param {number} j @param {number} t */
+function tubeVolumeBaseState(md, ud, j, t) {
+    const n = j + 1, sp = md.spine, lf = md.localFrames;
+    const jq = tubeJointIndex(ud, j);
+    const fA = jq >= 0 ? md.jointFrames : lf, fo = jq >= 0 ? jq * 9 : j * 6;
+    const tA = jq >= 0 ? md.jointFrames : md.tangents, to = jq >= 0 ? jq * 9 + 6 : j * 3;
+    const L = (/** @type {number} */ p, /** @type {number} */ q) => p * (1 - t) + q * t;
+    const unit = (/** @type {number[]} */ v) => {
+        const l = Math.hypot(v[0], v[1], v[2]);
+        return l > 1e-12 ? [v[0] / l, v[1] / l, v[2] / l] : v;
+    };
+    let U = unit([L(fA[fo], lf[n * 6]), L(fA[fo + 1], lf[n * 6 + 1]), L(fA[fo + 2], lf[n * 6 + 2])]);
+    let V = unit([L(fA[fo + 3], lf[n * 6 + 3]), L(fA[fo + 4], lf[n * 6 + 4]), L(fA[fo + 5], lf[n * 6 + 5])]);
+    let T = unit([L(tA[to], md.tangents[n * 3]), L(tA[to + 1], md.tangents[n * 3 + 1]), L(tA[to + 2], md.tangents[n * 3 + 2])]);
+    if (!md.explicitFrames) {
+        const e = [sp[n * 3] - sp[j * 3], sp[n * 3 + 1] - sp[j * 3 + 1], sp[n * 3 + 2] - sp[j * 3 + 2]];
+        if (Math.hypot(e[0], e[1], e[2]) > 1e-12) T = unit(e);
+        const ut = U[0] * T[0] + U[1] * T[1] + U[2] * T[2];
+        U = unit([U[0] - ut * T[0], U[1] - ut * T[1], U[2] - ut * T[2]]);
+        const vt = V[0] * T[0] + V[1] * T[1] + V[2] * T[2], vu = V[0] * U[0] + V[1] * U[1] + V[2] * U[2];
+        V = unit([V[0] - vt * T[0] - vu * U[0], V[1] - vt * T[1] - vu * U[1], V[2] - vt * T[2] - vu * U[2]]);
+    }
+    return {
+        sx: L(sp[j * 3], sp[n * 3]), sy: L(sp[j * 3 + 1], sp[n * 3 + 1]), sz: L(sp[j * 3 + 2], sp[n * 3 + 2]),
+        w: L(md.widths[j], md.widths[n]), h: L(md.heights[j], md.heights[n]),
+        vOff: md.vOffs ? L(md.vOffs[j], md.vOffs[n]) : 0,
+        ux: U[0], uy: U[1], uz: U[2], vx: V[0], vy: V[1], vz: V[2], tx: T[0], ty: T[1], tz: T[2],
+        miterS: 1, miterU: 1, miterV: 0, u: md.arc ? L(md.arc[j], md.arc[n]) : 0,
+    };
+}
+
 function buildParametricTubeGeometry(
     spine, widths, heights,
     orientations, upVector, ringColors, vOffs, breakMask,
-    joinTol, joinEps, joinRings, joinBudget,
+    joinTol, joinEps, joinRings, joinBudget, volumeEnds,
 ) {
     const g = buildTubeArrays(spine, widths, heights, orientations, upVector, ringColors, vOffs,
                               breakMask || null, joinTol || 0, joinEps || null, joinRings || 1,
-                              joinBudget || TUBE_JOIN_BUDGET);
+                              joinBudget || TUBE_JOIN_BUDGET, !!volumeEnds);
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.BufferAttribute(g.positions, 3));
     if (g.colors) geometry.setAttribute('color', new THREE.BufferAttribute(g.colors, 3));
@@ -7064,7 +7345,7 @@ function buildParametricTubeGeometry(
         totalIndexCount: g.totalIndexCount,
         jointVerts: g.jointVerts, jointVertBase: g.jointVertBase,
         jointStart: g.jointStart, jointTurns: g.jointTurns, jointFrames: g.jointFrames,
-        breakSlots: g.breakSlots,
+        breakSlots: g.breakSlots, capInfo: g.capInfo,
     };
 }
 
@@ -7372,6 +7653,8 @@ class ParametricTube {
         ud.tubeBreakSlots = msg.breakSlots;
 
         ud.tubeMorphData = {
+            capInfo: msg.capInfo || null,
+            breakMask: msg.breakMask || null,
             spine: msg.reducedSpine,
             widths: msg.reducedWidths,
             heights: msg.reducedHeights,
@@ -7682,10 +7965,12 @@ class ParametricTube {
 
         sampleChamferedRect(md.section, w, h);
         const ecBase = ud.tubeEndCapBase;
+        const capK = md.capK === undefined ? 1 : md.capK;
+        if (md.capInfo && !md.staticEndCap) md.staticEndCap = this._snapshotEndCap();
         for (let k = 0; k < nCapRings; k++) {
             const theta = md.capAngles[k];
             const cosT = Math.cos(theta);
-            const sinT = Math.sin(theta);
+            const sinT = Math.sin(theta) * capK;
             const ringBase = (ecBase + k * nCs) * 3;
             writeCapRingVerts(pos, ringBase, md.section, nCs,
                               ux, uy, uz, vx, vy, vz, tx, ty, tz,
@@ -7708,7 +7993,7 @@ class ParametricTube {
             const altAttr = obj.geometry.getAttribute('uvAlt');
             for (let k = 0; k < nCapRings; k++) {
                 writeTubeRingUVs(uvAttr.array, altAttr ? altAttr.array : null, ecBase + k * nCs, nCs,
-                                 md._texVScratch, u, md.section, Math.sin(md.capAngles[k]), md.uvPeriod);
+                                 md._texVScratch, u, md.section, Math.sin(md.capAngles[k]) * capK, md.uvPeriod);
             }
             uvAttr.addUpdateRange(ecBase * 2, nCapRings * nCs * 2);
             uvAttr.needsUpdate = true;
@@ -7779,9 +8064,10 @@ class ParametricTube {
             nor[dst + 2] = nu * uz + nv * vz;
         }
 
+        const capK = md.capK === undefined ? 1 : md.capK;
         for (let k = 0; k < nCapRings; k++) {
             const theta = md.capAngles[k];
-            const c = Math.cos(theta);
+            const c = Math.cos(theta) * capK;
             const s = Math.sin(theta);
             for (let j = 0; j < nCs; j++) {
                 const nu = sn[j * 2], nv = sn[j * 2 + 1];
@@ -7800,6 +8086,131 @@ class ParametricTube {
         norAttr.addUpdateRange(fBase * 3, nCs * 3);
         norAttr.addUpdateRange(ecBase * 3, nCapRings * nCs * 3);
         norAttr.needsUpdate = true;
+    }
+
+    // The finished end cap of a volume-ended tube sits inside the bead, where
+    // no frontier state reproduces it exactly, so the reveal keeps a copy.
+    _snapshotEndCap() {
+        const g = this._mesh.geometry, ud = this._mesh.userData;
+        const n = ud.tubeMorphData.capAngles.length * ud.tubeNCs;
+        const base = ud.tubeEndCapBase;
+        /** @type {Record<string, Float32Array>} */
+        const snap = {};
+        for (const name of ['position', 'normal', 'uv', 'uvAlt']) {
+            const a = g.getAttribute(name);
+            if (a) snap[name] = a.array.slice(base * a.itemSize, (base + n) * a.itemSize);
+        }
+        return snap;
+    }
+
+    _restoreStaticEndCap() {
+        const md = this._mesh.userData.tubeMorphData;
+        if (!md || !md.staticEndCap) return;
+        const g = this._mesh.geometry, base = this._mesh.userData.tubeEndCapBase;
+        for (const [name, arr] of Object.entries(md.staticEndCap)) {
+            const a = g.getAttribute(name);
+            if (!a) continue;
+            a.array.set(arr, base * a.itemSize);
+            a.addUpdateRange(base * a.itemSize, arr.length);
+            a.needsUpdate = true;
+        }
+        // Colours may have been updated since: the cap takes the last ring's.
+        const col = g.getAttribute('color');
+        if (col) {
+            const nCs = this._mesh.userData.tubeNCs, n = md.capAngles.length * nCs;
+            const src = (this._mesh.userData.tubeNumSpinePoints - 1) * nCs * 3;
+            fillRGBBlock(col.array, base * 3, n, col.array[src], col.array[src + 1], col.array[src + 2]);
+            this._markColorDirty(col, base * 3, n * 3);
+        }
+        md.staticEndCap = null;
+    }
+
+    // Startup of a volume-ended bead: less than its start cap's worth is
+    // deposited, so the start cap, its base ring and the end cap are all
+    // sized from the deposited strip and meet at its midpoint (see
+    // tubeVolumeReveal). The start cap and ring are restored on the next call.
+    /** @param {any} rv */
+    _drawVolumeStartup(rv) {
+        const obj = this._mesh, ud = obj.userData, md = ud.tubeMorphData, g = obj.geometry;
+        const nCs = ud.tubeNCs, nCapRings = md.capAngles.length;
+        this.restoreFrontierRing();
+        this.restoreRelocatedEndCap();
+        const a = rv.a;
+        let capBase = ud.tubeNumSpinePoints * nCs;
+        if (a > 0) {
+            // A round break's slot holds the previous bead's end cap, then this start cap.
+            const rank = ud.tubeBreakSlots.indexOf(a - 1);
+            capBase = ud.tubeEndCapBase + nCapRings * nCs * (2 + 2 * rank);
+        }
+        const blocks = [[a * nCs, nCs], [capBase, nCapRings * nCs]];
+        /** @type {Array<[string, number, Float32Array]>} */
+        const snap = [];
+        for (const name of ['position', 'normal', 'uv', 'uvAlt']) {
+            const attr = g.getAttribute(name);
+            if (!attr) continue;
+            for (const [v0, nv] of blocks) {
+                snap.push([name, v0 * attr.itemSize, attr.array.slice(v0 * attr.itemSize, (v0 + nv) * attr.itemSize)]);
+            }
+        }
+        md.volStartup = snap;
+
+        const st = tubeVolumeBaseState(md, ud, rv.j, rv.t);
+        const pos = g.getAttribute('position').array;
+        sampleChamferedRect(md.section, st.w, st.h);
+        writeRingVerts(pos, a * nCs * 3, md.section, nCs, st.ux, st.uy, st.uz, st.vx, st.vy, st.vz,
+                       st.sx, st.sy, st.sz, st.vOff, 1, 1, 0);
+        for (let r = 0; r < nCapRings; r++) {
+            writeCapRingVerts(pos, (capBase + r * nCs) * 3, md.section, nCs, st.ux, st.uy, st.uz,
+                              st.vx, st.vy, st.vz, st.tx, st.ty, st.tz, st.sx, st.sy, st.sz,
+                              Math.cos(md.capAngles[r]), -Math.sin(md.capAngles[r]) * rv.kS, st.vOff, 1, 1, 0);
+        }
+        const nor = g.getAttribute('normal');
+        if (!md._sectionNormalsScratch) md._sectionNormalsScratch = new Float32Array(nCs * 2);
+        if (nor) {
+            writeAnalyticCapNormals(nor.array, capBase, nCs, nCapRings, md.capAngles, st.w, st.h,
+                st.ux, st.uy, st.uz, st.vx, st.vy, st.vz, -1, md.section, md._sectionNormalsScratch,
+                st.tx, st.ty, st.tz, rv.kS);
+        }
+        const uvAttr = md.arc && g.getAttribute('uv');
+        if (uvAttr) {
+            const alt = g.getAttribute('uvAlt');
+            if (!md._texVScratch) md._texVScratch = new Float32Array(nCs);
+            tubeSectionTexV(md._texVScratch, st.w, st.h);
+            if (md.texMirror && md.texMirror[a]) for (let k = 0; k < nCs; k++) md._texVScratch[k] = 1 - md._texVScratch[k];
+            sampleChamferedRect(md.section, st.w, st.h);
+            writeTubeRingUVs(uvAttr.array, alt ? alt.array : null, a * nCs, nCs, md._texVScratch, st.u, null, 0, md.uvPeriod);
+            for (let r = 0; r < nCapRings; r++) {
+                writeTubeRingUVs(uvAttr.array, alt ? alt.array : null, capBase + r * nCs, nCs, md._texVScratch, st.u,
+                                 md.section, -Math.sin(md.capAngles[r]) * rv.kS, md.uvPeriod);
+            }
+        }
+        for (const [name, off, arr] of snap) {
+            const attr = g.getAttribute(name);
+            attr.addUpdateRange(off, arr.length);
+            attr.needsUpdate = true;
+        }
+
+        md.morphedState = st;
+        md.capK = rv.kE;
+        this.updateEndCap(a);
+        this.updateMorphedNormals(a);
+        const capOffset = this.relocateEndCap(a);
+        g.setDrawRange(0, capOffset + ud.tubeCapIndicesPerCap);
+    }
+
+    _restoreVolumeStartup() {
+        const md = this._mesh.userData.tubeMorphData;
+        if (!md || !md.volStartup) return;
+        const g = this._mesh.geometry;
+        for (const [name, off, arr] of md.volStartup) {
+            const attr = g.getAttribute(name);
+            if (!attr) continue;
+            attr.array.set(arr, off);
+            attr.addUpdateRange(off, arr.length);
+            attr.needsUpdate = true;
+        }
+        md.volStartup = null;
+        md.morphedState = null;
     }
 
     // Restore end cap indices that were relocated by a previous relocateEndCap.
@@ -7898,6 +8309,7 @@ class ParametricTube {
             obj.geometry.setDrawRange(0, tubePairOffset(ud, pairs) + capPer);
             return;
         }
+        this._restoreVolumeStartup();
 
         if (clamped < 1e-6) {
             this.restoreFrontierRing();
@@ -7916,6 +8328,26 @@ class ParametricTube {
             obj.geometry.setDrawRange(0, tubePairOffset(ud, travel) + capPer);
             return;
         }
+
+        // A finished volume-ended tube is its static geometry.
+        if (ud.tubeMorphData.capInfo && clamped >= 1) {
+            this.restoreFrontierRing();
+            this.restoreRelocatedEndCap();
+            this._restoreStaticEndCap();
+            obj.geometry.setDrawRange(0, tubePairOffset(ud, ringPairs) + capPer);
+            return;
+        }
+        let capK = 1;
+        if (ud.tubeMorphData.capInfo) {
+            const rv = tubeVolumeReveal(ud.tubeMorphData, fracRingPairs);
+            if (rv.startup) {
+                this._drawVolumeStartup(rv);
+                return;
+            }
+            fracRingPairs = rv.frac;
+            capK = rv.kE;
+        }
+        ud.tubeMorphData.capK = capK;
 
         // Restore relocated indices before saving or rewriting a frontier
         // pair: the old cap may occupy exactly that pair's index slot.
@@ -24158,6 +24590,7 @@ export class ThreeJSViewer {
                         const joinBudget = data.joinBudget === null ? Infinity
                             : (typeof data.joinBudget === 'number' && data.joinBudget > 0
                                 ? data.joinBudget : TUBE_JOIN_BUDGET);
+                        const volumeEnds = data.beadEnds !== 'nozzle';
                         let joinEps = null;
 
                         // Per-ring anchor offset along V, captured from the heights
@@ -24326,10 +24759,10 @@ export class ThreeJSViewer {
                             strandCollapseCfg = Object.keys(cfg).length ? cfg : true;
                         }
                         const { geometry, ringPairs, indicesPerRingPair, localFrames, miters, tangents: builtTangents, capAngles, capIndicesPerCap, endCapBase, endCapPattern,
-                                totalIndexCount, jointVerts, jointVertBase, jointStart, jointTurns, jointFrames, breakSlots } = buildParametricTubeGeometry(
+                                totalIndexCount, jointVerts, jointVertBase, jointStart, jointTurns, jointFrames, breakSlots, capInfo } = buildParametricTubeGeometry(
                             buildSpine, buildWidths, buildHeights,
                             buildOrientations, upVector, buildRingColors, buildVOffs, buildBreakMask,
-                            joinTol, joinEps, joinRings, joinBudget,
+                            joinTol, joinEps, joinRings, joinBudget, volumeEnds,
                         );
                         let texMirror = null;
                         if (buildArc) {
@@ -24341,7 +24774,7 @@ export class ThreeJSViewer {
                             writeTubeUVs(uv, uvAlt, buildArc, buildWidths, buildHeights, buildN, nCs,
                                          capAngles.length, buildBreakMask, uvPeriod,
                                          jointVerts, jointVertBase, jointStart, jointTurns, texMirror,
-                                         breakSlots.length > 0);
+                                         breakSlots.length > 0, capInfo);
                             geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
                             geometry.setAttribute('uvAlt', new THREE.BufferAttribute(uvAlt, 1));
                         }
@@ -24415,6 +24848,9 @@ export class ThreeJSViewer {
                             mesh.userData.pickable = false;
                         }
                         mesh.userData.tubeMorphData = {
+                            capInfo,
+                            breakMask: buildBreakMask || null,
+                            explicitFrames: !!buildOrientations,
                             spine: new Float32Array(buildSpine),
                             widths: new Float32Array(buildWidths),
                             heights: new Float32Array(buildHeights),
@@ -24475,6 +24911,7 @@ export class ThreeJSViewer {
                                 joinTol,
                                 joinRings,
                                 joinBudget,
+                                volumeEnds,
                             });
                         }
                         // Async strand-collapse offload: post the un-collapsed

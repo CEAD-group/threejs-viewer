@@ -8817,6 +8817,7 @@ def test_lod_frontier_lands_on_true_point_under_rdp_collapse(
         np.full(n, 2.0, dtype=np.float32),
         np.full(n, 1.0, dtype=np.float32),
         lod={"threshold": 0},
+        bead_ends="nozzle",
     )
     _wait_for(
         viewer_page,
@@ -8863,7 +8864,7 @@ def test_group_frontier_tracks_true_point_index(viewer_client, viewer_page):
     )
     heights = np.where(widths > 0, 0.3, 0.0).astype(np.float32)
     tp = Toolpath.from_points(pts, bead_width=widths, bead_height=heights)
-    viewer_client.add_toolpath("g", tp)
+    viewer_client.add_toolpath("g", tp, bead_ends="nozzle")
     _wait_for(
         viewer_page,
         "() => { const g = window.threejsViewer._objects.get('g');"

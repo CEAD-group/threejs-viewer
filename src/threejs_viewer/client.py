@@ -398,6 +398,8 @@ _LOD_DEFAULT = object()  # sentinel: header "lod" key omitted
 _ALLOWED_TUBE_JOINS = frozenset({"round", "miter"})
 _TUBE_JOIN_TOLERANCE_DEFAULT = 0.015
 _TUBE_JOIN_BUDGET_DEFAULT = 1.0
+# add_parametric_tube(bead_ends=...): "volume" (the viewer default) or "nozzle".
+_ALLOWED_TUBE_BEAD_ENDS = frozenset({"nozzle", "volume"})
 _LOD_ALLOWED_KEYS = {"epsilon_divisor", "threshold"}
 
 # add_points(lod=...) option keys (distinct from the parametric-tube lod).
@@ -3493,6 +3495,7 @@ class ViewerClient:
         clip_cap: Optional[bool] = None,
         render_order: Optional[float] = None,
         depth_offset: Optional[float] = None,
+        bead_ends: str = "volume",
     ) -> None:
         """Add a variable-cross-section extruded tube built from per-spine-point
         parameters.
@@ -3658,9 +3661,11 @@ class ViewerClient:
                 gap. With ``joins="miter"`` each break's two open ends are
                 closed with a flat cap at the spine points. With
                 ``joins="round"`` they get the same round cap as the tube's
-                own start and end, which reaches half the bead width past
+                own start and end, shaped by ``bead_ends``. With
+                ``bead_ends="nozzle"`` it reaches half the bead width past
                 each spine point into the gap; leave at least the bead width
-                between two beads that must not touch. ``break_before[0]``
+                between two beads that must not touch. With the default
+                ``"volume"`` it reaches less far (see ``bead_ends``). ``break_before[0]``
                 has no pair before it and is ignored. Breaks survive LOD
                 simplification: both spine points around a break are kept,
                 so the reveal passes the travel move at every LOD level.
@@ -3685,6 +3690,17 @@ class ViewerClient:
                 ``texture``. The viewer multiplies it by ``roughness``, so pass
                 ``roughness=1.0`` to use the map's values as they are.
                 ``examples/tools/bead_texture_maker.py`` generates a matching set.
+            bead_ends: Shape of the round ends of each bead: the start and
+                end of the tube, and with ``joins="round"`` both sides of
+                every ``break_before``. ``"volume"`` (default) keeps the
+                material of the path: the strip stops short of the point
+                and the rounded end replaces exactly what it removed, so a
+                long bead five times as wide as high ends about 0.15 of its
+                width past the point, and a bead shorter than about 0.7 of
+                its width becomes an ellipse shorter than its width. The progressive reveal follows the
+                same rule. ``"nozzle"`` adds the footprint of a nozzle
+                standing still: a half disc reaching half the bead width
+                past the path point.
         """
         lod_header = _serialize_lod(lod)
 
@@ -3720,6 +3736,11 @@ class ViewerClient:
         if joins not in _ALLOWED_TUBE_JOINS:
             raise ValueError(
                 f"joins must be one of {sorted(_ALLOWED_TUBE_JOINS)}, got {joins!r}"
+            )
+        if bead_ends not in _ALLOWED_TUBE_BEAD_ENDS:
+            raise ValueError(
+                f"bead_ends must be one of {sorted(_ALLOWED_TUBE_BEAD_ENDS)}, "
+                f"got {bead_ends!r}"
             )
         if joins == "round" and strand_collapse:
             raise ValueError(
@@ -3823,6 +3844,8 @@ class ViewerClient:
             join_budget, _TUBE_JOIN_BUDGET_DEFAULT, rel_tol=1e-6
         ):
             header["joinBudget"] = join_budget
+        if bead_ends != "volume":
+            header["beadEnds"] = bead_ends
         sc_header = _serialize_strand_collapse(strand_collapse)
         if sc_header:
             header["strandCollapse"] = sc_header

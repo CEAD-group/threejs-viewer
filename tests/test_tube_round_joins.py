@@ -143,7 +143,13 @@ def test_round_joins_sit_between_pairs_and_draw_range_restores(
     spine = _corner_spine()
     n = len(spine)
     viewer_client.add_parametric_tube(
-        "c", spine, np.full(n, 8.0), np.full(n, 3.0), lod=False, joins="round"
+        "c",
+        spine,
+        np.full(n, 8.0),
+        np.full(n, 3.0),
+        lod=False,
+        joins="round",
+        bead_ends="nozzle",
     )
     _wait_for_object(viewer_page, "c")
     initial = viewer_page.evaluate(READ, "c")
@@ -300,7 +306,7 @@ def test_round_joins_worker_build_matches_main_thread(
     worker = viewer_page.evaluate(
         """({code, spine, widths, heights, rings}) => {
             const run = new Function('self', 'spine', 'widths', 'heights', 'rings', code + `
-                const geo = buildGeometry(spine, widths, heights, [0, 0, 1], null, null, null, 0.015, null, rings);
+                const geo = buildGeometry(spine, widths, heights, [0, 0, 1], null, null, null, 0.015, null, rings, undefined, true);
                 return {positions: Array.from(geo.positions), indices: Array.from(geo.indices),
                     joints: Array.from(geo.jointVerts)};`);
             return run({}, new Float32Array(spine.flat()), new Float32Array(widths),
