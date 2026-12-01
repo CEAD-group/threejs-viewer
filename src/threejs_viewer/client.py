@@ -3492,10 +3492,10 @@ class ViewerClient:
         joins: Optional[str] = None,
         join_tolerance: float = 0.015,
         join_budget: Optional[float] = 1.0,
-        bead_ends: str = "volume",
         clip_cap: Optional[bool] = None,
         render_order: Optional[float] = None,
         depth_offset: Optional[float] = None,
+        bead_ends: str = "volume",
     ) -> None:
         """Add a variable-cross-section extruded tube built from per-spine-point
         parameters.
@@ -3627,17 +3627,6 @@ class ViewerClient:
                 path is never starved. The cap keeps a noisy path, where
                 every vertex turns sharply, at twice the strip's cost
                 instead of eleven times it. ``None`` lifts the cap.
-            bead_ends: Shape of the round ends of each bead: the start and
-                end of the tube, and with ``joins="round"`` both sides of
-                every ``break_before``. ``"volume"`` (default) keeps the
-                material of the path: the strip stops short of the point
-                and the rounded end replaces exactly what it removed, so a
-                long bead ends about 0.15 of its width past the point and a
-                bead shorter than about 0.7 of its width becomes an ellipse
-                shorter than its width. The progressive reveal follows the
-                same rule. ``"nozzle"`` adds the footprint of a nozzle
-                standing still: a half disc reaching half the bead width
-                past the path point.
             pickable: When True (default), this tube participates in
                 polyline/tube picking once picking is enabled (see
                 ``enable_polyline_picking`` / ``on_polyline_pick``) — a click
@@ -3699,6 +3688,17 @@ class ViewerClient:
                 ``texture``. The viewer multiplies it by ``roughness``, so pass
                 ``roughness=1.0`` to use the map's values as they are.
                 ``examples/tools/bead_texture_maker.py`` generates a matching set.
+            bead_ends: Shape of the round ends of each bead: the start and
+                end of the tube, and with ``joins="round"`` both sides of
+                every ``break_before``. ``"volume"`` (default) keeps the
+                material of the path: the strip stops short of the point
+                and the rounded end replaces exactly what it removed, so a
+                long bead ends about 0.15 of its width past the point and a
+                bead shorter than about 0.7 of its width becomes an ellipse
+                shorter than its width. The progressive reveal follows the
+                same rule. ``"nozzle"`` adds the footprint of a nozzle
+                standing still: a half disc reaching half the bead width
+                past the path point.
         """
         lod_header = _serialize_lod(lod)
 

@@ -864,6 +864,7 @@ def test_round_reveal_across_a_travel_move_with_lod(viewer_client, viewer_page, 
         break_before=mask,
         lod={"threshold": 0} if lod else False,
         joins="round",
+        bead_ends="nozzle",
     )
     _wait_for_object(viewer_page, "tube")
     if lod:
@@ -3052,7 +3053,8 @@ def test_volume_bead_ends_keep_the_path_material(viewer_client, viewer_page, joi
         )
         _wait_for_object(viewer_page, oid)
         res[length] = r = _drawn_volume_and_x_range(viewer_page, oid)
-        assert r["hi"] - length == pytest.approx(-r["lo"], abs=1e-4), r
+        # Within the per-index height bias that keeps retraced passes apart.
+        assert r["hi"] - length == pytest.approx(-r["lo"], abs=5e-4), r
     # A long bead ends past its points, by less than the nozzle's w/2.
     assert 0 < -res[2.0]["lo"] < 0.2 * w, res
     section = (res[4.0]["vol"] - res[2.0]["vol"]) / 2
@@ -3064,8 +3066,8 @@ def test_volume_bead_ends_keep_the_path_material(viewer_client, viewer_page, joi
 
 @pytest.mark.browser
 def test_volume_bead_ends_reveal_grows_by_the_same_rule(viewer_client, viewer_page):
-    """The revealed part of a bead has the shape of a bead that long; before
-    the strip passes the start cap's base only the start cap shows."""
+    """Once its start cap's worth is deposited, the revealed part of a bead
+    has the shape of a bead that long."""
     w, n = 1.0, 21
     x = np.linspace(0.0, 10.0, n, dtype=np.float32)
     spine = np.column_stack([x, np.zeros(n, np.float32), np.zeros(n, np.float32)])
@@ -3080,7 +3082,7 @@ def test_volume_bead_ends_reveal_grows_by_the_same_rule(viewer_client, viewer_pa
     _wait_for_object(viewer_page, "tube")
     full = _drawn_volume_and_x_range(viewer_page, "tube")
     over = -full["lo"]  # how far each end reaches past its point
-    for frac, hi in ((1.0, 10.0 + over), (0.5, 5.0 + over), (0.01, w / 2 - over)):
+    for frac, hi in ((1.0, 10.0 + over), (0.5, 5.0 + over)):
         viewer_client.set_draw_range("tube", frac)
         settle(viewer_client)
         r = _drawn_volume_and_x_range(viewer_page, "tube")
@@ -3117,3 +3119,171 @@ def test_volume_bead_ends_survive_lod(viewer_client, viewer_page):
     assert red["lo"] == pytest.approx(full["lo"], abs=1e-4), (full, red)
     assert red["hi"] == pytest.approx(full["hi"], abs=1e-4), (full, red)
     assert red["vol"] == pytest.approx(full["vol"], rel=1e-3), (full, red)
+
+
+def test_add_parametric_tube_bead_ends_keeps_positional_parameters():
+    """bead_ends comes after the parameters that existed before it, so a
+    positional call that reaches clip_cap still sets clip_cap."""
+    import inspect
+
+    c = _capture_client()
+    spine, widths, heights = _simple_tube_args()
+    params = list(inspect.signature(c.add_parametric_tube).parameters.values())
+    names = [p.name for p in params]
+    # A caller written before bead_ends existed passes everything up to clip_cap.
+    args = [
+        p.default for p in params[: names.index("clip_cap")] if p.name != "bead_ends"
+    ]
+    args[:4] = ["t", spine, widths, heights]
+    c.add_parametric_tube(*args, True)
+    header, _ = c._binary_messages[-1]
+    assert header["clipCap"] is True
+
+
+def _straight_tube(viewer_client, viewer_page, oid, x, widths, **kw):
+    n = x.shape[0]
+    spine = np.column_stack([x, np.zeros(n), np.zeros(n)]).astype(np.float32)
+    viewer_client.add_parametric_tube(
+        oid,
+        spine=spine,
+        widths=np.asarray(widths, np.float32),
+        heights=np.full(n, 0.2, np.float32),
+        lod=False,
+        **kw,
+    )
+    _wait_for_object(viewer_page, oid)
+
+
+def _section_area(w, h=0.2):
+    c = min(w, h) / 2
+    return w * h - 2 * c * c
+
+
+@pytest.mark.browser
+def test_volume_bead_ends_keep_a_widening_beads_material(viewer_client, viewer_page):
+    """A bead that widens toward its end keeps its material and still reaches
+    past its last point: the cap is sized from the strip it replaces."""
+    x = np.linspace(0.0, 10.0, 11)
+    w = np.ones(11)
+    w[-1] = 5.0
+    _straight_tube(viewer_client, viewer_page, "taper", x, w)
+    r = _drawn_volume_and_x_range(viewer_page, "taper")
+    want = 9 * _section_area(1.0) + (0.2 * 3.0 - 0.02)  # 2.20
+    assert r["vol"] == pytest.approx(want, rel=1e-2), r
+    assert r["hi"] > 10.0, r
+    # The same holds for a bead that narrows toward its end.
+    _straight_tube(viewer_client, viewer_page, "taper2", x, w[::-1])
+    r = _drawn_volume_and_x_range(viewer_page, "taper2")
+    assert r["vol"] == pytest.approx(want, rel=1e-2), r
+    assert r["lo"] < 0.0, r
+
+
+@pytest.mark.browser
+def test_volume_reveal_starts_as_a_bead_of_the_deposited_length(
+    viewer_client, viewer_page
+):
+    """While less than a cap's worth is deposited, both ends are sized from
+    the deposited length: the drawn prefix matches a standalone bead."""
+    x = np.linspace(0.0, 10.0, 101)
+    _straight_tube(viewer_client, viewer_page, "tube", x, np.ones(101))
+    _straight_tube(viewer_client, viewer_page, "alone", x[:2], np.ones(2))
+    alone = _drawn_volume_and_x_range(viewer_page, "alone")
+    viewer_client.set_draw_range("tube", 0.01)
+    settle(viewer_client)
+    r = _drawn_volume_and_x_range(viewer_page, "tube")
+    assert r["vol"] == pytest.approx(alone["vol"], rel=1e-3), (r, alone)
+    assert r["lo"] == pytest.approx(alone["lo"], abs=1e-4), (r, alone)
+    assert r["hi"] == pytest.approx(alone["hi"], abs=1e-4), (r, alone)
+
+
+@pytest.mark.browser
+def test_volume_reveal_ignores_the_undrawn_part_of_the_bead(viewer_client, viewer_page):
+    """The revealed prefix depends only on the deposited path: changing the
+    width of the last, undrawn point leaves the half-revealed bead as is."""
+    x = np.linspace(0.0, 10.0, 11)
+    w = np.ones(11)
+    _straight_tube(viewer_client, viewer_page, "a", x, w)
+    w[-1] = 5.0
+    _straight_tube(viewer_client, viewer_page, "b", x, w)
+    ranges = []
+    for oid in ("a", "b"):
+        viewer_client.set_draw_range(oid, 0.5)
+        settle(viewer_client)
+        ranges.append(_drawn_volume_and_x_range(viewer_page, oid))
+    assert ranges[1]["hi"] == pytest.approx(ranges[0]["hi"], abs=1e-4), ranges
+    assert ranges[1]["vol"] == pytest.approx(ranges[0]["vol"], rel=1e-4), ranges
+
+
+@pytest.mark.browser
+def test_volume_bead_ends_keep_explicit_orientations(viewer_client, viewer_page):
+    """An explicit section frame is kept at the inset ends: every ring of a
+    straight bead with one constant quaternion has the same shape."""
+    n = 11
+    x = np.linspace(0.0, 10.0, n)
+    spine = np.column_stack([x, np.zeros(n), np.zeros(n)]).astype(np.float32)
+    # Section normal (local Z) rotated 45 deg about Y: halfway between X and Z.
+    half = np.radians(45.0) / 2
+    quat = np.array([0.0, np.sin(half), 0.0, np.cos(half)])
+    viewer_client.add_parametric_tube(
+        "tilt",
+        spine=spine,
+        widths=np.ones(n, np.float32),
+        heights=np.full(n, 0.2, np.float32),
+        orientations=np.tile(quat, (n, 1)).astype(np.float32),
+        lod=False,
+    )
+    _wait_for_object(viewer_page, "tilt")
+    rings = viewer_page.evaluate(
+        """([id, n]) => {
+            const p = window.threejsViewer._objects.get(id).geometry.getAttribute('position').array;
+            const out = [];
+            for (const r of [0, 5, n - 1]) {
+                const v = [];
+                for (let j = 0; j < 6; j++) for (let c = 0; c < 3; c++) v.push(p[(r * 6 + j) * 3 + c]);
+                out.push(v);
+            }
+            return out;
+        }""",
+        ["tilt", n],
+    )
+    shape = [np.asarray(r).reshape(6, 3) for r in rings]
+    shape = [s - s.mean(axis=0) for s in shape]
+    # The middle ring really is tilted (not perpendicular to X).
+    assert np.ptp(shape[1][:, 0]) > 0.05, shape[1]
+    # Within the per-index height bias that keeps retraced passes apart.
+    np.testing.assert_allclose(shape[0], shape[1], atol=1e-3)
+    np.testing.assert_allclose(shape[2], shape[1], atol=1e-3)
+
+
+@pytest.mark.browser
+def test_volume_reveal_startup_after_a_round_break(viewer_client, viewer_page):
+    """The startup rule also holds for a bead that starts after a travel break,
+    whose start cap sits in the break's slot."""
+    x = np.concatenate([np.linspace(0, 4, 41), np.linspace(10, 14, 41)])
+    n = x.shape[0]
+    mask = np.zeros(n, dtype=bool)
+    mask[41] = True
+    _straight_tube(
+        viewer_client,
+        viewer_page,
+        "tube",
+        x,
+        np.ones(n),
+        break_before=mask,
+        joins="round",
+    )
+    _straight_tube(viewer_client, viewer_page, "alone", x[41:43], np.ones(2))
+    pairs = n - 1
+    viewer_client.set_draw_range("tube", 40.5 / pairs)  # on the travel move
+    settle(viewer_client)
+    first = _drawn_volume_and_x_range(viewer_page, "tube")
+    viewer_client.set_draw_range("tube", 42.0 / pairs)  # 0.1 into the second bead
+    settle(viewer_client)
+    both = _drawn_volume_and_x_range(viewer_page, "tube")
+    alone = _drawn_volume_and_x_range(viewer_page, "alone")
+    assert both["vol"] - first["vol"] == pytest.approx(alone["vol"], rel=1e-2), (
+        first,
+        both,
+        alone,
+    )
+    assert both["hi"] == pytest.approx(alone["hi"], abs=1e-3), (both, alone)
