@@ -80,6 +80,7 @@ dev = [
 ]
 browser-test = [
     "pytest-playwright>=0.6.2",
+    "pytest-xdist>=3.8.0",
 ]
 
 [tool.pytest.ini_options]
