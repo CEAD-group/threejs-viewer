@@ -91,101 +91,108 @@ _READ_GEOMETRY = """(id) => {
 }"""
 
 
-@pytest.mark.parametrize("rotated", [False, True])
+def _rotations(spine):
+    """The spine as given (Z up) and rotated so +X is up."""
+    yield spine, [0, 0, 1]
+    yield spine[:, [2, 0, 1]].copy(), [1, 0, 0]
+
+
 def test_sub_bead_jog_keeps_height_and_does_not_snap(
-    viewer_client, viewer_page, worker_code, rotated
+    viewer_client, viewer_page, worker_code
 ):
-    spine = _spine(277)
-    up = [0, 0, 1]
-    if rotated:
-        spine = spine[:, [2, 0, 1]].copy()
-        up = [1, 0, 0]
-    widths, heights = np.full(len(spine), 11.83), np.full(len(spine), 2.0)
-    worker = _worker_geometry(
-        viewer_page, worker_code, spine, widths, heights, up, True
-    )
-    np.testing.assert_array_equal(worker["positions"], worker["original"])
-    viewer_client.add_parametric_tube(
-        "jog", spine, widths, heights, up_vector=up, lod=False, strand_collapse=True
-    )
-    _wait_for_object(viewer_page, "jog")
-    _wait_for_collapse(viewer_page, "jog")
-    result = viewer_page.evaluate("""() => {
-        const o = window.threejsViewer._objects.get('jog');
-        return {p: Array.from(o.geometry.attributes.position.array),
-            original: Array.from(o.userData.uncollapsedPositions)};
-    }""")
-    np.testing.assert_array_equal(result["p"], result["original"])
+    for k, (spine, up) in enumerate(_rotations(_spine(277))):
+        widths, heights = np.full(len(spine), 11.83), np.full(len(spine), 2.0)
+        worker = _worker_geometry(
+            viewer_page, worker_code, spine, widths, heights, up, True
+        )
+        np.testing.assert_array_equal(worker["positions"], worker["original"])
+        oid = f"jog{k}"
+        viewer_client.add_parametric_tube(
+            oid, spine, widths, heights, up_vector=up, lod=False, strand_collapse=True
+        )
+        _wait_for_object(viewer_page, oid)
+        _wait_for_collapse(viewer_page, oid)
+        result = viewer_page.evaluate(
+            """(id) => {
+            const o = window.threejsViewer._objects.get(id);
+            return {p: Array.from(o.geometry.attributes.position.array),
+                original: Array.from(o.userData.uncollapsedPositions)};
+        }""",
+            oid,
+        )
+        np.testing.assert_array_equal(result["p"], result["original"])
 
 
-@pytest.mark.parametrize("rotated", [False, True])
-def test_real_corner_still_collapses_without_height_loss(
-    viewer_page, worker_code, rotated
-):
+def test_real_corner_still_collapses_without_height_loss(viewer_page, worker_code):
     spine, widths, heights = _decode_repro_bead()
-    up = [0, 0, 1]
-    if rotated:
-        spine = spine[:, [2, 0, 1]].copy()
-        up = [1, 0, 0]
-    geo = _worker_geometry(viewer_page, worker_code, spine, widths, heights, up, True)
-    delta = np.asarray(geo["positions"]).reshape(-1, 3) - np.asarray(
-        geo["original"]
-    ).reshape(-1, 3)
-    assert np.linalg.norm(delta, axis=1).max() > 0.01
-    ring_up = np.asarray(geo["frames"]).reshape(-1, 6)[:, 3:]
-    ring_delta = delta[: len(spine) * 6].reshape(-1, 6, 3)
-    np.testing.assert_allclose(
-        np.einsum("ijk,ik->ij", ring_delta, ring_up), 0, atol=2e-6
-    )
+    for spine, up in _rotations(spine):
+        geo = _worker_geometry(
+            viewer_page, worker_code, spine, widths, heights, up, True
+        )
+        delta = np.asarray(geo["positions"]).reshape(-1, 3) - np.asarray(
+            geo["original"]
+        ).reshape(-1, 3)
+        assert np.linalg.norm(delta, axis=1).max() > 0.01
+        ring_up = np.asarray(geo["frames"]).reshape(-1, 6)[:, 3:]
+        ring_delta = delta[: len(spine) * 6].reshape(-1, 6, 3)
+        np.testing.assert_allclose(
+            np.einsum("ijk,ik->ij", ring_delta, ring_up), 0, atol=2e-6
+        )
 
 
-@pytest.mark.parametrize("kind", ["reported", "retrace", "double_hairpin", "vertical"])
+_HAIRPINS = {
+    "retrace": [[0, 0, 0], [10, 0, 0], [20, 0, 0], [19, 0, 0], [9, 0, 0], [-1, 0, 0]],
+    "double_hairpin": [
+        [0, 0, 0],
+        [10, 0, 0],
+        [20, 0, 0],
+        [19, 0, 0],
+        [30, 0, 0],
+        [40, 0, 0],
+    ],
+    "vertical": [
+        [0, 0, 0],
+        [10, 0, 0],
+        [10, 0, 1],
+        [10, 0, 2],
+        [10, 0, 3],
+        [20, 0, 3],
+        [30, 0, 3],
+    ],
+}
+
+
 def test_hairpin_winding_main_worker_and_frontier(
-    viewer_client, viewer_page, worker_code, kind
+    viewer_client, viewer_page, worker_code
 ):
-    if kind == "reported":
-        spine = _spine(278)
-    elif kind == "retrace":
-        spine = np.array(
-            [[0, 0, 0], [10, 0, 0], [20, 0, 0], [19, 0, 0], [9, 0, 0], [-1, 0, 0]],
-            dtype=np.float32,
+    cases = {"reported": _spine(278)}
+    cases.update({k: np.array(v, dtype=np.float32) for k, v in _HAIRPINS.items()})
+    for kind, spine in cases.items():
+        widths, heights = np.full(len(spine), 9.46), np.full(len(spine), 2.5)
+        _assert_outward(
+            _worker_geometry(
+                viewer_page, worker_code, spine, widths, heights, [0, 0, 1]
+            )
         )
-    elif kind == "double_hairpin":
-        spine = np.array(
-            [[0, 0, 0], [10, 0, 0], [20, 0, 0], [19, 0, 0], [30, 0, 0], [40, 0, 0]],
-            dtype=np.float32,
+        viewer_client.add_parametric_tube(
+            kind, spine, widths, heights, lod=False, strand_collapse=False
         )
-    else:
-        spine = np.array(
-            [
-                [0, 0, 0],
-                [10, 0, 0],
-                [10, 0, 1],
-                [10, 0, 2],
-                [10, 0, 3],
-                [20, 0, 3],
-                [30, 0, 3],
-            ],
-            dtype=np.float32,
+        _wait_for_object(viewer_page, kind)
+        initial = viewer_page.evaluate(_READ_GEOMETRY, kind)
+        _assert_outward(initial)
+        # Direct controller calls keep the geometry probe synchronous with the edit.
+        for value in [0.2, 0.51, 0.515, 0.75, 0.5, 0.49, 0.0, 0.8, 1.0]:
+            viewer_page.evaluate(
+                """([id, value]) => window.threejsViewer._objects.get(id)
+                    .userData.parametricTube.setDrawRange(value)""",
+                [kind, value],
+            )
+            if value:
+                _assert_outward(viewer_page.evaluate(_READ_GEOMETRY, kind))
+        restored = viewer_page.evaluate(_READ_GEOMETRY, kind)
+        np.testing.assert_array_equal(
+            restored["indices"], initial["indices"], err_msg=kind
         )
-    widths, heights = np.full(len(spine), 9.46), np.full(len(spine), 2.5)
-    _assert_outward(
-        _worker_geometry(viewer_page, worker_code, spine, widths, heights, [0, 0, 1])
-    )
-    viewer_client.add_parametric_tube(
-        "hairpin", spine, widths, heights, lod=False, strand_collapse=False
-    )
-    _wait_for_object(viewer_page, "hairpin")
-    initial = viewer_page.evaluate(_READ_GEOMETRY, "hairpin")
-    _assert_outward(initial)
-    # Direct controller calls keep the geometry probe synchronous with the edit.
-    for value in [0.2, 0.51, 0.515, 0.75, 0.5, 0.49, 0.0, 0.8, 1.0]:
-        viewer_page.evaluate(
-            """value => window.threejsViewer._objects.get('hairpin').userData.parametricTube.setDrawRange(value)""",
-            value,
+        np.testing.assert_allclose(
+            restored["positions"], initial["positions"], atol=1e-5, err_msg=kind
         )
-        if value:
-            _assert_outward(viewer_page.evaluate(_READ_GEOMETRY, "hairpin"))
-    restored = viewer_page.evaluate(_READ_GEOMETRY, "hairpin")
-    np.testing.assert_array_equal(restored["indices"], initial["indices"])
-    np.testing.assert_allclose(restored["positions"], initial["positions"], atol=1e-5)

@@ -56,13 +56,10 @@ def _key(page, key, code):
     )
 
 
-def test_feature_is_advertised(viewer_page):
+def test_bar_readout_and_markers_span_the_window(viewer_client, viewer_page):
     assert viewer_page.evaluate(
         "() => window.threejsViewer.hasFeature('animation_window')"
     )
-
-
-def test_bar_readout_and_markers_span_the_window(viewer_client, viewer_page):
     _load(viewer_client, viewer_page)
     _seek(viewer_page, 30)
     _window(viewer_page, 20, 40)
@@ -123,65 +120,48 @@ def test_play_loops_to_the_window_start(viewer_client, viewer_page):
     assert _state(viewer_page)["window"] == {"start": 20, "end": 40}
 
 
-@pytest.mark.parametrize("loop", [False, True])
-@pytest.mark.parametrize("outside", [5, 60, 100])
-def test_play_from_outside_starts_at_the_window_start(
-    viewer_client, viewer_page, loop, outside
-):
-    _load(viewer_client, viewer_page, loop=loop)
-    _seek(viewer_page, outside)
-    _window(viewer_page, 20, 40)
-    viewer_page.evaluate(
-        "() => { const v = window.threejsViewer; window.__times = [];"
-        " window.__off = v.onAnimationTime((s) => window.__times.push(s.time));"
-        " v.setAnimationPlaying(true); }"
-    )
-    viewer_page.wait_for_function(
-        "() => window.__times.filter((t) => t > 20).length > 2"
-    )
-    times = viewer_page.evaluate(
-        "() => { window.__off(); window.threejsViewer.setAnimationPlaying(false);"
-        " return window.__times; }"
-    )
-    played = [t for t in times if t != outside]
-    assert played[0] == pytest.approx(20), times
-    assert all(20 <= t < 22 for t in played), times
+_RECORD_AND_PLAY = """() => { const v = window.threejsViewer; window.__times = [];
+    window.__off = v.onAnimationTime((s) => window.__times.push(s.time));
+    v.setAnimationPlaying(true); }"""
+
+_STOP_AND_READ = """() => { window.__off(); window.threejsViewer.setAnimationPlaying(false);
+    return window.__times; }"""
 
 
-@pytest.mark.parametrize("loop", [False, True])
-@pytest.mark.parametrize("target", [5, 60])
-def test_seek_outside_while_playing_plays_on_from_there(
-    viewer_client, viewer_page, loop, target
-):
-    _load(viewer_client, viewer_page, loop=loop)
-    _window(viewer_page, 20, 40)
-    _seek(viewer_page, 25)
-    viewer_page.evaluate(
-        "(target) => { const v = window.threejsViewer; window.__times = [];"
-        " v.setAnimationPlaying(true);"
-        " window.__off = v.onAnimationTime((s) => window.__times.push(s.time));"
-        " v.seekAnimationTime(target); }",
-        target,
-    )
-    viewer_page.wait_for_function("() => window.__times.length > 8")
-    times = viewer_page.evaluate(
-        "() => { window.__off(); window.threejsViewer.setAnimationPlaying(false);"
-        " return window.__times; }"
-    )
-    after = times[times.index(target) :]
-    assert all(target <= t < target + 2 for t in after), times
-    assert after == sorted(after), times
-    assert _state(viewer_page)["window"] == {"start": 20, "end": 40}
-
-
-def test_aria_value_stays_on_the_bar(viewer_client, viewer_page):
+def test_play_from_outside_starts_at_the_window_start(viewer_client, viewer_page):
     _load(viewer_client, viewer_page)
     _window(viewer_page, 20, 40)
-    tl = viewer_page.locator(".tjsv-timeline-container")
-    for t, now in ((60, "20.00"), (5, "0.00"), (30, "10.00")):
-        _seek(viewer_page, t)
-        assert tl.get_attribute("aria-valuenow") == now
-        assert tl.get_attribute("aria-valuemax") == "20.00"
+    # Before the window, past it, and at the animation's own end.
+    for outside in (5, 60, 100):
+        _seek(viewer_page, outside)
+        viewer_page.evaluate(_RECORD_AND_PLAY)
+        viewer_page.wait_for_function(
+            "() => window.__times.filter((t) => t > 20).length > 2"
+        )
+        times = viewer_page.evaluate(_STOP_AND_READ)
+        played = [t for t in times if t != outside]
+        assert played[0] == pytest.approx(20), (outside, times)
+        assert all(20 <= t < 22 for t in played), (outside, times)
+
+
+def test_seek_outside_while_playing_plays_on_from_there(viewer_client, viewer_page):
+    _load(viewer_client, viewer_page)
+    _window(viewer_page, 20, 40)
+    for target in (5, 60):
+        _seek(viewer_page, 25)
+        viewer_page.evaluate(
+            "(target) => { const v = window.threejsViewer; window.__times = [];"
+            " v.setAnimationPlaying(true);"
+            " window.__off = v.onAnimationTime((s) => window.__times.push(s.time));"
+            " v.seekAnimationTime(target); }",
+            target,
+        )
+        viewer_page.wait_for_function("() => window.__times.length > 8")
+        times = viewer_page.evaluate(_STOP_AND_READ)
+        after = times[times.index(target) :]
+        assert all(target <= t < target + 2 for t in after), (target, times)
+        assert after == sorted(after), (target, times)
+        assert _state(viewer_page)["window"] == {"start": 20, "end": 40}
 
 
 def test_steps_home_and_end_stay_inside_the_window(viewer_client, viewer_page):
@@ -218,9 +198,16 @@ def test_api_seek_outside_keeps_the_window(viewer_client, viewer_page):
     s = _state(viewer_page)
     assert s["thumb"] == pytest.approx(0)
     assert s["current"] == "-15.00"
+    tl = viewer_page.locator(".tjsv-timeline-container")
+    for t, now in ((60, "20.00"), (5, "0.00"), (30, "10.00")):
+        _seek(viewer_page, t)
+        assert tl.get_attribute("aria-valuenow") == now, "aria stays on the bar"
+        assert tl.get_attribute("aria-valuemax") == "20.00"
 
 
-def test_null_clears_and_invalid_is_rejected(viewer_client, viewer_page):
+def test_null_or_a_new_animation_clears_and_invalid_is_rejected(
+    viewer_client, viewer_page
+):
     _load(viewer_client, viewer_page)
     _seek(viewer_page, 30)
     _window(viewer_page, 20, 40)
@@ -233,10 +220,6 @@ def test_null_clears_and_invalid_is_rejected(viewer_client, viewer_page):
     assert (s["current"], s["total"]) == ("30.00", "100.00")
     assert [t for t, _ in s["markers"]] == [10, 30, 70]
 
-
-def test_loading_an_animation_clears_the_window(viewer_client, viewer_page):
-    _load(viewer_client, viewer_page)
-    _seek(viewer_page, 30)
     _window(viewer_page, 20, 40)
     anim = Animation(
         frames=[Frame(time=0, transforms={}), Frame(time=100, transforms={})]
@@ -245,6 +228,6 @@ def test_loading_an_animation_clears_the_window(viewer_client, viewer_page):
     settle(viewer_client)
     frames(viewer_page, 1)
     s = _state(viewer_page)
-    assert s["window"] is None
+    assert s["window"] is None, "loading an animation clears the window"
     assert s["time"] == pytest.approx(30), "a swap keeps the playhead"
     assert s["total"] == "100.00"

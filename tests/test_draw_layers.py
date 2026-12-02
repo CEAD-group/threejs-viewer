@@ -110,22 +110,21 @@ def test_gltf_draw_layers_offset_coplanar_meshes(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_gltf_draw_layer_inherits_from_nearest_ancestor(viewer_client, viewer_page):
+def test_gltf_draw_layer_inherits_and_survives_cached_instances(
+    viewer_client, viewer_page
+):
     glb = _glb_with_draw_layers({"INHERIT": None, "OWN": 3, "RESET": 0}, group_layer=2)
     viewer_client.add_model_binary("plan", glb, format="glb")
+    # The same bytes twice: the second add comes from the model cache.
+    cached = _glb_with_draw_layers({"FLOOR": 0, "PATH": 1})
+    viewer_client.add_model_binary("a", cached, format="glb")
+    viewer_client.add_model_binary("b", cached, format="glb")
     settle(viewer_client)
     r = viewer_page.evaluate(_DRAW_LAYERS_JS, "plan")
     assert r["INHERIT"]["units"] == 2 * r["OWN"]["units"] / 3 < 0
     assert (r["INHERIT"]["order"], r["OWN"]["order"]) == (2, 3)
     assert not r["RESET"]["offset"]  # an explicit 0 overrides the parent's layer
 
-
-@pytest.mark.browser
-def test_gltf_draw_layers_survive_cached_instances(viewer_client, viewer_page):
-    glb = _glb_with_draw_layers({"FLOOR": 0, "PATH": 1})
-    viewer_client.add_model_binary("a", glb, format="glb")
-    viewer_client.add_model_binary("b", glb, format="glb")
-    settle(viewer_client)
     a = viewer_page.evaluate(_DRAW_LAYERS_JS, "a")
     b = viewer_page.evaluate(_DRAW_LAYERS_JS, "b")
     assert a["PATH"]["offset"] and b["PATH"]["offset"]

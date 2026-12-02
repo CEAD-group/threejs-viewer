@@ -81,8 +81,12 @@ def test_follow_path_and_overlay_survive_same_id_replacement(
 
 
 @pytest.mark.browser
-@pytest.mark.parametrize("probe_succeeds", [True, False])
-def test_destroy_during_probe_leaves_no_retry(viewer_page, probe_succeeds):
+def test_destroy_during_probe_leaves_no_retry(viewer_page):
+    for probe_succeeds in (True, False):
+        _destroy_during_probe(viewer_page, probe_succeeds)
+
+
+def _destroy_during_probe(viewer_page, probe_succeeds):
     result = viewer_page.evaluate(
         """async (succeeds) => {
             const proto = window.threejsViewer.constructor.prototype;
@@ -104,7 +108,7 @@ def test_destroy_during_probe_leaves_no_retry(viewer_page, probe_succeeds):
         }""",
         probe_succeeds,
     )
-    assert result == {"socket": None, "retry": None}
+    assert result == {"socket": None, "retry": None}, probe_succeeds
 
 
 @pytest.mark.browser
@@ -326,33 +330,31 @@ def test_tab_shown_again_retries_at_once(viewer_page):
 
 
 @pytest.mark.browser
-@pytest.mark.parametrize(
-    ("option", "expected"),
-    [
+def test_handshake_timeout_option_is_bounded(viewer_page):
+    """`handshakeTimeoutMs` defaults to 65 s, is raised to 5 s when lower, and
+    `Infinity` arms no cutoff at all (issue #273)."""
+    cases = [
         (None, 65000),
         (1000, 5000),
         (20000, 20000),
         ("7000", 7000),
         ("not a number", 65000),
         ("Infinity", None),
-    ],
-)
-def test_handshake_timeout_option_is_bounded(viewer_page, option, expected):
-    """`handshakeTimeoutMs` defaults to 65 s, is raised to 5 s when lower, and
-    `Infinity` arms no cutoff at all (issue #273)."""
-    options = None if option is None else {"handshakeTimeoutMs": option}
-    viewer_page.evaluate(_CONNECT_HARNESS, options)
-    result = viewer_page.evaluate(
-        """async () => {
-            const h = window.__connectHarness, v = h.v;
-            try {
-                v.connect(); await h.tick();
-                return {sockets: h.sockets.length,
-                        timeout: v._handshakeTimeout ? h.timers.get(v._handshakeTimeout).ms : null};
-            } finally { h.restore(); }
-        }"""
-    )
-    assert result == {"sockets": 1, "timeout": expected}
+    ]
+    for option, expected in cases:
+        options = None if option is None else {"handshakeTimeoutMs": option}
+        viewer_page.evaluate(_CONNECT_HARNESS, options)
+        result = viewer_page.evaluate(
+            """async () => {
+                const h = window.__connectHarness, v = h.v;
+                try {
+                    v.connect(); await h.tick();
+                    return {sockets: h.sockets.length,
+                            timeout: v._handshakeTimeout ? h.timers.get(v._handshakeTimeout).ms : null};
+                } finally { h.restore(); }
+            }"""
+        )
+        assert result == {"sockets": 1, "timeout": expected}, option
 
 
 @pytest.mark.browser

@@ -215,6 +215,8 @@ def test_layers_and_linetypes_merge_and_record_without_connection(client):
         client.set_layer("")
     with pytest.raises(ValueError, match="line_width"):
         client.set_layer("A", line_width=float("inf"))
+    with pytest.raises(ValueError, match="color"):
+        client.set_layer("A", color=-1)
 
 
 def test_set_layer_sends_only_changed_fields_when_connected(client):
@@ -297,12 +299,7 @@ def test_circle_refines_when_zooming_in_and_coarsens_back(viewer_client, viewer_
     back = _stats(viewer_page, "c")["segments"]
     assert back <= far["segments"] and back * 8 < near["segments"]
 
-
-@pytest.mark.browser
-def test_orthographic_zoom_refines(viewer_client, viewer_page):
-    viewer_client.add_circle("c", [0, 0, 0], 1.0)
-    viewer_client.set_camera(position=[0, 0, 10], target=[0, 0, 0])
-    settle(viewer_client)
+    # Orthographic zoom refines too.
     viewer_page.evaluate("() => window.threejsViewer._camController.switch(true)")
     frames(viewer_page, 3)
     assert viewer_page.evaluate(
@@ -349,30 +346,35 @@ def test_entities_batch_by_layer_and_linetype(viewer_client, viewer_page):
     assert by_key[("lines", "AXES", "CENTER")]["segments"] == 2
     assert by_key[("lines", "0", "CONTINUOUS")]["dashed"] is False
 
-
-@pytest.mark.browser
-def test_layer_toggle_hides_buckets_and_restyle_rebuckets(viewer_client, viewer_page):
+    # Patterned lines know the pixel ratio; an empty pattern is continuous.
+    viewer_client.set_linetype("NONE", [])
     viewer_client.add_vector_entities(
-        "d",
+        "p",
         [
-            vector.circle([0, 0, 0], 1, layer="A"),
-            vector.circle([0, 0, 0], 2, layer="B"),
+            vector.circle([0, 0, 0], 1, linetype="DOT", layer="A"),
+            vector.circle([0, 0, 0], 2, linetype="NONE", layer="B"),
         ],
     )
-    viewer_client.set_layer("A", visible=False)
     settle(viewer_client)
-    vis = {b["layer"]: b["visible"] for b in _stats(viewer_page, "d")["buckets"]}
-    assert vis == {"A": False, "B": True}
-
-    viewer_client.set_layer("A", visible=True, linetype="DASHED")
-    settle(viewer_client)
-    buckets = {b["layer"]: b for b in _stats(viewer_page, "d")["buckets"]}
-    assert buckets["A"]["visible"] and buckets["A"]["linetype"] == "DASHED"
-    assert buckets["A"]["dashed"] and not buckets["B"]["dashed"]
+    frames(viewer_page, 2)
+    dashed = {b["layer"]: b["dashed"] for b in _stats(viewer_page, "p")["buckets"]}
+    assert dashed == {"A": True, "B": False}
+    ratios = viewer_page.evaluate(
+        """() => {
+            const v = window.threejsViewer;
+            const st = v._objects.get('p').userData.vectorEntities;
+            const b = [...st.buckets.values()].find((x) => x.layer === 'A');
+            return [b.obj.material.uniforms.vectorPixelRatio.value, v._renderer.getPixelRatio()];
+        }"""
+    )
+    assert ratios[0] == ratios[1]
 
 
 @pytest.mark.browser
-def test_invalid_entities_are_skipped(viewer_client, viewer_page):
+def test_invalid_entities_and_inserts_are_skipped(viewer_client, viewer_page):
+    """Invalid entities skip alone. Messages sent without the Python checks
+    (embedders, glTF) still degrade gracefully: unknown blocks and cycles skip
+    only that insert, and the placement budget ends a runaway nested grid."""
     viewer_client.add_vector_entities(
         "d",
         [
@@ -382,9 +384,43 @@ def test_invalid_entities_are_skipped(viewer_client, viewer_page):
             {"type": "nonsense"},
         ],
     )
+    viewer_client._send(
+        {
+            "type": "add_object",
+            "id": "bad",
+            "object": {
+                "vector": {
+                    "entities": [
+                        {"type": "insert", "block": "NOPE", "positions": [0, 0, 0]},
+                        {"type": "insert", "block": "A", "positions": [0, 0, 0]},
+                        {"type": "circle", "center": [0, 0, 0], "radius": 1},
+                    ],
+                    "blocks": {
+                        "A": [{"type": "insert", "block": "A", "positions": [0, 0, 0]}]
+                    },
+                }
+            },
+        }
+    )
+    # 100^6 placements of an empty block: no record is ever added, so only the
+    # placement budget ends the expansion.
+    grid = dict(rows=100, columns=100, row_spacing=1, column_spacing=1)
+    viewer_client.add_vector_entities(
+        "budget",
+        [vector.insert("B", [0, 0, 0], **grid), vector.circle([0, 0, 0], 1)],
+        blocks={
+            "B": [vector.insert("C", [0, 0, 0], **grid)],
+            "C": [vector.insert("D", [0, 0, 0], **grid)],
+            "D": [],
+        },
+    )
     settle(viewer_client)
     st = _stats(viewer_page, "d")
     assert st["skipped"] == 3 and len(st["levels"]) == 1 and st["segments"] > 0
+    st = _stats(viewer_page, "bad")
+    assert len(st["levels"]) == 1 and st["skipped"] >= 2 and st["segments"] > 0
+    st = _stats(viewer_page, "budget")
+    assert st["skipped"] == 1 and len(st["levels"]) == 1  # the circle still draws
 
 
 @pytest.mark.browser
@@ -401,6 +437,20 @@ def test_replace_and_delete_stop_tracking(viewer_client, viewer_page):
             return [v._vectors.groups.size, v._vectors.groups.has(window.__oldVec)]; }"""
     )
     assert counts == [1, False]
+    # Highlight does not outline the line quads.
+    viewer_client.set_highlight("c", True)
+    settle(viewer_client)
+    frames(viewer_page, 2)
+    n = viewer_page.evaluate(
+        """() => {
+            let n = 0;
+            window.threejsViewer._objects.get('c').traverse((o) => {
+                if (o.userData.__highlightEdge || o.userData.__highlightOutline) n++;
+            });
+            return n;
+        }"""
+    )
+    assert n == 0
     viewer_client.delete("c")
     settle(viewer_client)
     assert viewer_page.evaluate("() => window.threejsViewer._vectors.groups.size") == 0
@@ -526,7 +576,9 @@ _RECORDS_JS = """(id) => {
 
 
 @pytest.mark.browser
-def test_insert_pattern_shares_block_tessellation(viewer_client, viewer_page):
+def test_insert_pattern_shares_tessellation_and_grid_places_copies(
+    viewer_client, viewer_page
+):
     """A pattern of n holes is n instance records over one shared block
     entity, drawn as one batch whose size is n times one hole."""
     viewer_client.add_circle("one", [0, 0, 0], 0.01)
@@ -555,9 +607,7 @@ def test_insert_pattern_shares_block_tessellation(viewer_client, viewer_page):
     one = _stats(viewer_page, "one")["segments"]
     assert one <= st["segments"] / 100 <= 2 * one
 
-
-@pytest.mark.browser
-def test_insert_grid_rotation_scale_and_inheritance(viewer_client, viewer_page):
+    # Grid, rotation, scale, nested blocks and layer/colour inheritance.
     viewer_client.set_layer("HOLES", color=0x00FF00)
     viewer_client.add_vector_entities(
         "grid",
@@ -599,33 +649,6 @@ def test_insert_grid_rotation_scale_and_inheritance(viewer_client, viewer_page):
     dot_centers = sorted(tuple(r["center"]) for r in dots)
     assert dot_centers == sorted((x, y + 1.0, 0.0) for x, y, _ in want)
     assert all(abs(r["radius"] - 0.1) < 1e-6 for r in dots)  # tight circle bound
-
-
-@pytest.mark.browser
-def test_bad_inserts_are_skipped(viewer_client, viewer_page):
-    """Messages sent without the Python checks (embedders, glTF) still
-    degrade gracefully: unknown blocks and cycles skip only that insert."""
-    viewer_client._send(
-        {
-            "type": "add_object",
-            "id": "bad",
-            "object": {
-                "vector": {
-                    "entities": [
-                        {"type": "insert", "block": "NOPE", "positions": [0, 0, 0]},
-                        {"type": "insert", "block": "A", "positions": [0, 0, 0]},
-                        {"type": "circle", "center": [0, 0, 0], "radius": 1},
-                    ],
-                    "blocks": {
-                        "A": [{"type": "insert", "block": "A", "positions": [0, 0, 0]}]
-                    },
-                }
-            },
-        }
-    )
-    settle(viewer_client)
-    st = _stats(viewer_page, "bad")
-    assert len(st["levels"]) == 1 and st["skipped"] >= 2 and st["segments"] > 0
 
 
 # === glTF loading ===
@@ -831,28 +854,7 @@ def test_gltf_without_payload_keeps_fallback_and_bad_payload_degrades(
     assert badr["groups"] == 1 and badr["records"] == [] and badr["skipped"] == 2
     assert badr["fallbackVisible"] is True  # nothing drawable: keep the fallback
 
-
-@pytest.mark.browser
-def test_nested_grid_inserts_stop_at_the_placement_budget(viewer_client, viewer_page):
-    # 100^6 placements of an empty block: no record is ever added, so only the
-    # placement budget ends the expansion.
-    grid = dict(rows=100, columns=100, row_spacing=1, column_spacing=1)
-    viewer_client.add_vector_entities(
-        "d",
-        [vector.insert("B", [0, 0, 0], **grid), vector.circle([0, 0, 0], 1)],
-        blocks={
-            "B": [vector.insert("C", [0, 0, 0], **grid)],
-            "C": [vector.insert("D", [0, 0, 0], **grid)],
-            "D": [],
-        },
-    )
-    settle(viewer_client)
-    st = _stats(viewer_page, "d")
-    assert st["skipped"] == 1 and len(st["levels"]) == 1  # the circle still draws
-
-
-@pytest.mark.browser
-def test_gltf_layer_table_with_wrong_types_is_ignored(viewer_client, viewer_page):
+    # A layer table with wrong types is ignored.
     payload = {
         "layers": [{"name": "A", "linetype": 5, "lineWidth": "x", "visible": "no"}],
         "entitySets": [
@@ -867,24 +869,6 @@ def test_gltf_layer_table_with_wrong_types_is_ignored(viewer_client, viewer_page
     r = viewer_page.evaluate(_MODEL_VECTORS_JS, "m")
     assert r["groups"] == 1 and len(r["records"]) == 1 and r["skipped"] == 0
     assert r["segments"] > 0 and r["layers"]["A"] == {"name": "A"}
-
-
-@pytest.mark.browser
-def test_highlight_does_not_outline_the_line_quads(viewer_client, viewer_page):
-    viewer_client.add_circle("c", [0, 0, 0], 1.0)
-    viewer_client.set_highlight("c", True)
-    settle(viewer_client)
-    frames(viewer_page, 2)
-    n = viewer_page.evaluate(
-        """() => {
-            let n = 0;
-            window.threejsViewer._objects.get('c').traverse((o) => {
-                if (o.userData.__highlightEdge || o.userData.__highlightOutline) n++;
-            });
-            return n;
-        }"""
-    )
-    assert n == 0
 
 
 # === Review follow-ups ===
@@ -936,11 +920,6 @@ def test_builders_reject_ambiguous_or_out_of_range_input(build, match):
         build()
 
 
-def test_set_layer_rejects_out_of_range_color(client):
-    with pytest.raises(ValueError, match="color"):
-        client.set_layer("A", color=-1)
-
-
 _BUCKET_GEOMETRY_JS = """(id) => {
     const st = window.threejsViewer._objects.get(id).userData.vectorEntities;
     const out = {};
@@ -950,7 +929,7 @@ _BUCKET_GEOMETRY_JS = """(id) => {
 
 
 @pytest.mark.browser
-def test_layer_toggle_keeps_geometry_and_reset_restores_defaults(
+def test_layer_toggle_keeps_geometry_restyle_rebuckets_and_reset_restores(
     viewer_client, viewer_page
 ):
     viewer_client.add_vector_entities(
@@ -971,7 +950,15 @@ def test_layer_toggle_keeps_geometry_and_reset_restores_defaults(
     vis = {b["layer"]: b["visible"] for b in _stats(viewer_page, "d")["buckets"]}
     assert vis == {"A": False, "B": True}
 
-    viewer_client.set_layer("A", reset=["visible", "color"])
+    # A linetype change rebuckets.
+    viewer_client.set_layer("A", visible=True, linetype="DASHED")
+    settle(viewer_client)
+    buckets = {b["layer"]: b for b in _stats(viewer_page, "d")["buckets"]}
+    assert buckets["A"]["visible"] and buckets["A"]["linetype"] == "DASHED"
+    assert buckets["A"]["dashed"] and not buckets["B"]["dashed"]
+
+    viewer_client.set_layer("A", visible=False)
+    viewer_client.set_layer("A", reset=["visible", "color", "linetype"])
     settle(viewer_client)
     vis = {b["layer"]: b["visible"] for b in _stats(viewer_page, "d")["buckets"]}
     assert vis == {"A": True, "B": True}
@@ -1034,30 +1021,3 @@ def test_still_camera_only_rechecks_objects_that_moved(viewer_client, viewer_pag
     )
     viewer_page.wait_for_timeout(700)
     assert viewer_page.evaluate("() => window.__refines") >= 1
-
-
-@pytest.mark.browser
-def test_patterned_lines_know_the_pixel_ratio_and_empty_pattern_is_continuous(
-    viewer_client, viewer_page
-):
-    viewer_client.set_linetype("NONE", [])
-    viewer_client.add_vector_entities(
-        "d",
-        [
-            vector.circle([0, 0, 0], 1, linetype="DOT", layer="A"),
-            vector.circle([0, 0, 0], 2, linetype="NONE", layer="B"),
-        ],
-    )
-    settle(viewer_client)
-    frames(viewer_page, 2)
-    dashed = {b["layer"]: b["dashed"] for b in _stats(viewer_page, "d")["buckets"]}
-    assert dashed == {"A": True, "B": False}
-    ratios = viewer_page.evaluate(
-        """() => {
-            const v = window.threejsViewer;
-            const st = v._objects.get('d').userData.vectorEntities;
-            const b = [...st.buckets.values()].find((x) => x.layer === 'A');
-            return [b.obj.material.uniforms.vectorPixelRatio.value, v._renderer.getPixelRatio()];
-        }"""
-    )
-    assert ratios[0] == ratios[1]

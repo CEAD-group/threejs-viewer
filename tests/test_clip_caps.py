@@ -128,55 +128,14 @@ def _cap_count(page, id):
 
 
 @pytest.mark.browser
-@pytest.mark.parametrize("mode", ["plane", "slab"])
-def test_get_clipping_round_trips_as_its_message(viewer_client, viewer_page, mode):
+def test_get_clipping_round_trips_as_its_message(viewer_client, viewer_page):
     """getClipping names its fields as the setters do, so passing it back as
     set_clipping_plane or set_clipping_slab (panel false) restores the same state
     without unfolding the Clipping panel."""
     page = viewer_page
     assert page.evaluate("() => window.threejsViewer.hasFeature('clipping_state')")
     assert page.evaluate("() => window.threejsViewer.getClipping()")["enabled"] is False
-    viewer_client.set_clipping_caps(True)
-    if mode == "plane":
-        viewer_client.set_clipping_plane(
-            normal=[0, 0, 2], distance=0.5, show_helper=False
-        )
-    else:
-        viewer_client.set_clipping_slab(normal=[1, 0, 0], center=1.5, thickness=3)
-    settle(viewer_client)
-    saved = page.evaluate("() => window.threejsViewer.getClipping()")
-    assert saved["mode"] == mode and saved["caps"] is True
-    assert saved["normal"] == pytest.approx([0, 0, 1] if mode == "plane" else [1, 0, 0])
-    if mode == "plane":
-        assert saved["distance"] == pytest.approx(0.5) and saved["show_helper"] is False
-    else:
-        assert saved["center"] == pytest.approx(1.5) and saved[
-            "thickness"
-        ] == pytest.approx(3)
-    viewer_client.disable_clipping_plane()
-    viewer_client.set_clipping_caps(False)
-    settle(viewer_client)
-    page.evaluate(
-        "(s) => { const v = window.threejsViewer;"
-        " v.handleMessage({...s, type: s.mode === 'slab' ? 'set_clipping_slab' : 'set_clipping_plane', panel: false});"
-        " v.setClipCaps(s.caps); }",
-        saved,
-    )
-    restored = page.evaluate("() => window.threejsViewer.getClipping()")
-    assert restored.keys() == saved.keys()
-    for k, v in saved.items():
-        assert restored[k] == (
-            pytest.approx(v) if not isinstance(v, (bool, str)) else v
-        ), k
-
-
-@pytest.mark.browser
-def test_slab_with_panel_false_leaves_the_clipping_panel_folded(
-    viewer_client, viewer_page
-):
-    """set_clipping_slab with panel false, as a page restoring a slab sends it,
-    does not unfold the Clipping panel."""
-    page = viewer_page
+    # A slab sent with panel false, as a page restoring one sends it, stays folded.
     page.evaluate(
         "() => { try { localStorage.removeItem('tjsv.toolPanel.clip'); } catch (e) {} }"
     )
@@ -189,59 +148,82 @@ def test_slab_with_panel_false_leaves_the_clipping_panel_folded(
         " return [v.getClipping().mode, v.getMenu('clip').isOpen(), !!v._toolPanels.clip]; }"
     )
     assert st == ["slab", False, False]
+    for mode in ("plane", "slab"):
+        viewer_client.set_clipping_caps(True)
+        if mode == "plane":
+            viewer_client.set_clipping_plane(
+                normal=[0, 0, 2], distance=0.5, show_helper=False
+            )
+        else:
+            viewer_client.set_clipping_slab(normal=[1, 0, 0], center=1.5, thickness=3)
+        settle(viewer_client)
+        saved = page.evaluate("() => window.threejsViewer.getClipping()")
+        assert saved["mode"] == mode and saved["caps"] is True
+        assert saved["normal"] == pytest.approx(
+            [0, 0, 1] if mode == "plane" else [1, 0, 0]
+        )
+        if mode == "plane":
+            assert saved["distance"] == pytest.approx(0.5)
+            assert saved["show_helper"] is False
+        else:
+            assert saved["center"] == pytest.approx(1.5)
+            assert saved["thickness"] == pytest.approx(3)
+        viewer_client.disable_clipping_plane()
+        viewer_client.set_clipping_caps(False)
+        settle(viewer_client)
+        page.evaluate(
+            "(s) => { const v = window.threejsViewer;"
+            " v.handleMessage({...s, type: s.mode === 'slab' ? 'set_clipping_slab' : 'set_clipping_plane', panel: false});"
+            " v.setClipCaps(s.caps); }",
+            saved,
+        )
+        restored = page.evaluate("() => window.threejsViewer.getClipping()")
+        assert restored.keys() == saved.keys()
+        for k, v in saved.items():
+            assert restored[k] == (
+                pytest.approx(v) if not isinstance(v, (bool, str)) else v
+            ), (mode, k)
+
+
+_PRIMITIVE_CUTS = [
+    ("box", {"width": 2, "height": 2, "depth": 2}, [1, 0, 0], 0.3, 4.0),
+    ("sphere", {"radius": 1.0}, [0, 0, 1], 0.5, math.pi * 0.75),
+    # CylinderGeometry runs along local Y: an X cut is a 1 x 2 rectangle.
+    (
+        "cylinder",
+        {"radius_top": 0.5, "radius_bottom": 0.5, "height": 2},
+        [1, 0, 0],
+        0.0,
+        2.0,
+    ),
+    (
+        "cylinder",
+        {"radius_top": 0.5, "radius_bottom": 0.5, "height": 2},
+        [0, 1, 0],
+        0.4,
+        math.pi * 0.25,
+    ),
+    ("capsule", {"radius": 0.25, "length": 0.5}, [0, -1, 0], 0.1, math.pi * 0.0625),
+]
 
 
 @pytest.mark.browser
-def test_caps_off_by_default(viewer_client, viewer_page):
-    viewer_client.add_box("b", width=2, height=2, depth=2)
-    viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=0.3, show_helper=False)
-    settle(viewer_client)
-    frames(viewer_page, 3)
-    assert viewer_page.evaluate("() => window.threejsViewer.getClipCaps()") is False
-    assert _cap_count(viewer_page, "b") == 0
-
-
-@pytest.mark.browser
-@pytest.mark.parametrize(
-    ("kind", "kwargs", "normal", "distance", "expected"),
-    [
-        ("box", {"width": 2, "height": 2, "depth": 2}, [1, 0, 0], 0.3, 4.0),
-        ("sphere", {"radius": 1.0}, [0, 0, 1], 0.5, math.pi * 0.75),
-        # CylinderGeometry runs along local Y: an X cut is a 1 x 2 rectangle.
-        (
-            "cylinder",
-            {"radius_top": 0.5, "radius_bottom": 0.5, "height": 2},
-            [1, 0, 0],
-            0.0,
-            2.0,
-        ),
-        (
-            "cylinder",
-            {"radius_top": 0.5, "radius_bottom": 0.5, "height": 2},
-            [0, 1, 0],
-            0.4,
-            math.pi * 0.25,
-        ),
-        ("capsule", {"radius": 0.25, "length": 0.5}, [0, -1, 0], 0.1, math.pi * 0.0625),
-    ],
-)
-def test_primitive_cap_lies_on_plane_with_analytic_area(
-    viewer_client, viewer_page, kind, kwargs, normal, distance, expected
-):
-    getattr(viewer_client, f"add_{kind}")("p", color=0xFF0000, **kwargs)
+def test_primitive_cap_lies_on_plane_with_analytic_area(viewer_client, viewer_page):
     viewer_client.set_clipping_caps(True)
-    viewer_client.set_clipping_plane(
-        normal=normal, distance=distance, show_helper=False
-    )
-    settle(viewer_client)
-    _wait_caps(viewer_page, "p", 1)
-    (cap,) = _caps(viewer_page, "p")
-    assert cap["dist"][0] < 1e-5
-    # Polygonal sphere/cylinder sections sit slightly inside the analytic circle.
-    assert cap["area"] == pytest.approx(expected, rel=0.03)
-    assert cap["open"] == 0
-    assert cap["planes"] == 0
-    assert cap["color"] == 0xFF0000
+    for k, (kind, kwargs, normal, distance, expected) in enumerate(_PRIMITIVE_CUTS):
+        id = f"p{k}"
+        getattr(viewer_client, f"add_{kind}")(id, color=0xFF0000, **kwargs)
+        viewer_client.set_clipping_plane(
+            normal=normal, distance=distance, show_helper=False
+        )
+        settle(viewer_client)
+        _wait_caps(viewer_page, id, 1)
+        (cap,) = _caps(viewer_page, id)
+        assert cap["dist"][0] < 1e-5, id
+        # Polygonal sphere/cylinder sections sit slightly inside the analytic circle.
+        assert cap["area"] == pytest.approx(expected, rel=0.03), id
+        assert (cap["open"], cap["planes"], cap["color"]) == (0, 0, 0xFF0000), id
+        viewer_client.delete(id)
 
 
 @pytest.mark.browser
@@ -296,6 +278,8 @@ def test_cap_overrides_translucency_and_switch_off(viewer_client, viewer_page):
     viewer_client.set_clipping_plane(normal=[0, 1, 0], distance=0.1, show_helper=False)
     settle(viewer_client)
     _wait_caps(viewer_page, "on", 1)
+    # The switch is off by default.
+    assert viewer_page.evaluate("() => window.threejsViewer.getClipCaps()") is False
     assert _cap_count(viewer_page, "plain") == 0
     viewer_client.set_clipping_caps(True)
     settle(viewer_client)
@@ -468,11 +452,13 @@ def test_swept_tool_caps_lie_on_plane_and_cover_the_section(viewer_client, viewe
     page = viewer_page
     colors = np.full(9, 0x3366CC, dtype=np.uint32)
     _straight_tool(viewer_client, "tool", colors=colors)
+    _straight_tool(viewer_client, "open", clip_cap=False, position=[0, 5, 0])
     viewer_client.set_clipping_caps(True)
     # Across the path: the swept body's section is the 0.6 x 1 wall.
     viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=0.25, show_helper=False)
     settle(viewer_client)
     _wait_caps(page, "tool", 1)
+    assert _cap_count(page, "open") == 0
     (cap,) = _caps(page, "tool")
     assert cap["dist"][0] < 1e-5
     assert cap["vertexColors"] is True
@@ -515,16 +501,6 @@ def test_swept_tool_cap_follows_draw_range_and_delete(viewer_client, viewer_page
     assert page.evaluate("() => window.threejsViewer.getObject('tool')") is None
 
 
-@pytest.mark.browser
-def test_swept_tool_clip_cap_false_stays_open(viewer_client, viewer_page):
-    _straight_tool(viewer_client, "tool", clip_cap=False)
-    viewer_client.set_clipping_caps(True)
-    viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=0.25, show_helper=False)
-    settle(viewer_client)
-    frames(viewer_page, 3)
-    assert _cap_count(viewer_page, "tool") == 0
-
-
 def _wait_object(page, id):
     page.wait_for_function(
         "(id) => !!window.threejsViewer.getObject(id)", arg=id, timeout=10_000
@@ -557,111 +533,129 @@ def _line(*corners, step=5.0):
 
 
 @pytest.mark.browser
-@pytest.mark.parametrize("worker", [False, True])
 @pytest.mark.parametrize("lod", [False, {"threshold": 0}])
-def test_tube_cap_is_the_ring_section(viewer_client, viewer_page, lod, worker):
+def test_tube_cap_is_the_ring_section(viewer_client, viewer_page, lod):
     """A straight tube cut across shows one closed loop with the ring's area,
-    also after an LOD worker swaps in a reduced geometry."""
+    also after an LOD worker swaps in a reduced geometry, sliced on the main
+    thread and on the worker."""
     page = viewer_page
-    _use_worker(page, worker)
     spine = _line((0, 0), (100, 0), step=10)
     n = len(spine)
-    viewer_client.add_parametric_tube(
-        "t",
-        spine,
-        np.full(n, 8.0),
-        np.full(n, 3.0),
-        colors=np.full(n, 0x33CC33, dtype=np.uint32),
-        lod=lod,
-    )
     viewer_client.set_clipping_caps(True)
     viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=37, show_helper=False)
-    settle(viewer_client)
-    _wait_object(page, "t")
-    if lod:
-        page.wait_for_function(
-            "() => !!window.threejsViewer.getObject('t').userData.tubeLOD.keptIndices",
-            timeout=10_000,
+    for worker in (False, True):
+        id = f"t{int(worker)}"
+        _use_worker(page, worker)
+        before = _worker_requests(page)
+        viewer_client.add_parametric_tube(
+            id,
+            spine,
+            np.full(n, 8.0),
+            np.full(n, 3.0),
+            colors=np.full(n, 0x33CC33, dtype=np.uint32),
+            lod=lod,
         )
-        frames(page, 2)
-    _wait_caps(page, "t", 1)
-    ring = page.evaluate(_RING0_AREA, "t")
-    (cap,) = _caps(page, "t")
-    assert cap["dist"][0] < 1e-4
-    assert cap["open"] == 0
-    assert cap["vertexColors"] is True
-    assert cap["area"] == pytest.approx(ring, rel=1e-3)
-    assert (_worker_requests(page) > 0) is worker
+        settle(viewer_client)
+        _wait_object(page, id)
+        if lod:
+            page.wait_for_function(
+                "(id) => !!window.threejsViewer.getObject(id).userData.tubeLOD.keptIndices",
+                arg=id,
+                timeout=10_000,
+            )
+            frames(page, 2)
+        _wait_caps(page, id, 1)
+        ring = page.evaluate(_RING0_AREA, id)
+        (cap,) = _caps(page, id)
+        assert cap["dist"][0] < 1e-4, id
+        assert cap["open"] == 0, id
+        assert cap["vertexColors"] is True, id
+        assert cap["area"] == pytest.approx(ring, rel=1e-3), id
+        assert (_worker_requests(page) > before) is worker
+        viewer_client.delete(id)
+        settle(viewer_client)
 
 
 @pytest.mark.browser
-@pytest.mark.parametrize("worker", [False, True])
 @pytest.mark.parametrize("joins", [None, "round"])
 def test_tube_cap_along_a_cornered_bead_follows_draw_range(
-    viewer_client, viewer_page, joins, worker
+    viewer_client, viewer_page, joins
 ):
     """A horizontal cut through a cornered bead (mitred or round joins) is
     closed, lies on the plane, covers about length x width, and retreats with
-    the draw-range frontier."""
+    the draw-range frontier, on the main thread and on the worker."""
     page = viewer_page
-    _use_worker(page, worker)
     spine = _line((0, 0), (40, 0), (40, 40), (80, 40), (80, 0))
     n = len(spine)
-    viewer_client.add_parametric_tube(
-        "t", spine, np.full(n, 8.0), np.full(n, 3.0), lod=False, joins=joins
-    )
     viewer_client.set_clipping_caps(True)
     viewer_client.set_clipping_plane(normal=[0, 0, 1], distance=0.3, show_helper=False)
-    settle(viewer_client)
-    _wait_object(page, "t")
-    _wait_caps(page, "t", 1)
-    (cap,) = _caps(page, "t")
-    assert cap["dist"][0] < 1e-4
-    assert cap["open"] == 0
-    full = _union_area(page, "t", grid=200)
-    assert 0.85 * 160 * 8 < full < 1.15 * 160 * 8
-    viewer_client.set_draw_range("t", 0.5)
-    settle(viewer_client)
-    frames(page, 2)
-    _wait_settled(page)
-    (cap,) = _caps(page, "t")
-    assert cap["dist"][0] < 1e-4
-    assert cap["open"] == 0
-    half = _union_area(page, "t", grid=200)
-    assert 0.35 * full < half < 0.65 * full
+    for worker in (False, True):
+        id = f"t{int(worker)}"
+        _use_worker(page, worker)
+        viewer_client.add_parametric_tube(
+            id, spine, np.full(n, 8.0), np.full(n, 3.0), lod=False, joins=joins
+        )
+        settle(viewer_client)
+        _wait_object(page, id)
+        _wait_caps(page, id, 1)
+        (cap,) = _caps(page, id)
+        assert cap["dist"][0] < 1e-4, id
+        assert cap["open"] == 0, id
+        full = _union_area(page, id, grid=200)
+        assert 0.85 * 160 * 8 < full < 1.15 * 160 * 8, id
+        viewer_client.set_draw_range(id, 0.5)
+        settle(viewer_client)
+        frames(page, 2)
+        _wait_settled(page)
+        (cap,) = _caps(page, id)
+        assert cap["dist"][0] < 1e-4, id
+        assert cap["open"] == 0, id
+        half = _union_area(page, id, grid=200)
+        assert 0.35 * full < half < 0.65 * full, id
+        viewer_client.delete(id)
+        settle(viewer_client)
 
 
 @pytest.mark.browser
 @pytest.mark.parametrize("joins", ["miter", "round"])
-@pytest.mark.parametrize("worker", [False, True])
-def test_tube_break_pair_gets_no_cap(viewer_client, viewer_page, worker, joins):
+def test_tube_break_pair_gets_no_cap(viewer_client, viewer_page, joins):
     """A plane through a travel hop caps the bridging cone of an unbroken
-    tube but nothing on a tube broken there."""
+    tube but nothing on a tube broken there, on the main thread and on the
+    worker."""
     page = viewer_page
-    _use_worker(page, worker)
     spine = _line((0, 0), (30, 0), (50, 0), (80, 0), step=10)
     n = len(spine)
     mask = np.zeros(n, dtype=np.uint8)
     mask[4] = 1  # break before (40, 0): the 30 -> 40 hop is not stitched
     w, h = np.full(n, 8.0), np.full(n, 3.0)
-    viewer_client.add_parametric_tube(
-        "broken", spine, w, h, lod=False, break_before=mask, joins=joins
-    )
-    viewer_client.add_parametric_tube(
-        "bridged", spine, w, h, lod=False, position=[0, 20, 0]
-    )
     viewer_client.set_clipping_caps(True)
-    # Between the two caps: round ones reach 4 (half the width) into the hop.
-    viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=35, show_helper=False)
-    settle(viewer_client)
-    _wait_object(page, "broken")
-    _wait_caps(page, "bridged", 1)
-    _wait_settled(page)
-    assert _caps(page, "broken") == []
-    viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=65, show_helper=False)
-    settle(viewer_client)
-    _wait_caps(page, "broken", 1)
-    assert _caps(page, "broken")[0]["open"] == 0
+    for worker in (False, True):
+        broken, bridged = f"broken{int(worker)}", f"bridged{int(worker)}"
+        _use_worker(page, worker)
+        viewer_client.add_parametric_tube(
+            broken, spine, w, h, lod=False, break_before=mask, joins=joins
+        )
+        viewer_client.add_parametric_tube(
+            bridged, spine, w, h, lod=False, position=[0, 20, 0]
+        )
+        # Between the two caps: round ones reach 4 (half the width) into the hop.
+        viewer_client.set_clipping_plane(
+            normal=[1, 0, 0], distance=35, show_helper=False
+        )
+        settle(viewer_client)
+        _wait_object(page, broken)
+        _wait_caps(page, bridged, 1)
+        _wait_settled(page)
+        assert _caps(page, broken) == []
+        viewer_client.set_clipping_plane(
+            normal=[1, 0, 0], distance=65, show_helper=False
+        )
+        settle(viewer_client)
+        _wait_caps(page, broken, 1)
+        assert _caps(page, broken)[0]["open"] == 0
+        viewer_client.delete(broken)
+        viewer_client.delete(bridged)
+        settle(viewer_client)
 
 
 @pytest.mark.browser
@@ -973,71 +967,38 @@ def test_mesh_cap_fills_closed_unwelded_box(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_mesh_cap_leaves_open_shells_open(viewer_client, viewer_page):
-    """A sheet and an open-ended pipe are not closed meshes, so neither is
-    capped, not even where the pipe's cut is a closed circle; a closed box
-    next to them is."""
-    a = np.linspace(0, 2 * np.pi, 33)[:-1]
-    ring = np.stack([np.cos(a), np.sin(a)], axis=1)
-    pos = np.concatenate(
-        [np.c_[ring, np.full(32, -1.0)], np.c_[ring, np.full(32, 1.0)]]
-    ).astype(np.float32)
-    tris = []
-    for i in range(32):
-        j = (i + 1) % 32
-        tris += [i, j, 32 + j, i, 32 + j, 32 + i]
-    viewer_client.add_mesh("tube", pos, np.array(tris, dtype=np.uint32))
-    sheet = np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], dtype=np.float32)
-    viewer_client.add_mesh(
-        "sheet",
-        sheet,
-        np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32),
-        position=[3, 0, 0],
-    )
-    bpos, bnrm, bidx = _box_arrays(0.5)
-    viewer_client.add_mesh("box", bpos, bidx, normals=bnrm, position=[0, 3, 0])
-    viewer_client.set_clipping_caps(True)
-    viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=-0.1, show_helper=False)
-    settle(viewer_client)
-    frames(viewer_page, 3)
-    _wait_caps(viewer_page, "box", 1)
-    assert _caps(viewer_page, "tube") == []
-    assert _caps(viewer_page, "sheet") == []
-    viewer_client.set_clipping_plane(normal=[0, 0, 1], distance=0.3, show_helper=False)
-    settle(viewer_client)
-    frames(viewer_page, 3)
-    _wait_settled(viewer_page)
-    assert _caps(viewer_page, "tube") == []
-
-
-@pytest.mark.browser
-@pytest.mark.parametrize("worker", [False, True])
-def test_mesh_cap_of_interpenetrating_bodies_has_no_hole(
-    viewer_client, viewer_page, worker
-):
+def test_mesh_cap_of_interpenetrating_bodies_has_no_hole(viewer_client, viewer_page):
     """A shaft pushed through a hub and merged into one mesh: both loops run
     with the surface, so the winding rule fills the shaft's square too."""
-    _use_worker(viewer_page, worker)
     hub_p, _, hub_i = _box_arrays(1.0)
     hub_p = hub_p * np.array([1.0, 1.0, 0.5], dtype=np.float32)
     shaft_p, _, shaft_i = _box_arrays(1.0)
     shaft_p = shaft_p * np.array([0.2, 0.2, 2.0], dtype=np.float32)
     pos = np.concatenate([hub_p, shaft_p])
     idx = np.concatenate([hub_i, shaft_i + len(hub_p)]).astype(np.uint32)
-    viewer_client.add_mesh("hub", pos, idx)
     viewer_client.set_clipping_caps(True)
-    viewer_client.set_clipping_plane(normal=[0, 0, 1], distance=0.0, show_helper=False)
-    settle(viewer_client)
-    _wait_caps(viewer_page, "hub", 1)
-    (cap,) = _caps(viewer_page, "hub")
-    assert cap["area"] == pytest.approx(4.0, rel=1e-4)
-    # Above the hub only the shaft is cut.
-    viewer_client.set_clipping_plane(normal=[0, 0, 1], distance=-1.0, show_helper=False)
-    settle(viewer_client)
-    frames(viewer_page, 2)
-    _wait_settled(viewer_page)
-    (cap,) = _caps(viewer_page, "hub")
-    assert cap["area"] == pytest.approx(0.16, rel=1e-4)
+    for worker in (False, True):
+        id = f"hub{int(worker)}"
+        _use_worker(viewer_page, worker)
+        viewer_client.add_mesh(id, pos, idx)
+        viewer_client.set_clipping_plane(
+            normal=[0, 0, 1], distance=0.0, show_helper=False
+        )
+        settle(viewer_client)
+        _wait_caps(viewer_page, id, 1)
+        (cap,) = _caps(viewer_page, id)
+        assert cap["area"] == pytest.approx(4.0, rel=1e-4), id
+        # Above the hub only the shaft is cut.
+        viewer_client.set_clipping_plane(
+            normal=[0, 0, 1], distance=-1.0, show_helper=False
+        )
+        settle(viewer_client)
+        frames(viewer_page, 2)
+        _wait_settled(viewer_page)
+        (cap,) = _caps(viewer_page, id)
+        assert cap["area"] == pytest.approx(0.16, rel=1e-4), id
+        viewer_client.delete(id)
+        settle(viewer_client)
 
 
 @pytest.mark.browser
@@ -1252,57 +1213,35 @@ def _shown_rgb(page, id):
 
 
 @pytest.mark.browser
-def test_textured_model_cap_takes_the_texture_average(viewer_client, viewer_page):
-    """A white base-colour factor over a dark texture gives a dark cap."""
-    glb = _textured_box_glb(_png(8, 8, (0x30, 0x20, 0x10)))
-    viewer_client.add_model_binary("tex", glb, format="glb")
-    viewer_client.set_clipping_caps(True)
-    viewer_client.set_clipping_plane(normal=[0, 1, 0], distance=0.0, show_helper=False)
-    settle(viewer_client)
-    _wait_object(viewer_page, "tex")
-    _wait_caps(viewer_page, "tex", 1)
-    frames(viewer_page, 2)
-    assert _shown_rgb(viewer_page, "tex") == pytest.approx([0x30, 0x20, 0x10], abs=2)
-
-
-@pytest.mark.browser
-def test_textured_cap_with_vertex_colours_multiplies_once(viewer_client, viewer_page):
-    """White vertex colours over a dark texture keep the texture colour; the
-    bake must not multiply the texture sample into itself."""
-    glb = _textured_box_glb(_png(8, 8, (0x30, 0x20, 0x10)), vertex_rgb=(1, 1, 1))
-    viewer_client.add_model_binary("tex", glb, format="glb")
-    viewer_client.set_clipping_caps(True)
-    viewer_client.set_clipping_plane(normal=[0, 1, 0], distance=0.0, show_helper=False)
-    settle(viewer_client)
-    _wait_object(viewer_page, "tex")
-    _wait_caps(viewer_page, "tex", 1)
-    frames(viewer_page, 2)
-    assert _shown_rgb(viewer_page, "tex") == pytest.approx([0x30, 0x20, 0x10], abs=2)
-
-
-@pytest.mark.browser
-@pytest.mark.parametrize("worker", [False, True])
-def test_textured_cap_samples_the_texture_along_the_cut(
-    viewer_client, viewer_page, worker
-):
+def test_textured_cap_samples_the_texture_along_the_cut(viewer_client, viewer_page):
     """Dark on the left half of the texture, light on the right: a cut
     through each half takes that half's colour, not the whole average."""
-    _use_worker(viewer_page, worker)
     glb = _textured_box_glb(_png(16, 16, (0x20, 0x20, 0x20), (0xE0, 0xD0, 0xC0)))
-    viewer_client.add_model_binary("tex", glb, format="glb")
     viewer_client.set_clipping_caps(True)
-    viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=-0.5, show_helper=False)
-    settle(viewer_client)
-    _wait_object(viewer_page, "tex")
-    _wait_caps(viewer_page, "tex", 1)
-    frames(viewer_page, 2)
-    assert _shown_rgb(viewer_page, "tex") == pytest.approx([0x20] * 3, abs=2)
-    viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=0.5, show_helper=False)
-    settle(viewer_client)
-    frames(viewer_page, 2)
-    _wait_settled(viewer_page)
-    frames(viewer_page, 2)
-    assert _shown_rgb(viewer_page, "tex") == pytest.approx([0xE0, 0xD0, 0xC0], abs=2)
+    for worker in (False, True):
+        id = f"tex{int(worker)}"
+        _use_worker(viewer_page, worker)
+        viewer_client.add_model_binary(id, glb, format="glb")
+        viewer_client.set_clipping_plane(
+            normal=[1, 0, 0], distance=-0.5, show_helper=False
+        )
+        settle(viewer_client)
+        _wait_object(viewer_page, id)
+        _wait_caps(viewer_page, id, 1)
+        frames(viewer_page, 2)
+        assert _shown_rgb(viewer_page, id) == pytest.approx([0x20] * 3, abs=2), id
+        viewer_client.set_clipping_plane(
+            normal=[1, 0, 0], distance=0.5, show_helper=False
+        )
+        settle(viewer_client)
+        frames(viewer_page, 2)
+        _wait_settled(viewer_page)
+        frames(viewer_page, 2)
+        assert _shown_rgb(viewer_page, id) == pytest.approx(
+            [0xE0, 0xD0, 0xC0], abs=2
+        ), id
+        viewer_client.delete(id)
+        settle(viewer_client)
 
 
 @pytest.mark.browser
@@ -1381,15 +1320,22 @@ def _sphere_with_hole(n_lat=24, n_lon=48, hole_rows=2):
 @pytest.mark.browser
 def test_mesh_cap_tolerates_small_holes_per_part(viewer_client, viewer_page):
     """A body with a small hole and a long hose with open ends read as solid;
-    a short open pipe does not, and an open sheet merged into the same mesh
-    as a closed box, across the cut and apart or touching one corner, leaves
-    the box capped."""
+    a short open pipe (whose cut is a closed circle) and a lone sheet do not,
+    and an open sheet merged into the same mesh as a closed box, across the
+    cut and apart or touching one corner, leaves the box capped."""
     pos, idx = _sphere_with_hole()
     viewer_client.add_mesh("holed", pos, idx)
     pos, idx = _pipe(0.2, 6.0, rings=13)
     viewer_client.add_mesh("hose", pos, idx, position=[3, 0, 0])
     pos, idx = _pipe(1.0, 2.0)
     viewer_client.add_mesh("pipe", pos, idx, position=[6, 0, 0])
+    sheet = np.array([[0, -1, -1], [0, 1, -1], [0, 1, 1], [0, -1, 1]], dtype=np.float32)
+    viewer_client.add_mesh(
+        "sheet",
+        sheet,
+        np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32),
+        position=[0, -4, 0],
+    )
     bpos, _, bidx = _box_arrays(0.5)
     # A vertical sheet across the cut beside the box, and one touching the
     # box's corner (0.5, 0.5, 0.5) at a single vertex.
@@ -1416,6 +1362,7 @@ def test_mesh_cap_tolerates_small_holes_per_part(viewer_client, viewer_page):
     _wait_caps(viewer_page, "merged1", 1)
     _wait_settled(viewer_page)
     assert _caps(viewer_page, "pipe") == []
+    assert _caps(viewer_page, "sheet") == []
     (cap,) = _caps(viewer_page, "hose")
     assert cap["area"] == pytest.approx(
         0.04 * 16 * math.sin(2 * math.pi / 32), rel=1e-4

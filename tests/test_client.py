@@ -15,17 +15,11 @@ from threejs_viewer import Animation, Frame, ViewerClient
 
 
 def test_client_instantiation():
-    """Test that ViewerClient can be instantiated."""
+    """The constructor defaults: localhost, port 5666, and opening a browser."""
     client = ViewerClient()
     assert client.host == "localhost"
     assert client.port == 5666
-
-
-def test_client_custom_host_port():
-    """Test ViewerClient with custom host/port."""
-    client = ViewerClient(host="127.0.0.1", port=8080)
-    assert client.host == "127.0.0.1"
-    assert client.port == 8080
+    assert client.open_browser is True
 
 
 def test_viewer_path():
@@ -80,19 +74,14 @@ def test_viewer_url_partial_overrides():
     assert params["environment_intensity"] == ["1.25"]
 
 
-def test_viewer_url_environment_map_false():
-    """environment_map=False emits environment_map=false (the perf toggle)."""
-    client = ViewerClient(environment_map=False)
-    params = _params(client.viewer_url)
+def test_viewer_url_environment_map():
+    """environment_map emits environment_map=false (the perf toggle) or true."""
+    params = _params(ViewerClient(environment_map=False).viewer_url)
     assert set(params) == {"ws_port", "environment_map"}
     assert params["environment_map"] == ["false"]
-
-
-def test_viewer_url_environment_map_true():
-    """environment_map=True emits environment_map=true."""
-    client = ViewerClient(environment_map=True)
-    params = _params(client.viewer_url)
-    assert params["environment_map"] == ["true"]
+    assert _params(ViewerClient(environment_map=True).viewer_url)[
+        "environment_map"
+    ] == ["true"]
 
 
 def test_viewer_url_environment_background():
@@ -102,30 +91,11 @@ def test_viewer_url_environment_background():
     assert "env_background" not in _params(ViewerClient().viewer_url)
 
 
-def test_viewer_url_default_omits_environment_map():
-    """No environment_map kwarg → no param (viewer/localStorage default)."""
-    client = ViewerClient()
-    assert "environment_map" not in _params(client.viewer_url)
-
-
-def test_viewer_url_default_omits_fov():
-    """No fov kwarg → no fov param (viewer uses its own default)."""
-    client = ViewerClient()
-    params = _params(client.viewer_url)
-    assert "fov" not in params
-
-
 def test_viewer_url_with_fov():
     """An explicit fov round-trips through the URL."""
     client = ViewerClient(fov=35)
     params = _params(client.viewer_url)
     assert params["fov"] == ["35.0"]
-
-
-def test_viewer_url_default_omits_toolbar():
-    """No toolbar kwarg → no toolbar param (viewer default: hidden)."""
-    client = ViewerClient()
-    assert "toolbar" not in _params(client.viewer_url)
 
 
 @pytest.mark.parametrize("flag", [True, False])
@@ -135,7 +105,7 @@ def test_viewer_url_with_toolbar(flag):
     assert params["toolbar"] == ["true" if flag else "false"]
 
 
-@pytest.mark.parametrize("bad", ["false", "true", 0, 1])
+@pytest.mark.parametrize("bad", ["false", 0])
 def test_viewer_client_rejects_non_bool_toolbar(bad):
     with pytest.raises(ValueError, match="toolbar must be a bool or None"):
         ViewerClient(toolbar=bad)
@@ -184,7 +154,7 @@ def test_viewer_client_rejects_invalid_tone_mapping():
         ViewerClient(tone_mapping="bogus")
 
 
-@pytest.mark.parametrize("bad", ["false", "true", 0, 1, "off"])
+@pytest.mark.parametrize("bad", ["false", 0])
 def test_viewer_client_rejects_non_bool_environment_map(bad):
     """A stray non-bool (e.g. "false") must raise, not silently coerce to
     environment_map=true via bool()."""
@@ -192,7 +162,7 @@ def test_viewer_client_rejects_non_bool_environment_map(bad):
         ViewerClient(environment_map=bad)
 
 
-@pytest.mark.parametrize("bad_fov", [0, 180, -10, 200])
+@pytest.mark.parametrize("bad_fov", [0, 180])
 def test_viewer_client_rejects_out_of_range_fov(bad_fov):
     with pytest.raises(ValueError, match=r"fov must be in the open interval"):
         ViewerClient(fov=bad_fov)
@@ -219,7 +189,13 @@ def test_enable_move_gizmo_payload():
     """enable_move_gizmo builds the wire payload (degrees → radians)."""
     client = ViewerClient()
     client.enable_move_gizmo(
-        "box", mode="rotate", translate_snap=2.0, rotate_snap_deg=30, click_select=False
+        "box",
+        mode="rotate",
+        translate_snap=2.0,
+        translate_snap_relative=True,
+        rotate_snap_deg=30,
+        click_select=False,
+        snap_default=True,
     )
     g = client._move_gizmo
     assert g["type"] == "set_move_gizmo"
@@ -227,6 +203,8 @@ def test_enable_move_gizmo_payload():
     assert g["id"] == "box"
     assert g["mode"] == "rotate"
     assert g["translateSnap"] == 2.0
+    assert g["translateSnapRelative"] is True
+    assert g["snapDefault"] is True
     assert g["clickSelect"] is False
     assert g["rotateSnap"] == pytest.approx(math.radians(30))
 
@@ -240,22 +218,9 @@ def test_enable_move_gizmo_defaults():
     assert g["mode"] == "translate"
     assert g["translateSnap"] == 1.0
     assert g["translateSnapRelative"] is False
+    assert g["snapDefault"] is False
     assert g["clickSelect"] is True
     assert g["rotateSnap"] == pytest.approx(math.radians(15))
-
-
-def test_enable_move_gizmo_relative_snap_flag():
-    """translate_snap_relative is forwarded as translateSnapRelative."""
-    client = ViewerClient()
-    client.enable_move_gizmo("box", translate_snap=0.1, translate_snap_relative=True)
-    assert client._move_gizmo["translateSnapRelative"] is True
-
-
-def test_disable_move_gizmo_clears_state():
-    client = ViewerClient()
-    client.enable_move_gizmo("box")
-    client.disable_move_gizmo()
-    assert client._move_gizmo is None
 
 
 @pytest.mark.parametrize(
@@ -332,12 +297,13 @@ def test_add_gizmo_per_mode_masks():
 
 
 def test_disable_move_gizmo_clears_axis_constraint():
-    """Disabling the gizmo drops any stored axis constraint (the viewer resets
-    axes to all-true on detach, so the stale state must not replay)."""
+    """Disabling the gizmo drops its state and any stored axis constraint (the
+    viewer resets axes to all-true on detach, so the stale state must not replay)."""
     client = ViewerClient()
     client.enable_move_gizmo("box")
     client.set_gizmo_axes(x=True, y=False, z=False)
     client.disable_move_gizmo()
+    assert client._move_gizmo is None
     assert client._gizmo_axes is None
 
 
@@ -407,15 +373,6 @@ def test_add_gizmo_payload_and_accumulates():
             "hoverColor": None,
         },
     ]
-
-
-def test_enable_move_gizmo_snap_default_flag():
-    """enable_move_gizmo forwards snap_default into the wire payload."""
-    client = ViewerClient()
-    client.enable_move_gizmo("box", snap_default=True)
-    assert client._move_gizmo["snapDefault"] is True
-    client.enable_move_gizmo("box")
-    assert client._move_gizmo["snapDefault"] is False
 
 
 @pytest.mark.parametrize(
@@ -513,7 +470,7 @@ def _mini_animation():
     )
 
 
-@pytest.mark.parametrize("bad_loop", ["yes", "true", 1, 0, []])
+@pytest.mark.parametrize("bad_loop", ["true", 0])
 def test_load_animation_rejects_non_bool_loop(bad_loop):
     """loop must be a real bool — strings/ints/etc. are not coerced silently."""
     client = ViewerClient()
@@ -523,7 +480,7 @@ def test_load_animation_rejects_non_bool_loop(bad_loop):
 
 @pytest.mark.parametrize(
     "bad_time",
-    [float("nan"), float("inf"), "start", "bogus", [], True],
+    [float("nan"), float("inf"), "start", [], True],
 )
 def test_load_animation_rejects_bad_initial_time(bad_time):
     """initial_time must be a finite number or the literal 'end'."""

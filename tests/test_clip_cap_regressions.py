@@ -22,35 +22,45 @@ from test_clip_caps import (
 pytestmark = pytest.mark.browser
 
 
-def _clip(client, page, worker):
+def _clip(client, page, worker, id="m"):
     _use_worker(page, worker)
     client.set_clipping_caps(True)
     client.set_clipping_plane(normal=[0, 0, 1], distance=0.123, show_helper=False)
     settle(client)
-    _wait_caps(page, "m", 1)
+    _wait_caps(page, id, 1)
 
 
-@pytest.mark.parametrize("worker", [False, True])
-def test_cap_rebuilds_when_position_attribute_is_replaced(
-    viewer_client, viewer_page, worker
-):
+def _drop(client, id):
+    client.delete(id)
+    settle(client)
+
+
+def test_cap_rebuilds_when_position_attribute_is_replaced(viewer_client, viewer_page):
     pos, _, idx = _box_arrays()
-    viewer_client.add_mesh("m", pos, idx)
-    _clip(viewer_client, viewer_page, worker)
-    assert _caps(viewer_page, "m")[0]["area"] == pytest.approx(4)
-    viewer_page.evaluate("""() => {
-        const g = window.threejsViewer.getObject('m').geometry;
-        const p = g.getAttribute('position').clone();
-        for (let i = 0; i < p.count; i++) p.setX(i, p.getX(i) * 2);
-        g.setAttribute('position', p);
-    }""")
-    frames(viewer_page)
-    _wait_settled(viewer_page)
-    assert _caps(viewer_page, "m")[0]["area"] == pytest.approx(8)
+    for worker in (False, True):
+        id = f"m{int(worker)}"
+        viewer_client.add_mesh(id, pos, idx)
+        _clip(viewer_client, viewer_page, worker, id)
+        assert _caps(viewer_page, id)[0]["area"] == pytest.approx(4), id
+        viewer_page.evaluate(
+            """(id) => {
+            const g = window.threejsViewer.getObject(id).geometry;
+            const p = g.getAttribute('position').clone();
+            for (let i = 0; i < p.count; i++) p.setX(i, p.getX(i) * 2);
+            g.setAttribute('position', p);
+        }""",
+            id,
+        )
+        frames(viewer_page)
+        _wait_settled(viewer_page)
+        assert _caps(viewer_page, id)[0]["area"] == pytest.approx(8), id
+        _drop(viewer_client, id)
 
 
-@pytest.mark.parametrize("worker", [False, True])
-def test_cap_samples_selected_texture_uv_channel(viewer_client, viewer_page, worker):
+def test_cap_samples_selected_texture_uv_channel_on_the_worker(
+    viewer_client, viewer_page
+):
+    # The main thread case is test_textured_cap_reads_the_maps_uv_channel_and_skips_clear_texels.
     g = _Glb()
     mesh = g.box_mesh()
     pos, _, _ = _box_arrays()
@@ -68,7 +78,7 @@ def test_cap_samples_selected_texture_uv_channel(viewer_client, viewer_page, wor
     ]
     prim["material"] = 0
     viewer_client.add_model_binary("m", g.bytes([g.node(mesh=mesh)]), "glb")
-    _clip(viewer_client, viewer_page, worker)
+    _clip(viewer_client, viewer_page, True)
     frames(viewer_page)
     assert _shown_rgb(viewer_page, "m") == pytest.approx([224, 208, 192], abs=2)
 
@@ -164,8 +174,10 @@ def test_clones_with_different_maps_reuse_worker_sources(viewer_client, viewer_p
     )
 
 
-@pytest.mark.parametrize("worker", [False, True])
-def test_touching_sheet_does_not_disable_solid_cap(viewer_client, viewer_page, worker):
+def test_touching_sheet_does_not_disable_solid_cap_on_the_worker(
+    viewer_client, viewer_page
+):
+    # The main thread case is merged1 in test_mesh_cap_tolerates_small_holes_per_part.
     pos, _, idx = _box_arrays()
     # The sheet shares exactly one corner with the box and crosses the cut.
     sheet = np.array([[1, 1, 1], [3, 1, 1], [3, 2, -1], [1, 2, -1]], dtype=np.float32)
@@ -176,7 +188,7 @@ def test_touching_sheet_does_not_disable_solid_cap(viewer_client, viewer_page, w
             np.uint32
         ),
     )
-    _use_worker(viewer_page, worker)
+    _use_worker(viewer_page, True)
     viewer_client.set_clipping_caps(True)
     viewer_client.set_clipping_plane(
         normal=[0, 0, 1], distance=0.123, show_helper=False
@@ -189,30 +201,30 @@ def test_touching_sheet_does_not_disable_solid_cap(viewer_client, viewer_page, w
     assert caps[0]["area"] == pytest.approx(4)
 
 
-@pytest.mark.parametrize("worker", [False, True])
-@pytest.mark.parametrize("offset", [[1, 0.5, 0], [1, 0, 0]])
-@pytest.mark.parametrize("reversed_winding", [False, True])
-def test_overlapping_boxes_both_keep_their_cap(
-    viewer_client, viewer_page, worker, offset, reversed_winding
-):
+def test_overlapping_boxes_both_keep_their_cap(viewer_client, viewer_page):
     pos, _, idx = _box_arrays()
-    if reversed_winding:
-        idx = idx.reshape(-1, 3)[:, ::-1].ravel()
-    other = pos + np.array(offset, dtype=np.float32)
-    viewer_client.add_mesh(
-        "m", np.concatenate([pos, other]), np.concatenate([idx, idx + len(pos)])
-    )
-    _clip(viewer_client, viewer_page, worker)
-    # Each solid keeps its full region; the shared area is drawn twice, not lost.
-    cap = _caps(viewer_page, "m")[0]
-    assert cap["area"] == pytest.approx(8)
-    assert cap["dist"][0] < 1e-5
+    cases = [
+        (worker, offset, reversed_winding)
+        for worker in (False, True)
+        for offset in ([1, 0.5, 0], [1, 0, 0])
+        for reversed_winding in (False, True)
+    ]
+    for k, (worker, offset, reversed_winding) in enumerate(cases):
+        id = f"m{k}"
+        tri = idx.reshape(-1, 3)[:, ::-1].ravel() if reversed_winding else idx
+        other = pos + np.array(offset, dtype=np.float32)
+        viewer_client.add_mesh(
+            id, np.concatenate([pos, other]), np.concatenate([tri, tri + len(pos)])
+        )
+        _clip(viewer_client, viewer_page, worker, id)
+        # Each solid keeps its full region; the shared area is drawn twice, not lost.
+        cap = _caps(viewer_page, id)[0]
+        assert cap["area"] == pytest.approx(8), cases[k]
+        assert cap["dist"][0] < 1e-5, cases[k]
+        _drop(viewer_client, id)
 
 
-@pytest.mark.parametrize("worker", [False, True])
-def test_overlapping_cap_preserves_holes_and_vertex_colors(
-    viewer_client, viewer_page, worker
-):
+def test_overlapping_cap_preserves_holes_and_vertex_colors(viewer_client, viewer_page):
     outer, _, oi = _box_arrays(2)
     inner, _, ii = _box_arrays(1)
     plug, _, pi = _box_arrays(1)
@@ -230,48 +242,61 @@ def test_overlapping_cap_preserves_holes_and_vertex_colors(
     colors = np.zeros_like(pos)
     colors[:, 0] = (pos[:, 0] + 2) / 4
     colors[:, 1] = 0.5
-    viewer_client.add_mesh("m", pos, idx, colors=colors)
-    _clip(viewer_client, viewer_page, worker)
-    cap = _caps(viewer_page, "m")[0]
-    assert cap["area"] == pytest.approx(12)
-    error = viewer_page.evaluate("""() => {
-        const cap = window.threejsViewer.getObject('m').userData.__clipCapState.caps[0];
-        const p = cap.geometry.getAttribute('position'), c = cap.geometry.getAttribute('color');
-        let e = 0;
-        for (let i = 0; i < p.count; i++) e = Math.max(e, Math.abs(c.getX(i) - (p.getX(i) + 2) / 4));
-        return e;
-    }""")
-    # add_mesh quantizes input RGB to bytes.
-    assert error <= 1 / 255 + 1e-6
+    for worker in (False, True):
+        id = f"m{int(worker)}"
+        viewer_client.add_mesh(id, pos, idx, colors=colors)
+        _clip(viewer_client, viewer_page, worker, id)
+        cap = _caps(viewer_page, id)[0]
+        assert cap["area"] == pytest.approx(12), id
+        error = viewer_page.evaluate(
+            """(id) => {
+            const cap = window.threejsViewer.getObject(id).userData.__clipCapState.caps[0];
+            const p = cap.geometry.getAttribute('position'), c = cap.geometry.getAttribute('color');
+            let e = 0;
+            for (let i = 0; i < p.count; i++) e = Math.max(e, Math.abs(c.getX(i) - (p.getX(i) + 2) / 4));
+            return e;
+        }""",
+            id,
+        )
+        # add_mesh quantizes input RGB to bytes.
+        assert error <= 1 / 255 + 1e-6, id
+        _drop(viewer_client, id)
 
 
-@pytest.mark.parametrize("worker", [False, True])
-def test_cap_rebuilds_when_group_assignments_change(viewer_client, viewer_page, worker):
-    viewer_client.add_model_binary(
-        "m", _textured_box_glb(_png(8, 8, (32, 64, 96))), "glb"
-    )
-    settle(viewer_client)
-    _wait_object(viewer_page, "m")
-    viewer_page.evaluate("""() => window.threejsViewer.getObject('m').traverse(n => {
-        if (!n.isMesh) return;
-        const other = n.material.clone();
-        other.map = n.material.map.clone();
-        const canvas = document.createElement('canvas'); canvas.width = canvas.height = 8;
-        const ctx = canvas.getContext('2d'); ctx.fillStyle = '#d0a040'; ctx.fillRect(0, 0, 8, 8);
-        other.map.source = new n.material.map.source.constructor(canvas); other.map.needsUpdate = true;
-        n.material = [n.material, other];
-        n.geometry.clearGroups(); n.geometry.addGroup(0, n.geometry.index.count, 0);
-    })""")
-    _clip(viewer_client, viewer_page, worker)
-    frames(viewer_page)
-    assert _shown_rgb(viewer_page, "m") == pytest.approx([32, 64, 96], abs=2)
-    viewer_page.evaluate("""() => window.threejsViewer.getObject('m').traverse(n => {
-        if (n.isMesh && !n.userData.__clipCap) n.geometry.groups[0].materialIndex = 1;
-    })""")
-    frames(viewer_page)
-    _wait_settled(viewer_page)
-    frames(viewer_page)
-    assert _shown_rgb(viewer_page, "m") == pytest.approx([208, 160, 64], abs=2)
+def test_cap_rebuilds_when_group_assignments_change(viewer_client, viewer_page):
+    glb = _textured_box_glb(_png(8, 8, (32, 64, 96)))
+    for worker in (False, True):
+        id = f"m{int(worker)}"
+        viewer_client.add_model_binary(id, glb, "glb")
+        settle(viewer_client)
+        _wait_object(viewer_page, id)
+        viewer_page.evaluate(
+            """(id) => window.threejsViewer.getObject(id).traverse(n => {
+            if (!n.isMesh || n.userData.__clipCap) return;
+            const other = n.material.clone();
+            other.map = n.material.map.clone();
+            const canvas = document.createElement('canvas'); canvas.width = canvas.height = 8;
+            const ctx = canvas.getContext('2d'); ctx.fillStyle = '#d0a040'; ctx.fillRect(0, 0, 8, 8);
+            other.map.source = new n.material.map.source.constructor(canvas); other.map.needsUpdate = true;
+            n.material = [n.material, other];
+            n.geometry.clearGroups(); n.geometry.addGroup(0, n.geometry.index.count, 0);
+        })""",
+            id,
+        )
+        _clip(viewer_client, viewer_page, worker, id)
+        frames(viewer_page)
+        assert _shown_rgb(viewer_page, id) == pytest.approx([32, 64, 96], abs=2), id
+        viewer_page.evaluate(
+            """(id) => window.threejsViewer.getObject(id).traverse(n => {
+            if (n.isMesh && !n.userData.__clipCap) n.geometry.groups[0].materialIndex = 1;
+        })""",
+            id,
+        )
+        frames(viewer_page)
+        _wait_settled(viewer_page)
+        frames(viewer_page)
+        assert _shown_rgb(viewer_page, id) == pytest.approx([208, 160, 64], abs=2), id
+        _drop(viewer_client, id)
 
 
 @pytest.mark.parametrize("worker", [False, True])
@@ -319,53 +344,61 @@ def test_cap_wireframe_cycle_rebuild_and_disposal(viewer_client, viewer_page, wo
     assert viewer_page.evaluate("window.overlayDisposed") == 1
 
 
-@pytest.mark.parametrize("worker", [False, True])
-def test_cap_rebuilds_when_interleaved_data_is_replaced(
-    viewer_client, viewer_page, worker
-):
+def test_cap_rebuilds_when_interleaved_data_is_replaced(viewer_client, viewer_page):
     g = _Glb()
     mesh = g.box_mesh("interleaved")
-    viewer_client.add_model_binary("m", g.bytes([g.node(mesh=mesh)]), "glb")
-    _clip(viewer_client, viewer_page, worker)
-    assert _caps(viewer_page, "m")[0]["area"] == pytest.approx(4)
-    viewer_page.evaluate("""() => window.threejsViewer.getObject('m').traverse(n => {
-        if (!n.isMesh || n.userData.__clipCap) return;
-        const p = n.geometry.getAttribute('position');
-        const previous = p.data;
-        p.data = new previous.constructor(previous.array.slice(), previous.stride);
-        for (let i=0; i<p.count; i++) p.setX(i,p.getX(i)*2);
-    })""")
-    frames(viewer_page)
-    _wait_settled(viewer_page)
-    assert _caps(viewer_page, "m")[0]["area"] == pytest.approx(8)
+    glb = g.bytes([g.node(mesh=mesh)])
+    for worker in (False, True):
+        id = f"m{int(worker)}"
+        viewer_client.add_model_binary(id, glb, "glb")
+        _clip(viewer_client, viewer_page, worker, id)
+        assert _caps(viewer_page, id)[0]["area"] == pytest.approx(4), id
+        viewer_page.evaluate(
+            """(id) => window.threejsViewer.getObject(id).traverse(n => {
+            if (!n.isMesh || n.userData.__clipCap) return;
+            const p = n.geometry.getAttribute('position');
+            const previous = p.data;
+            p.data = new previous.constructor(previous.array.slice(), previous.stride);
+            for (let i=0; i<p.count; i++) p.setX(i,p.getX(i)*2);
+        })""",
+            id,
+        )
+        frames(viewer_page)
+        _wait_settled(viewer_page)
+        assert _caps(viewer_page, id)[0]["area"] == pytest.approx(8), id
+        _drop(viewer_client, id)
 
 
-@pytest.mark.parametrize("worker", [False, True])
-def test_coplanar_caps_have_stable_winner(viewer_client, viewer_page, worker):
+def test_coplanar_caps_have_stable_winner(viewer_client, viewer_page):
     pos, _, idx = _box_arrays()
-    viewer_client.add_mesh("first", pos, idx, color=0xFF0000)
     angle = 0.37
     rotated = pos.copy()
     rotated[:, 0] = pos[:, 0] * np.cos(angle) - pos[:, 1] * np.sin(angle)
     rotated[:, 1] = pos[:, 0] * np.sin(angle) + pos[:, 1] * np.cos(angle)
-    viewer_client.add_mesh("last", rotated, idx, color=0x0000FF)
     viewer_client.set_sun(enabled=False)
-    _use_worker(viewer_page, worker)
     viewer_client.set_clipping_caps(True)
     viewer_client.set_clipping_slab(
         normal=[0, 0, 1], center=0, thickness=0.4, show_helper=False
     )
-    settle(viewer_client)
-    frames(viewer_page)
-    _wait_settled(viewer_page)
-    for x in (-2, -0.01, 0.01, 2):
-        viewer_client.set_camera(position=[x, -3, 8], target=[0, 0, 0], up=[0, 1, 0])
+    for worker in (False, True):
+        _use_worker(viewer_page, worker)
+        viewer_client.add_mesh("first", pos, idx, color=0xFF0000)
+        viewer_client.add_mesh("last", rotated, idx, color=0x0000FF)
         settle(viewer_client)
-        frames(viewer_page, 3)
-        for px in (-0.4, 0, 0.4):
-            for py in (-0.4, 0, 0.4):
-                rgb = viewer_page.evaluate(_PIXEL_AT, [px, py, 0.2])
-                assert rgb[2] > 80 and rgb[2] > 2 * rgb[0], (x, px, py, rgb)
+        frames(viewer_page)
+        _wait_settled(viewer_page)
+        for x in (-2, -0.01, 0.01, 2):
+            viewer_client.set_camera(
+                position=[x, -3, 8], target=[0, 0, 0], up=[0, 1, 0]
+            )
+            settle(viewer_client)
+            frames(viewer_page, 3)
+            for px in (-0.4, 0, 0.4):
+                for py in (-0.4, 0, 0.4):
+                    rgb = viewer_page.evaluate(_PIXEL_AT, [px, py, 0.2])
+                    assert rgb[2] > 80 and rgb[2] > 2 * rgb[0], (worker, x, px, py, rgb)
+        viewer_client.delete("first")
+        _drop(viewer_client, "last")
 
 
 def _box_at(x0, x1, y0, y1, z0=-1.0, z1=1.0):
@@ -376,8 +409,7 @@ def _box_at(x0, x1, y0, y1, z0=-1.0, z1=1.0):
     return p, idx
 
 
-@pytest.mark.parametrize("ortho", [False, True])
-def test_many_capped_meshes_keep_cap_bias_small(viewer_client, viewer_page, ortho):
+def test_many_capped_meshes_keep_cap_bias_small(viewer_client, viewer_page):
     # A depth bias ranked over every mesh in the scene grew to world units in
     # ortho and drew the cap of the box behind through the front box's face.
     client, page = viewer_client, viewer_page
@@ -390,15 +422,16 @@ def test_many_capped_meshes_keep_cap_bias_small(viewer_client, viewer_page, orth
     client.set_clipping_caps(True)
     client.set_clipping_plane(normal=[0, 0, 1], distance=0.123, show_helper=False)
     settle(client)
-    if ortho:
-        page.evaluate("() => window.threejsViewer._switchCamera(true)")
-    client.set_camera(position=[0, -20, 3], target=[0, 0, 0.123], up=[0, 0, 1])
-    settle(client)
-    frames(page, 4)
-    _wait_settled(page)
-    frames(page, 2)
-    # The plane keeps z > 0.123; sample the front face of the box in front.
-    for z in np.linspace(0.15, 0.95, 17):
-        for x in (-0.6, 0, 0.6):
-            rgb = page.evaluate(_PIXEL_AT, [x, -1.0, float(z)])
-            assert rgb[0] > 80 and rgb[2] < rgb[0] / 2, (x, z, rgb)
+    for ortho in (False, True):
+        if ortho:
+            page.evaluate("() => window.threejsViewer._switchCamera(true)")
+        client.set_camera(position=[0, -20, 3], target=[0, 0, 0.123], up=[0, 0, 1])
+        settle(client)
+        frames(page, 4)
+        _wait_settled(page)
+        frames(page, 2)
+        # The plane keeps z > 0.123; sample the front face of the box in front.
+        for z in np.linspace(0.15, 0.95, 17):
+            for x in (-0.6, 0, 0.6):
+                rgb = page.evaluate(_PIXEL_AT, [x, -1.0, float(z)])
+                assert rgb[0] > 80 and rgb[2] < rgb[0] / 2, (ortho, x, z, rgb)

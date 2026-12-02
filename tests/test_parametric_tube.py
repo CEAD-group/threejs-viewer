@@ -174,14 +174,6 @@ def test_add_parametric_tube_lod_false_serializes_false():
     assert header["lod"] is False
 
 
-def test_add_parametric_tube_lod_epsilon_divisor_only():
-    c = _capture_client()
-    spine, widths, heights = _simple_tube_args()
-    c.add_parametric_tube("t", spine, widths, heights, lod={"epsilon_divisor": 10000})
-    header, _ = c._binary_messages[-1]
-    assert header["lod"] == {"epsilonDivisor": 10000.0}
-
-
 def test_add_parametric_tube_lod_both_keys_serialize_camel():
     c = _capture_client()
     spine, widths, heights = _simple_tube_args()
@@ -404,14 +396,6 @@ def test_add_toolpath_forwards_joins():
     assert header["joins"] == "round"
     assert header["joinTolerance"] == 0.03
     assert header["joinBudget"] is None
-
-
-def test_add_parametric_tube_strand_collapse_true_sets_header():
-    c = _capture_client()
-    spine, widths, heights = _simple_tube_args()
-    c.add_parametric_tube("t", spine, widths, heights, strand_collapse=True)
-    header, _ = c._binary_messages[-1]
-    assert header["strandCollapse"] is True
 
 
 def test_add_parametric_tube_strand_collapse_dict_max_snap_factor_in_header():
@@ -772,6 +756,24 @@ def test_parametric_tube_break_before_splits_and_caps(
     ends = _drawn_x_extent(viewer_page, "tube_break")
     assert ends["aMax"] == pytest.approx(a_end, abs=1e-3), ends
     assert ends["bMin"] == pytest.approx(b_start, abs=1e-3), ends
+    if joins == "miter":
+        return
+
+    # While the round reveal is on the travel move the finished bead shows its
+    # round end cap and nothing of the next bead; once that bead starts, its
+    # round start cap is drawn too.
+    pairs = n - 1
+    for frac in (9.0 / pairs, 9.5 / pairs, 10.0 / pairs):
+        viewer_client.set_draw_range("tube_break", frac)
+        settle(viewer_client)
+        ends = _drawn_x_extent(viewer_page, "tube_break")
+        assert ends["aMax"] == pytest.approx(1.2, abs=1e-3), (frac, ends)
+        assert ends["bMin"] is None, (frac, ends)
+    viewer_client.set_draw_range("tube_break", 10.5 / pairs)
+    settle(viewer_client)
+    ends = _drawn_x_extent(viewer_page, "tube_break")
+    assert ends["aMax"] == pytest.approx(1.2, abs=1e-3), ends
+    assert ends["bMin"] == pytest.approx(4.8, abs=1e-3), ends
 
 
 def _drawn_x_extent(page, obj_id):
@@ -792,45 +794,6 @@ def _drawn_x_extent(page, obj_id):
     )
 
 
-@pytest.mark.browser
-def test_round_reveal_on_a_travel_move_stops_at_the_finished_bead(
-    viewer_client, viewer_page
-):
-    """With round joins, while the draw range is on a travel move the finished
-    bead shows its round end cap and nothing of the next bead is drawn; once
-    the next bead starts, its round start cap is drawn too."""
-    part_a = np.linspace(0.0, 1.0, 10, dtype=np.float32)
-    part_b = np.linspace(5.0, 6.0, 10, dtype=np.float32)
-    x = np.concatenate([part_a, part_b])
-    n = x.shape[0]
-    spine = np.column_stack([x, np.zeros(n, np.float32), np.zeros(n, np.float32)])
-    mask = np.zeros(n, dtype=bool)
-    mask[10] = True
-    viewer_client.add_parametric_tube(
-        "tube",
-        spine=spine,
-        widths=np.full(n, 0.4, np.float32),
-        heights=np.full(n, 0.2, np.float32),
-        break_before=mask,
-        lod=False,
-        joins="round",
-        bead_ends="nozzle",
-    )
-    _wait_for_object(viewer_page, "tube")
-    pairs = n - 1
-    for frac in (9.0 / pairs, 9.5 / pairs, 10.0 / pairs):
-        viewer_client.set_draw_range("tube", frac)
-        settle(viewer_client)
-        ends = _drawn_x_extent(viewer_page, "tube")
-        assert ends["aMax"] == pytest.approx(1.2, abs=1e-3), (frac, ends)
-        assert ends["bMin"] is None, (frac, ends)
-    viewer_client.set_draw_range("tube", 10.5 / pairs)
-    settle(viewer_client)
-    ends = _drawn_x_extent(viewer_page, "tube")
-    assert ends["aMax"] == pytest.approx(1.2, abs=1e-3), ends
-    assert ends["bMin"] == pytest.approx(4.8, abs=1e-3), ends
-
-
 def _drawn_max_x(page, obj_id):
     return page.evaluate(
         """(id) => {
@@ -846,8 +809,7 @@ def _drawn_max_x(page, obj_id):
 
 
 @pytest.mark.browser
-@pytest.mark.parametrize("lod", [False, True])
-def test_round_reveal_across_a_travel_move_with_lod(viewer_client, viewer_page, lod):
+def test_round_reveal_across_a_travel_move_with_lod(viewer_client, viewer_page):
     """LOD keeps the two stations of a travel break, so with LOD on the reveal
     passes the travel move like it does at full resolution instead of treating
     a whole simplified span as travel."""
@@ -862,21 +824,20 @@ def test_round_reveal_across_a_travel_move_with_lod(viewer_client, viewer_page, 
         widths=np.full(n, 1.0, np.float32),
         heights=np.full(n, 0.2, np.float32),
         break_before=mask,
-        lod={"threshold": 0} if lod else False,
+        lod={"threshold": 0},
         joins="round",
         bead_ends="nozzle",
     )
     _wait_for_object(viewer_page, "tube")
-    if lod:
-        # The worker's rebuild, not only the main thread's first reduction:
-        # dispatch is armed by a camera move.
-        viewer_client.set_camera(position=[2000, -2000, 2000], target=[15, 0, 0])
-        settle(viewer_client)
-        viewer_page.evaluate("() => { window.threejsViewer._lodDirty = true; }")
-        viewer_page.wait_for_function(
-            "() => !!window.threejsViewer._objects.get('tube').userData.tubeLOD.lastTiming",
-            timeout=10000,
-        )
+    # The worker's rebuild, not only the main thread's first reduction:
+    # dispatch is armed by a camera move.
+    viewer_client.set_camera(position=[2000, -2000, 2000], target=[15, 0, 0])
+    settle(viewer_client)
+    viewer_page.evaluate("() => { window.threejsViewer._lodDirty = true; }")
+    viewer_page.wait_for_function(
+        "() => !!window.threejsViewer._objects.get('tube').userData.tubeLOD.lastTiming",
+        timeout=10000,
+    )
     pairs = n - 1
     # Before the travel, on it, and well into the second bead.
     for frac, want in ((4.0 / pairs, 4.5), (9.5 / pairs, 9.5), (16.0 / pairs, 26.5)):
@@ -934,186 +895,49 @@ def test_parametric_tube_break_before_survives_lod(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_parametric_tube_draw_range_morphs_frontier(viewer_client, viewer_page):
-    """draw_range morphs the frontier ring, showing one extra ring pair beyond
-    the floor so the tube grows smoothly."""
+def test_parametric_tube_draw_range_morphs_and_restores_frontier(
+    viewer_client, viewer_page
+):
+    """draw_range shows one extra ring pair beyond the floor, morphs the
+    frontier ring between its spine points, and restores it at 1.0."""
     n = 10
     n_cs = 6
-    spine = _straight_spine(n=n, length=1.0)
-    widths = np.full(n, 0.3, dtype=np.float32)
-    heights = np.full(n, 0.2, dtype=np.float32)
-
-    viewer_client.add_parametric_tube(
-        "tube2",
-        spine=spine,
-        widths=widths,
-        heights=heights,
-        bead_ends="nozzle",
-    )
-    _wait_for_object(viewer_page, "tube2")
-
-    # 0.37 * 9 ring pairs = 3.33 → 3 complete + 1 morphed frontier = 4 ring pairs visible
-    viewer_client.set_draw_range("tube2", 0.37)
-    time.sleep(0.1)
-
-    count = viewer_page.evaluate(
-        """(id) => window.threejsViewer._objects.get(id).geometry.drawRange.count""",
-        "tube2",
-    )
-    n_cap_rings = 8
-    cap = n_cap_rings * n_cs * 6  # spoke quads per cap (no pole)
-    expected = 2 * cap + 4 * n_cs * 6  # start cap + 4 ring pairs + end cap
-    assert count == expected, f"expected {expected}, got {count}"
-
-
-@pytest.mark.browser
-def test_parametric_tube_frontier_morph_positions(viewer_client, viewer_page):
-    """The frontier ring's positions are interpolated between adjacent spine points."""
-    n = 10
     spine = _straight_spine(n=n, length=9.0)  # 1.0 spacing between spine points
-    widths = np.full(n, 0.3, dtype=np.float32)
-    heights = np.full(n, 0.2, dtype=np.float32)
-
     viewer_client.add_parametric_tube(
         "tube_morph",
         spine=spine,
-        widths=widths,
-        heights=heights,
+        widths=np.full(n, 0.3, dtype=np.float32),
+        heights=np.full(n, 0.2, dtype=np.float32),
         bead_ends="nozzle",
     )
     _wait_for_object(viewer_page, "tube_morph")
+    probe = """(id) => {
+        const obj = window.threejsViewer._objects.get(id);
+        const pos = obj.geometry.getAttribute('position').array;
+        const nCs = obj.userData.tubeNCs;
+        let sum = 0;
+        for (let j = 0; j < nCs; j++) sum += pos[(5 * nCs + j) * 3];
+        return {count: obj.geometry.drawRange.count, ring5: sum / nCs};
+    }"""
 
-    # 0.5 * 9 ring pairs = 4.5 → frontier ring is ring 5, morphed to 50% between ring 4 and 5
+    # 0.37 * 9 ring pairs = 3.33 -> 3 complete + 1 morphed frontier pair.
+    viewer_client.set_draw_range("tube_morph", 0.37)
+    settle(viewer_client)
+    cap = 8 * n_cs * 6  # spoke quads per cap (no pole)
+    assert viewer_page.evaluate(probe, "tube_morph")["count"] == 2 * cap + 4 * n_cs * 6
+
+    # 0.5 * 9 = 4.5: ring 5 sits halfway between x=4 and x=5.
     viewer_client.set_draw_range("tube_morph", 0.5)
-    time.sleep(0.1)
-
-    x_avg = viewer_page.evaluate(
-        """(id) => {
-            const obj = window.threejsViewer._objects.get(id);
-            const pos = obj.geometry.getAttribute('position').array;
-            const nCs = obj.userData.tubeNCs;
-            const frontierRing = 5;
-            let sum = 0;
-            for (let j = 0; j < nCs; j++) sum += pos[(frontierRing * nCs + j) * 3];
-            return sum / nCs;
-        }""",
-        "tube_morph",
-    )
-    # Ring 4 center at x=4.0, ring 5 center at x=5.0, morphed at 0.5 → x≈4.5
-    assert abs(x_avg - 4.5) < 0.05, f"Expected frontier ring center X ~4.5, got {x_avg}"
-
-
-@pytest.mark.browser
-def test_parametric_tube_frontier_restores_on_full(viewer_client, viewer_page):
-    """When draw_range reaches 1.0, the morphed frontier ring is restored."""
-    n = 10
-    spine = _straight_spine(n=n, length=9.0)
-    widths = np.full(n, 0.3, dtype=np.float32)
-    heights = np.full(n, 0.2, dtype=np.float32)
-
-    viewer_client.add_parametric_tube(
-        "tube_restore",
-        spine=spine,
-        widths=widths,
-        heights=heights,
-        bead_ends="nozzle",
-    )
-    _wait_for_object(viewer_page, "tube_restore")
-
-    ring5_x = (
-        "() => {"
-        " const obj = window.threejsViewer._objects.get('tube_restore');"
-        " const pos = obj.geometry.getAttribute('position').array;"
-        " const nCs = obj.userData.tubeNCs;"
-        " let sum = 0;"
-        " for (let j = 0; j < nCs; j++) sum += pos[(5 * nCs + j) * 3];"
-        " return sum / nCs;"
-        "}"
+    settle(viewer_client)
+    assert viewer_page.evaluate(probe, "tube_morph")["ring5"] == pytest.approx(
+        4.5, abs=0.05
     )
 
-    # Morph ring 5 by setting draw_range to 0.5 — POLL until the morph has
-    # actually applied (fixed sleeps raced the WS delivery under full-suite
-    # load and read the ring mid-restore, #95).
-    viewer_client.set_draw_range("tube_restore", 0.5)
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
-        if abs(viewer_page.evaluate(ring5_x) - 4.5) < 0.05:
-            break
-        time.sleep(0.02)
-    else:
-        pytest.fail("draw_range 0.5 never morphed ring 5 to x~4.5")
-
-    # Now set to 1.0 — all rings should return to original positions.
-    viewer_client.set_draw_range("tube_restore", 1.0)
-    x_avg = None
-    deadline = time.time() + 5.0
-    while time.time() < deadline:
-        x_avg = viewer_page.evaluate(ring5_x)
-        if abs(x_avg - 5.0) < 0.05:
-            break
-        time.sleep(0.02)
-    assert abs(x_avg - 5.0) < 0.05, (
-        f"Expected restored ring 5 center X ~5.0, got {x_avg}"
+    viewer_client.set_draw_range("tube_morph", 1.0)
+    settle(viewer_client)
+    assert viewer_page.evaluate(probe, "tube_morph")["ring5"] == pytest.approx(
+        5.0, abs=0.05
     )
-
-
-@pytest.mark.browser
-def test_parametric_tube_color_swap(viewer_client, viewer_page):
-    """update_parametric_tube_colors replaces the color attribute without
-    rebuilding positions/indices."""
-    n = 8
-    spine = _straight_spine(n=n, length=1.0)
-    widths = np.full(n, 0.2, dtype=np.float32)
-    heights = np.full(n, 0.1, dtype=np.float32)
-    initial_colors = np.full(n, 0xFF0000, dtype=np.uint32)
-
-    viewer_client.add_parametric_tube(
-        "tube3",
-        spine=spine,
-        widths=widths,
-        heights=heights,
-        colors=initial_colors,
-    )
-    _wait_for_object(viewer_page, "tube3")
-
-    before = viewer_page.evaluate(
-        """(id) => {
-            const g = window.threejsViewer._objects.get(id).geometry;
-            const pos = g.getAttribute('position');
-            const col = g.getAttribute('color');
-            return {
-                posHash: pos.array[0] + pos.array[1] * 7 + pos.array[2] * 13,
-                colLen: col.array.length,
-                // First vertex color channels (red).
-                r0: col.array[0], g0: col.array[1], b0: col.array[2],
-            };
-        }""",
-        "tube3",
-    )
-    assert abs(before["r0"] - 1.0) < 1e-3
-    assert before["g0"] < 0.01
-
-    new_colors = np.full(n, 0x0000FF, dtype=np.uint32)
-    viewer_client.update_parametric_tube_colors("tube3", new_colors)
-    time.sleep(0.3)
-
-    after = viewer_page.evaluate(
-        """(id) => {
-            const g = window.threejsViewer._objects.get(id).geometry;
-            const pos = g.getAttribute('position');
-            const col = g.getAttribute('color');
-            return {
-                posHash: pos.array[0] + pos.array[1] * 7 + pos.array[2] * 13,
-                colLen: col.array.length,
-                r0: col.array[0], g0: col.array[1], b0: col.array[2],
-            };
-        }""",
-        "tube3",
-    )
-    assert after["colLen"] == before["colLen"]
-    assert after["posHash"] == before["posHash"]  # positions untouched
-    assert after["r0"] < 0.01
-    assert abs(after["b0"] - 1.0) < 1e-3
 
 
 _TUBE_COLOR_STATE = """(id) => {
@@ -1140,11 +964,13 @@ def _console_errors(messages):
 
 
 @pytest.mark.browser
-def test_parametric_tube_color_reset_reverts_to_base_color(viewer_client, viewer_page):
+def test_parametric_tube_color_reset(viewer_client, viewer_page):
     """update_parametric_tube_colors(colors=None) drops the vertex colours
     synchronously, with no fetch and no console error, and a later colour
-    update colours the tube again (issue #256)."""
-    from conftest import settle
+    update colours the tube again (issue #256). A reset at a fractional draw
+    range leaves the frontier morph alone, and a colour fetch still in flight
+    when the reset arrives does not repaint the tube afterwards."""
+    from conftest import frames
 
     messages = []
     viewer_page.on("console", lambda m: messages.append((m.type, m.text)))
@@ -1189,15 +1015,8 @@ def test_parametric_tube_color_reset_reverts_to_base_color(viewer_client, viewer
     assert again["colorHex"] == 0xFFFFFF
     assert _console_errors(messages) == []
 
-
-@pytest.mark.browser
-def test_parametric_tube_color_reset_during_draw_range(viewer_client, viewer_page):
-    """A colour-only reset at a fractional draw range leaves the active
-    frontier morph alone: positions, draw range and the relocated end cap are
-    byte-identical before and after, and the morph keeps running colourless
-    once the draw range moves on."""
-    from conftest import frames, settle
-
+    # Reset during a draw range: positions, draw range and the relocated end
+    # cap stay byte-identical, and the morph keeps running colourless.
     probe = """(id) => {
         const o = window.threejsViewer._objects.get(id);
         const g = o.geometry;
@@ -1208,43 +1027,66 @@ def test_parametric_tube_color_reset_during_draw_range(viewer_client, viewer_pag
             savedRingIndex: o.userData.tubeMorphData.savedRingIndex,
         };
     }"""
-    messages = []
-    viewer_page.on("console", lambda m: messages.append((m.type, m.text)))
-    n = 10
-    spine = _straight_spine(n=n, length=1.0)
+    m = 10
     viewer_client.add_parametric_tube(
         "reset_morph",
-        spine=spine,
-        widths=np.full(n, 0.2, dtype=np.float32),
-        heights=np.full(n, 0.1, dtype=np.float32),
-        colors=np.full(n, 0x00FF00, dtype=np.uint32),
+        spine=_straight_spine(n=m, length=1.0),
+        widths=np.full(m, 0.2, dtype=np.float32),
+        heights=np.full(m, 0.1, dtype=np.float32),
+        colors=np.full(m, 0x00FF00, dtype=np.uint32),
     )
     viewer_client.set_draw_range("reset_morph", 0.37)
     settle(viewer_client)
     frames(viewer_page)
-    before = viewer_page.evaluate(probe, "reset_morph")
-    assert before["savedRingIndex"] is not None, "no frontier morph active"
-
+    morph_before = viewer_page.evaluate(probe, "reset_morph")
+    assert morph_before["savedRingIndex"] is not None, "no frontier morph active"
     # No set_draw_range after the reset: the geometry must not move on its own.
     viewer_client.update_parametric_tube_colors("reset_morph", None)
     settle(viewer_client)
     frames(viewer_page)
-    after = viewer_page.evaluate(probe, "reset_morph")
-    assert after == before
+    assert viewer_page.evaluate(probe, "reset_morph") == morph_before
     state = viewer_page.evaluate(_TUBE_COLOR_STATE, "reset_morph")
     assert state["hasColorAttr"] is False and state["vertexColors"] is False
     assert state["colorHex"] == 0x7AB8CC
-
-    # Advancing the frontier afterwards restores the old ring without colours.
     viewer_client.set_draw_range("reset_morph", 0.61)
     settle(viewer_client)
     frames(viewer_page)
     later = viewer_page.evaluate(probe, "reset_morph")
-    assert later["drawCount"] > before["drawCount"]
+    assert later["drawCount"] > morph_before["drawCount"]
     assert (
         viewer_page.evaluate(_TUBE_COLOR_STATE, "reset_morph")["hasColorAttr"] is False
     )
     assert _console_errors(messages) == []
+
+    # A colour fetch held in the page until after the reset is discarded.
+    viewer_page.evaluate(
+        """() => {
+            const orig = window.fetch.bind(window);
+            window.__origFetch = orig;
+            window.fetch = (url, opts) => new Promise((resolve, reject) => {
+                setTimeout(() => orig(url, opts).then(resolve, reject), 600);
+            });
+        }"""
+    )
+    try:
+        viewer_client.update_parametric_tube_colors(
+            "reset_tube", np.full(n, 0xFF0000, dtype=np.uint32)
+        )
+        viewer_client.update_parametric_tube_colors(
+            "reset_tube", None, base_color=0x010203
+        )
+        # settle waits for the delayed fetch to drain either way.
+        settle(viewer_client)
+        state = viewer_page.evaluate(_TUBE_COLOR_STATE, "reset_tube")
+    finally:
+        viewer_page.evaluate("() => { window.fetch = window.__origFetch; }")
+    assert state["hasColorAttr"] is False
+    assert state["vertexColors"] is False
+    assert state["colorHex"] == 0x010203
+    assert state["tubeHasColors"] is False
+    assert _console_errors(messages) == []
+    # The superseded fetch is reported with the quiet line, not an error.
+    assert any("Discarding superseded" in text for _, text in messages), messages
 
 
 @pytest.mark.browser
@@ -1309,424 +1151,72 @@ def test_parametric_tube_color_reset_survives_lod_rebuild(viewer_client, viewer_
     assert _console_errors(messages) == []
 
 
-@pytest.mark.browser
-def test_parametric_tube_color_reset_discards_in_flight_fetch(
-    viewer_client, viewer_page
-):
-    """A colour fetch still in flight when the reset arrives must not repaint
-    the tube afterwards. The blob fetch is delayed in the page so the reset
-    is guaranteed to land first."""
-    from conftest import settle
+_STALE_RINGS = """(id) => {
+    const obj = window.threejsViewer._objects.get(id);
+    const col = obj.geometry.getAttribute('color');
+    const nCs = obj.userData.tubeNCs;
+    const nSpine = obj.userData.tubeNumSpinePoints;
+    const md = obj.userData.tubeMorphData;
+    const stale = (arr, stride) => {
+        const out = [];
+        for (let i = 0; i < nSpine; i++) {
+            const r = arr[i * stride], b = arr[i * stride + 2];
+            if (r > 0.1 || b < 0.9) out.push({ring: i, r, b});
+        }
+        return out;
+    };
+    let saved = null;
+    if (md && md.savedRingIndex != null && md.savedRingColors) {
+        saved = {r: md.savedRingColors[0], b: md.savedRingColors[2]};
+    }
+    return {
+        vertex: stale(col.array, nCs * 3),
+        ring: md && md.ringColors ? stale(md.ringColors, 3) : [],
+        saved,
+    };
+}"""
 
-    messages = []
-    viewer_page.on("console", lambda m: messages.append((m.type, m.text)))
-    n = 8
-    spine = _straight_spine(n=n, length=1.0)
-    viewer_client.add_parametric_tube(
-        "inflight",
-        spine=spine,
-        widths=np.full(n, 0.2, dtype=np.float32),
-        heights=np.full(n, 0.1, dtype=np.float32),
-        colors=np.full(n, 0xFF0000, dtype=np.uint32),
-    )
-    settle(viewer_client)
-    # Hold every blob fetch for 600 ms before issuing it.
-    viewer_page.evaluate(
-        """() => {
-            const orig = window.fetch.bind(window);
-            window.__origFetch = orig;
-            window.fetch = (url, opts) => new Promise((resolve, reject) => {
-                setTimeout(() => orig(url, opts).then(resolve, reject), 600);
-            });
-        }"""
-    )
-    try:
-        viewer_client.update_parametric_tube_colors(
-            "inflight", np.full(n, 0x0000FF, dtype=np.uint32)
-        )
-        viewer_client.update_parametric_tube_colors(
-            "inflight", None, base_color=0x010203
-        )
-        # settle waits for the delayed fetch to drain either way.
-        settle(viewer_client)
-        state = viewer_page.evaluate(_TUBE_COLOR_STATE, "inflight")
-    finally:
-        viewer_page.evaluate("() => { window.fetch = window.__origFetch; }")
-    assert state["hasColorAttr"] is False
-    assert state["vertexColors"] is False
-    assert state["colorHex"] == 0x010203
-    assert state["tubeHasColors"] is False
-    assert _console_errors(messages) == []
-    # The superseded fetch is reported with the quiet line, not an error.
-    assert any("Discarding superseded" in text for _, text in messages), messages
+
+def _assert_all_blue(page, obj_id):
+    stale = page.evaluate(_STALE_RINGS, obj_id)
+    assert not stale["vertex"], f"vertex buffer has stale ring colours: {stale}"
+    assert not stale["ring"], f"md.ringColors has stale entries: {stale}"
+    if stale["saved"]:
+        assert stale["saved"]["r"] < 0.1 and stale["saved"]["b"] > 0.9, stale
 
 
 @pytest.mark.browser
 def test_parametric_tube_color_swap_during_draw_range(viewer_client, viewer_page):
-    """Swapping colors while draw_range animation is playing must update ALL
-    visible rings — not just the rings outside the frontier morph zone.
-
-    This reproduces the bug from example 18 where update_parametric_tube_colors
-    mid-animation leaves some rings with stale colors.
-    """
+    """Swapping colours while the frontier is morphed updates ALL rings, not
+    just those outside the morph zone (example 18), and advancing the draw
+    range afterwards lerps the frontier with the new colours, not stale saved
+    ones."""
     n = 20
-    spine = _straight_spine(n=n, length=4.0)
-    widths = np.full(n, 0.3, dtype=np.float32)
-    heights = np.full(n, 0.2, dtype=np.float32)
-    initial_colors = np.full(n, 0xFF0000, dtype=np.uint32)  # all red
-
     viewer_client.add_parametric_tube(
         "tube_anim",
-        spine=spine,
-        widths=widths,
-        heights=heights,
-        colors=initial_colors,
+        spine=_straight_spine(n=n, length=4.0),
+        widths=np.full(n, 0.3, dtype=np.float32),
+        heights=np.full(n, 0.2, dtype=np.float32),
+        colors=np.full(n, 0xFF0000, dtype=np.uint32),
     )
-    _wait_for_object(viewer_page, "tube_anim")
-
-    # Set draw_range to 0.5 to trigger frontier morphing (like animation mid-play)
     viewer_client.set_draw_range("tube_anim", 0.5)
-    time.sleep(0.15)
-
-    # Verify frontier is morphed (savedRingIndex should be set)
-    morph_state = viewer_page.evaluate(
-        """(id) => {
-            const obj = window.threejsViewer._objects.get(id);
-            const md = obj.userData.tubeMorphData;
-            return {
-                savedRingIndex: md ? md.savedRingIndex : null,
-                hasRingColors: md ? !!md.ringColors : false,
-                hasSavedRingColors: md ? !!md.savedRingColors : false,
-            };
-        }""",
+    settle(viewer_client)
+    assert viewer_page.evaluate(
+        "(id) => window.threejsViewer._objects.get(id).userData.tubeMorphData"
+        ".savedRingIndex != null",
         "tube_anim",
+    ), "frontier ring should be morphed at draw_range=0.5"
+
+    viewer_client.update_parametric_tube_colors(
+        "tube_anim", np.full(n, 0x0000FF, dtype=np.uint32)
     )
-    assert morph_state["savedRingIndex"] is not None, (
-        "Frontier ring should be morphed at draw_range=0.5"
-    )
+    settle(viewer_client)
+    _assert_all_blue(viewer_page, "tube_anim")
 
-    # Now swap colors to blue (while frontier is morphed)
-    new_colors = np.full(n, 0x0000FF, dtype=np.uint32)  # all blue
-    viewer_client.update_parametric_tube_colors("tube_anim", new_colors)
-    time.sleep(0.5)
-
-    # Sample colors at multiple rings — ALL should be blue now
-    color_check = viewer_page.evaluate(
-        """(id) => {
-            const obj = window.threejsViewer._objects.get(id);
-            const col = obj.geometry.getAttribute('color');
-            const nCs = obj.userData.tubeNCs;
-            const nSpine = obj.userData.tubeNumSpinePoints;
-            const results = [];
-            // Sample first vertex of each ring
-            for (let ring = 0; ring < nSpine; ring++) {
-                const base = ring * nCs * 3;
-                results.push({
-                    ring: ring,
-                    r: col.array[base],
-                    g: col.array[base + 1],
-                    b: col.array[base + 2],
-                });
-            }
-            // Also check md.ringColors
-            const md = obj.userData.tubeMorphData;
-            const mdColors = [];
-            if (md && md.ringColors) {
-                for (let i = 0; i < nSpine; i++) {
-                    mdColors.push({
-                        ring: i,
-                        r: md.ringColors[i * 3],
-                        g: md.ringColors[i * 3 + 1],
-                        b: md.ringColors[i * 3 + 2],
-                    });
-                }
-            }
-            return { vertexColors: results, ringColors: mdColors };
-        }""",
-        "tube_anim",
-    )
-
-    # Check that ALL rings in the vertex buffer are blue (b≈1, r≈0)
-    stale_rings = []
-    for entry in color_check["vertexColors"]:
-        if entry["r"] > 0.1 or entry["b"] < 0.9:
-            stale_rings.append(entry)
-    assert not stale_rings, (
-        f"Rings still have stale (non-blue) colors after swap: {stale_rings}"
-    )
-
-    # Check that md.ringColors is also fully updated
-    stale_md = []
-    for entry in color_check["ringColors"]:
-        if entry["r"] > 0.1 or entry["b"] < 0.9:
-            stale_md.append(entry)
-    assert not stale_md, f"md.ringColors still has stale colors: {stale_md}"
-
-
-@pytest.mark.browser
-def test_parametric_tube_color_swap_then_advance_draw_range(viewer_client, viewer_page):
-    """After a color swap during draw_range animation, advancing draw_range
-    further must use the NEW colors for frontier lerp, not stale saved colors."""
-    n = 20
-    spine = _straight_spine(n=n, length=4.0)
-    widths = np.full(n, 0.3, dtype=np.float32)
-    heights = np.full(n, 0.2, dtype=np.float32)
-    initial_colors = np.full(n, 0xFF0000, dtype=np.uint32)  # all red
-
-    viewer_client.add_parametric_tube(
-        "tube_advance",
-        spine=spine,
-        widths=widths,
-        heights=heights,
-        colors=initial_colors,
-    )
-    _wait_for_object(viewer_page, "tube_advance")
-
-    # Set draw_range to 0.3 to trigger frontier morphing
-    viewer_client.set_draw_range("tube_advance", 0.3)
-    time.sleep(0.15)
-
-    # Swap to blue
-    new_colors = np.full(n, 0x0000FF, dtype=np.uint32)
-    viewer_client.update_parametric_tube_colors("tube_advance", new_colors)
-    time.sleep(0.3)
-
-    # Now advance draw_range to 0.7 — this triggers more morphing
-    viewer_client.set_draw_range("tube_advance", 0.7)
-    time.sleep(0.15)
-
-    # Then set to 1.0 to show all rings
-    viewer_client.set_draw_range("tube_advance", 1.0)
-    time.sleep(0.15)
-
-    # ALL rings should be blue
-    color_check = viewer_page.evaluate(
-        """(id) => {
-            const obj = window.threejsViewer._objects.get(id);
-            const col = obj.geometry.getAttribute('color');
-            const nCs = obj.userData.tubeNCs;
-            const nSpine = obj.userData.tubeNumSpinePoints;
-            const stale = [];
-            for (let ring = 0; ring < nSpine; ring++) {
-                const base = ring * nCs * 3;
-                const r = col.array[base];
-                const b = col.array[base + 2];
-                if (r > 0.1 || b < 0.9) {
-                    stale.push({ ring, r, g: col.array[base + 1], b });
-                }
-            }
-            return stale;
-        }""",
-        "tube_advance",
-    )
-    assert not color_check, (
-        f"Rings have stale colors after swap + draw_range advance: {color_check}"
-    )
-
-
-@pytest.mark.browser
-def test_parametric_tube_color_swap_during_looping_animation(
-    viewer_client, viewer_page
-):
-    """Reproduces example 18: color swap while a looping draw_range animation
-    is actively playing.  After the swap, ALL rings must show the new color —
-    checked by pausing the animation and sampling the buffer."""
-    n = 20
-    spine = _straight_spine(n=n, length=4.0)
-    widths = np.full(n, 0.3, dtype=np.float32)
-    heights = np.full(n, 0.2, dtype=np.float32)
-    initial_colors = np.full(n, 0xFF0000, dtype=np.uint32)  # all red
-
-    viewer_client.add_parametric_tube(
-        "tube_loop",
-        spine=spine,
-        widths=widths,
-        heights=heights,
-        colors=initial_colors,
-    )
-    _wait_for_object(viewer_page, "tube_loop")
-
-    # Build a looping draw_range animation (like example 18)
-    n_frames = 60
-    frame_times = np.linspace(0, 3.0, n_frames, dtype=np.float32)
-    draw_fracs = np.linspace(0.0, 1.0, n_frames, dtype=np.float32)
-
-    anim = Animation(loop=True)
-    anim.set_frame_times(frame_times)
-    anim.set_draw_range_data(["tube_loop"], draw_fracs.reshape(n_frames, 1))
-    viewer_client.load_animation(anim)
-
-    # Let the animation play for a bit so frontier morphing is actively happening
-    time.sleep(1.0)
-
-    # Swap colors to blue while animation is playing
-    new_colors = np.full(n, 0x0000FF, dtype=np.uint32)
-    viewer_client.update_parametric_tube_colors("tube_loop", new_colors)
-
-    # Wait for the color update to be processed
-    time.sleep(0.5)
-
-    # Pause animation and set draw_range to 1.0 so all rings are visible
-    viewer_page.evaluate(
-        """() => {
-            const v = window.threejsViewer;
-            // Stop animation playback
-            v._animationPlaying = false;
-        }"""
-    )
-    viewer_client.set_draw_range("tube_loop", 1.0)
-    time.sleep(0.2)
-
-    # Check ALL ring vertex colors — should all be blue
-    color_check = viewer_page.evaluate(
-        """(id) => {
-            const obj = window.threejsViewer._objects.get(id);
-            const col = obj.geometry.getAttribute('color');
-            const nCs = obj.userData.tubeNCs;
-            const nSpine = obj.userData.tubeNumSpinePoints;
-            const md = obj.userData.tubeMorphData;
-            const stale = [];
-            for (let ring = 0; ring < nSpine; ring++) {
-                const base = ring * nCs * 3;
-                const r = col.array[base];
-                const g = col.array[base + 1];
-                const b = col.array[base + 2];
-                if (r > 0.1 || b < 0.9) {
-                    stale.push({ ring, r, g, b });
-                }
-            }
-            // Also check md.ringColors
-            const mdStale = [];
-            if (md && md.ringColors) {
-                for (let i = 0; i < nSpine; i++) {
-                    const r = md.ringColors[i * 3];
-                    const b = md.ringColors[i * 3 + 2];
-                    if (r > 0.1 || b < 0.9) {
-                        mdStale.push({ ring: i, r, g: md.ringColors[i * 3 + 1], b });
-                    }
-                }
-            }
-            // Check savedRingColors if frontier is morphed
-            let savedInfo = null;
-            if (md && md.savedRingIndex != null && md.savedRingColors) {
-                savedInfo = {
-                    savedRingIndex: md.savedRingIndex,
-                    r: md.savedRingColors[0],
-                    g: md.savedRingColors[1],
-                    b: md.savedRingColors[2],
-                };
-            }
-            return { staleVertexRings: stale, staleMdRings: mdStale, savedInfo };
-        }""",
-        "tube_loop",
-    )
-    assert not color_check["staleVertexRings"], (
-        f"Vertex buffer has stale ring colors: {color_check['staleVertexRings']}"
-    )
-    assert not color_check["staleMdRings"], (
-        f"md.ringColors has stale entries: {color_check['staleMdRings']}"
-    )
-    if color_check["savedInfo"]:
-        si = color_check["savedInfo"]
-        assert si["r"] < 0.1 and si["b"] > 0.9, f"savedRingColors has stale color: {si}"
-
-
-@pytest.mark.browser
-def test_parametric_tube_color_update_clears_pending_update_ranges(
-    viewer_client, viewer_page
-):
-    from conftest import frames
-
-    """Race condition: morphFrontierRing adds addUpdateRange on the color attr.
-    If update_parametric_tube_colors runs before the renderer consumes those
-    ranges, Three.js only uploads the partial ranges instead of the full buffer.
-
-    The fix: the color update sets _colorFullUploadNeeded, the tube adds no
-    color update ranges while that flag is set, and the flag is cleared from
-    the mesh's onBeforeRender once the full upload has happened.
-
-    This test simulates the frame sequence:
-    1. morphFrontierRing adds partial color ranges (via set_draw_range)
-    2. Color update writes full buffer, sets flag
-    3. Next set_draw_range runs; morphFrontierRing must add no ranges
-    4. A render clears the flag
-    """
-    n = 20
-    spine = _straight_spine(n=n, length=4.0)
-    widths = np.full(n, 0.3, dtype=np.float32)
-    heights = np.full(n, 0.2, dtype=np.float32)
-    initial_colors = np.full(n, 0xFF0000, dtype=np.uint32)
-
-    viewer_client.add_parametric_tube(
-        "tube_race",
-        spine=spine,
-        widths=widths,
-        heights=heights,
-        colors=initial_colors,
-    )
-    _wait_for_object(viewer_page, "tube_race")
-
-    result = viewer_page.evaluate(
-        """(id) => {
-            const v = window.threejsViewer;
-            const obj = v._objects.get(id);
-            const ud = obj.userData;
-            const nCs = ud.tubeNCs;
-            const nSpine = ud.tubeNumSpinePoints;
-            const colAttr = obj.geometry.getAttribute('color');
-            const md = ud.tubeMorphData;
-
-            // Phase 1: morphFrontierRing adds partial color ranges
-            v._setDrawRange(id, 0.5);
-            const rangesFromMorph = colAttr.updateRanges.length;
-
-            // Phase 2: Simulate color update (clears ranges, writes full buffer, sets flag)
-            const out = colAttr.array;
-            for (let i = 0; i < nSpine * nCs; i++) {
-                out[i * 3] = 0; out[i * 3 + 1] = 0; out[i * 3 + 2] = 1;
-            }
-            colAttr.clearUpdateRanges();
-            colAttr.needsUpdate = true;
-            ud._colorFullUploadNeeded = true;
-            if (md && md.ringColors) {
-                for (let i = 0; i < nSpine; i++) {
-                    md.ringColors[i * 3] = 0;
-                    md.ringColors[i * 3 + 1] = 0;
-                    md.ringColors[i * 3 + 2] = 1;
-                }
-            }
-
-            // Phase 3: Next draw_range update. morphFrontierRing runs again
-            // but must not add ranges while the full upload is pending.
-            v._setDrawRange(id, 0.6);
-
-            return {
-                rangesFromMorph,
-                rangesAfterFix: colAttr.updateRanges.length,
-                flagStillPending: !!ud._colorFullUploadNeeded,
-            };
-        }""",
-        "tube_race",
-    )
-
-    # Phase 1 should have added color ranges from morphFrontierRing
-    assert result["rangesFromMorph"] > 0, (
-        "morphFrontierRing should add color update ranges"
-    )
-    # Phase 3 must leave the attribute without ranges, so the next upload is full
-    assert result["rangesAfterFix"] == 0, (
-        f"Expected 0 pending color ranges after fix, got {result['rangesAfterFix']}"
-    )
-    assert result["flagStillPending"], (
-        "_colorFullUploadNeeded must stay set until the renderer has uploaded"
-    )
-
-    # Phase 4: a render performs the full upload and clears the flag
-    frames(viewer_page, 2)
-    assert not viewer_page.evaluate(
-        "(id) => !!window.threejsViewer._objects.get(id).userData._colorFullUploadNeeded",
-        "tube_race",
-    ), "_colorFullUploadNeeded was not cleared by a render"
+    viewer_client.set_draw_range("tube_anim", 0.7)
+    viewer_client.set_draw_range("tube_anim", 1.0)
+    settle(viewer_client)
+    _assert_all_blue(viewer_page, "tube_anim")
 
 
 @pytest.mark.browser
@@ -1738,7 +1228,8 @@ def test_parametric_tube_color_update_survives_two_draw_range_writes_per_frame(
     embedder's own `_setDrawRange` from `onAnimationTime`). The second write
     used to re-add partial colour ranges after the first had consumed the
     full-upload flag, so the renderer uploaded only those ranges and the
-    already-drawn part kept its old GPU colours."""
+    already-drawn part kept its old GPU colours. Once paused and fully drawn,
+    every ring shows the new colour (example 18)."""
     from conftest import frames, settle
 
     n = 20
@@ -1816,6 +1307,12 @@ def test_parametric_tube_color_update_survives_two_draw_range_writes_per_frame(
         "tube_264",
     ), "_colorFullUploadNeeded was not cleared by a render"
 
+    # Swapped mid-loop, every ring shows the new colour once fully drawn.
+    viewer_page.evaluate("() => window.threejsViewer.setAnimationPlaying(false)")
+    viewer_client.set_draw_range("tube_264", 1.0)
+    settle(viewer_client)
+    _assert_all_blue(viewer_page, "tube_264")
+
 
 # 100-spine-point bead extracted from the downstream dump tube_8f5bba97.
 # Triggers the strand_collapse cross-link and wide-bead-corner bugs that
@@ -1873,9 +1370,7 @@ def _decode_repro_bead(scale=100.0):
 
 
 @pytest.mark.browser
-def test_parametric_tube_strand_collapse_repro_renders_clean(
-    viewer_client, viewer_page
-):
+def test_parametric_tube_strand_collapse(viewer_client, viewer_page):
     """Regression for the strand_collapse cross-link / wide-bead-corner bugs.
 
     The 100-pt bead previously rendered as a flat triangulated diamond fan /
@@ -1982,6 +1477,62 @@ def test_parametric_tube_strand_collapse_repro_renders_clean(
         f"bbox depth drifted: baseline={base['d']:.3f}, collapsed={coll['d']:.3f}"
     )
 
+    # Toggling strand_collapse off then on swaps between the two buffers the
+    # viewer keeps in userData and restores the collapsed one exactly.
+    def positions():
+        return np.asarray(
+            viewer_page.evaluate(
+                """(id) => Array.from(window.threejsViewer._objects.get(id)
+                    .geometry.getAttribute('position').array)""",
+                "repro_collapsed",
+            ),
+            dtype=np.float32,
+        )
+
+    collapsed = positions()
+    viewer_client.set_strand_collapse_enabled("repro_collapsed", False)
+    settle(viewer_client)
+    assert not np.allclose(collapsed, positions()), (
+        "toggle off did not change the rendered position buffer"
+    )
+    viewer_client.set_strand_collapse_enabled("repro_collapsed", True)
+    settle(viewer_client)
+    np.testing.assert_allclose(collapsed, positions())
+
+    # Cross-toolpath coincidence: with max_snap_factor=1.0 the snap target can
+    # sit far from the rings, and no ring may move more than max(W, H).
+    spine, widths, heights = _u_shaped_cross_toolpath()
+    W = float(widths[0])
+    viewer_client.add_parametric_tube(
+        "u_guard",
+        spine=spine,
+        widths=widths,
+        heights=heights,
+        anchor="top",
+        lod=False,
+        strand_collapse={"max_snap_factor": 1.0},
+    )
+    _wait_for_object(viewer_page, "u_guard")
+    _wait_for_collapse(viewer_page, "u_guard")
+    max_move = viewer_page.evaluate(
+        """(id) => {
+            const obj = window.threejsViewer._objects.get(id);
+            const pos = obj.geometry.getAttribute('position').array;
+            const u = obj.userData.uncollapsedPositions;
+            let maxMove = 0;
+            for (let i = 0; i < pos.length; i += 3) {
+                const d = Math.hypot(pos[i] - u[i], pos[i + 1] - u[i + 1], pos[i + 2] - u[i + 2]);
+                if (d > maxMove) maxMove = d;
+            }
+            return maxMove;
+        }""",
+        "u_guard",
+    )
+    assert max_move <= W + 1e-3, (
+        f"strand_collapse moved a ring by {max_move:.3f} mm, more than "
+        f"max_snap_factor * max(W, H) = {W:.3f} mm"
+    )
+
 
 def _u_shaped_cross_toolpath(separation_factor=0.3, W=10.0, leg_n=20):
     """Two parallel legs separated by ``separation_factor * W`` in Y.
@@ -2004,102 +1555,6 @@ def _u_shaped_cross_toolpath(separation_factor=0.3, W=10.0, leg_n=20):
     return spine, widths, heights
 
 
-@pytest.mark.browser
-def test_parametric_tube_strand_collapse_snap_distance_guarded(
-    viewer_client, viewer_page
-):
-    """Cross-toolpath coincidence — snap target sits far from rings.
-
-    With ``max_snap_factor=1.0`` no ring should move more than ``max(W, H)``
-    from its mitered baseline. Without the guard, this same input produced
-    displacements > 2·W on real downstream dumps.
-    """
-    spine, widths, heights = _u_shaped_cross_toolpath()
-    W = float(widths[0])
-
-    viewer_client.add_parametric_tube(
-        "u_guard",
-        spine=spine,
-        widths=widths,
-        heights=heights,
-        anchor="top",
-        lod=False,
-        strand_collapse={"max_snap_factor": 1.0},
-    )
-    _wait_for_object(viewer_page, "u_guard")
-    _wait_for_collapse(viewer_page, "u_guard")
-
-    max_move = viewer_page.evaluate(
-        """(id) => {
-            const obj = window.threejsViewer._objects.get(id);
-            const pos = obj.geometry.getAttribute('position').array;
-            const u = obj.userData.uncollapsedPositions;
-            let maxMove = 0;
-            for (let i = 0; i < pos.length; i += 3) {
-                const dx = pos[i] - u[i];
-                const dy = pos[i + 1] - u[i + 1];
-                const dz = pos[i + 2] - u[i + 2];
-                const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-                if (d > maxMove) maxMove = d;
-            }
-            return maxMove;
-        }""",
-        "u_guard",
-    )
-    assert max_move <= W + 1e-3, (
-        f"strand_collapse moved a ring by {max_move:.3f} mm — exceeds "
-        f"max_snap_factor * max(W, H) = {W:.3f} mm"
-    )
-
-
-@pytest.mark.browser
-def test_parametric_tube_set_strand_collapse_enabled_round_trips(
-    viewer_client, viewer_page
-):
-    """Toggling strand_collapse off then back on restores the collapsed buffer.
-
-    The viewer keeps both buffers alive in userData; toggling is an O(N)
-    copy from the right buffer into the geometry's position attribute.
-    """
-    spine, widths, heights = _decode_repro_bead()
-    tube_id = "toggle_tube"
-
-    viewer_client.add_parametric_tube(
-        tube_id,
-        spine=spine,
-        widths=widths,
-        heights=heights,
-        anchor="top",
-        lod=False,
-        strand_collapse=True,
-    )
-    _wait_for_object(viewer_page, tube_id)
-    _wait_for_collapse(viewer_page, tube_id)
-
-    def positions():
-        return viewer_page.evaluate(
-            """(id) => Array.from(
-                window.threejsViewer._objects.get(id)
-                    .geometry.getAttribute('position').array
-            )""",
-            tube_id,
-        )
-
-    collapsed = np.asarray(positions(), dtype=np.float32)
-
-    viewer_client.set_strand_collapse_enabled(tube_id, False)
-    time.sleep(0.2)
-    uncollapsed = np.asarray(positions(), dtype=np.float32)
-    assert not np.allclose(collapsed, uncollapsed), (
-        "toggle off did not change the rendered position buffer"
-    )
-
-    viewer_client.set_strand_collapse_enabled(tube_id, True)
-    time.sleep(0.2)
-    re_collapsed = np.asarray(positions(), dtype=np.float32)
-    np.testing.assert_allclose(collapsed, re_collapsed)
-
-
 # --- Corner / reversal rendering regressions (directional miter, frame
 # freeze, miter limit, deposition bias) ---
 
@@ -2113,11 +1568,11 @@ def _elbow_spine(step=0.5, leg=2.0):
 
 
 @pytest.mark.browser
-def test_parametric_tube_vertical_elbow_no_lateral_flare(viewer_client, viewer_page):
+def test_parametric_tube_vertical_elbow(viewer_client, viewer_page):
     """A turn in the vertical plane miters along V (the turn plane), not U:
     the bead must not flare sideways at a layer-change elbow. The old
     u-axis-only miter inflated the corner ring's lateral extent by
-    1/cos(45 deg) ~ 1.41x."""
+    1/cos(45 deg) ~ 1.41x. Dense riser samples keep frozen frames."""
     spine = _elbow_spine()
     n = len(spine)
     w, h = 0.4, 0.2
@@ -2148,12 +1603,9 @@ def test_parametric_tube_vertical_elbow_no_lateral_flare(viewer_client, viewer_p
     # fp slack). Old behavior: 0.5 * w * 1.414 = 0.283.
     assert info["maxAbsY"] < 0.5 * w * 1.02, info
 
-
-@pytest.mark.browser
-def test_parametric_tube_dense_riser_frames_frozen(viewer_client, viewer_page):
-    """Interior riser samples (vertical tangent, |T.up| > 0.99) must inherit a
-    neighboring out-of-cone frame instead of the fallback-axis seed. The old
-    seed flip planted V ~90-135 deg away from the neighbors (crumple knots)."""
+    # Interior riser samples (vertical tangent, |T.up| > 0.99) must inherit a
+    # neighbouring out-of-cone frame instead of the fallback-axis seed. The old
+    # seed flip planted V ~90-135 deg away from the neighbours (crumple knots).
     spine = _elbow_spine(step=0.1)
     n = len(spine)
     viewer_client.add_parametric_tube(
@@ -2272,98 +1724,52 @@ def test_parametric_tube_miter_limit_bevels_sharp_corners(
 def test_parametric_tube_retrace_nests_by_deposition_bias(viewer_client, viewer_page):
     """An exact retrace A->B->A renders the return leg strictly nested outside
     the forward leg (later-deposited wins) instead of two coincident,
-    tie-breaking surfaces."""
+    tie-breaking surfaces. With anchor="top" it nests on the top face too: the
+    bias used to scale the section about the spine point, which sits on the
+    top face, so both legs kept their top facet at v=0 and still z-fought."""
     n_half = 21
     fwd = np.linspace(0.0, 4.0, n_half, dtype=np.float32)
     xs = np.concatenate([fwd, fwd[-2::-1]])
     spine = np.column_stack([xs, np.zeros_like(xs), np.zeros_like(xs)])
     n = len(spine)
-    viewer_client.add_parametric_tube(
-        "retrace",
-        spine=spine,
-        widths=np.full(n, 0.8, dtype=np.float32),
-        heights=np.full(n, 0.3, dtype=np.float32),
-    )
-    _wait_for_object(viewer_page, "retrace")
     i_fwd = 10  # x = 2.0 forward
     i_ret = n - 1 - i_fwd  # same x on the return leg
-    d = viewer_page.evaluate(
-        """([id, iF, iR]) => {
-            const obj = window.threejsViewer._objects.get(id);
-            const pos = obj.geometry.getAttribute('position').array;
-            const nCs = obj.userData.tubeNCs;
-            const ext = (i) => {
-                let zTop = -Infinity, yMax = -Infinity;
-                for (let j = 0; j < nCs; j++) {
-                    const k = (i * nCs + j) * 3;
-                    if (pos[k + 2] > zTop) zTop = pos[k + 2];
-                    if (Math.abs(pos[k + 1]) > yMax) yMax = Math.abs(pos[k + 1]);
-                }
-                return { zTop, yMax };
-            };
-            return { f: ext(iF), r: ext(iR) };
-        }""",
-        ["retrace", i_fwd, i_ret],
-    )
-    dz = d["r"]["zTop"] - d["f"]["zTop"]
-    dy = d["r"]["yMax"] - d["f"]["yMax"]
-    assert dz > 1e-6, f"return top not above forward top: dz={dz}"
-    assert dy > 1e-6, f"return side not outside forward side: dy={dy}"
-    # and the bias stays sub-visual (< 0.1% of the bead size)
-    assert dz < 0.3 * 1e-3 and dy < 0.8 * 1e-3, (dz, dy)
-
-
-@pytest.mark.browser
-def test_parametric_tube_retrace_anchor_top_nests_on_all_faces(
-    viewer_client, viewer_page
-):
-    """anchor="top" retrace must nest on the TOP face too. The bias used to
-    scale the section about the spine point — which sits ON the top face for
-    anchor="top", so both legs kept their top facet at exactly v=0 and the
-    face seen from above still z-fought. The anchor offset is now captured
-    from the unbiased heights (scale about the anchored section centre)."""
-    n_half = 21
-    fwd = np.linspace(0.0, 4.0, n_half, dtype=np.float32)
-    xs = np.concatenate([fwd, fwd[-2::-1]])
-    spine = np.column_stack([xs, np.zeros_like(xs), np.zeros_like(xs)])
-    n = len(spine)
-    viewer_client.add_parametric_tube(
-        "retrace_top",
-        spine=spine,
-        widths=np.full(n, 0.8, dtype=np.float32),
-        heights=np.full(n, 0.3, dtype=np.float32),
-        anchor="top",
-    )
-    _wait_for_object(viewer_page, "retrace_top")
-    i_fwd = 10
-    i_ret = n - 1 - i_fwd  # same x on the return leg
-    d = viewer_page.evaluate(
-        """([id, iF, iR]) => {
-            const obj = window.threejsViewer._objects.get(id);
-            const pos = obj.geometry.getAttribute('position').array;
-            const nCs = obj.userData.tubeNCs;
-            const ext = (i) => {
-                let zTop = -Infinity, zBot = Infinity, yMax = -Infinity;
-                for (let j = 0; j < nCs; j++) {
-                    const k = (i * nCs + j) * 3;
-                    if (pos[k + 2] > zTop) zTop = pos[k + 2];
-                    if (pos[k + 2] < zBot) zBot = pos[k + 2];
-                    if (Math.abs(pos[k + 1]) > yMax) yMax = Math.abs(pos[k + 1]);
-                }
-                return { zTop, zBot, yMax };
-            };
-            return { f: ext(iF), r: ext(iR) };
-        }""",
-        ["retrace_top", i_fwd, i_ret],
-    )
-    dz_top = d["r"]["zTop"] - d["f"]["zTop"]
-    dz_bot = d["f"]["zBot"] - d["r"]["zBot"]
-    dy = d["r"]["yMax"] - d["f"]["yMax"]
-    assert dz_top > 1e-6, f"anchored top face did not separate: dz={dz_top}"
-    assert dz_bot > 1e-6, f"return bottom not below forward bottom: dz={dz_bot}"
-    assert dy > 1e-6, f"return side not outside forward side: dy={dy}"
-    # sub-visual: the whole bias is <= 0.1% of the bead size
-    assert dz_top < 0.3 * 1e-3 and dz_bot < 0.5 * 1e-3 and dy < 0.8 * 1e-3, d
+    ext = """([id, iF, iR]) => {
+        const obj = window.threejsViewer._objects.get(id);
+        const pos = obj.geometry.getAttribute('position').array;
+        const nCs = obj.userData.tubeNCs;
+        const ext = (i) => {
+            let zTop = -Infinity, zBot = Infinity, yMax = -Infinity;
+            for (let j = 0; j < nCs; j++) {
+                const k = (i * nCs + j) * 3;
+                if (pos[k + 2] > zTop) zTop = pos[k + 2];
+                if (pos[k + 2] < zBot) zBot = pos[k + 2];
+                if (Math.abs(pos[k + 1]) > yMax) yMax = Math.abs(pos[k + 1]);
+            }
+            return { zTop, zBot, yMax };
+        };
+        return { f: ext(iF), r: ext(iR) };
+    }"""
+    for anchor in ("center", "top"):
+        name = f"retrace_{anchor}"
+        viewer_client.add_parametric_tube(
+            name,
+            spine=spine,
+            widths=np.full(n, 0.8, dtype=np.float32),
+            heights=np.full(n, 0.3, dtype=np.float32),
+            anchor=anchor,
+        )
+        _wait_for_object(viewer_page, name)
+        d = viewer_page.evaluate(ext, [name, i_fwd, i_ret])
+        dz_top = d["r"]["zTop"] - d["f"]["zTop"]
+        dz_bot = d["f"]["zBot"] - d["r"]["zBot"]
+        dy = d["r"]["yMax"] - d["f"]["yMax"]
+        assert dz_top > 1e-6, (anchor, "return top not above forward top", d)
+        assert dy > 1e-6, (anchor, "return side not outside forward side", d)
+        # and the bias stays sub-visual (< 0.1% of the bead size)
+        assert dz_top < 0.3 * 1e-3 and dy < 0.8 * 1e-3, (anchor, d)
+        if anchor == "top":
+            assert 1e-6 < dz_bot < 0.5 * 1e-3, d
 
 
 @pytest.mark.browser
@@ -2494,99 +1900,55 @@ def _helix_tube_args(n):
 def test_parametric_tube_chunks_when_over_draw_cap(viewer_client, viewer_page):
     """A tube whose index count exceeds the per-draw WebGL cap is split into
     geometry groups + a material array so it renders in multiple draw calls
-    instead of silently truncating (#113). Uses a lowered cap test seam so we
-    don't have to build a genuinely 24M-index tube."""
+    instead of silently truncating (#113); a draw range spans the chunks, and
+    a tube under the cap keeps one material and no groups. Uses a lowered cap
+    test seam so we don't have to build a genuinely 24M-index tube."""
     # 5000-index cap: a 400-pt tube (399 ring-pairs * 36 = 14364 idx + caps)
     # exceeds it and must chunk into 3 groups.
     viewer_page.evaluate("() => { window.__tubeDrawCapOverride = 5000; }")
     spine, widths, heights = _helix_tube_args(400)
     viewer_client.add_parametric_tube("big", spine, widths, heights, lod=False)
     _wait_for_object(viewer_page, "big")
-
-    info = viewer_page.evaluate(
-        """(id) => {
-            const obj = window.threejsViewer._objects.get(id);
-            const geo = obj.geometry;
-            const groups = geo.groups.map(g => ({ start: g.start, count: g.count }));
-            return {
-                total: geo.getIndex().count,
-                cap: 5000,
-                isArray: Array.isArray(obj.material),
-                matLen: Array.isArray(obj.material) ? obj.material.length : 1,
-                groups,
-            };
-        }""",
-        "big",
-    )
-
-    assert info["total"] > info["cap"], "tube should exceed the lowered cap"
+    probe = """(id) => {
+        const obj = window.threejsViewer._objects.get(id);
+        const geo = obj.geometry;
+        return {
+            total: geo.getIndex().count,
+            isArray: Array.isArray(obj.material),
+            groups: geo.groups.map(g => ({ start: g.start, count: g.count })),
+            drawStart: geo.drawRange.start,
+            drawCount: geo.drawRange.count,
+        };
+    }"""
+    info = viewer_page.evaluate(probe, "big")
+    cap = 5000
+    assert info["total"] > cap, "tube should exceed the lowered cap"
     assert info["isArray"], "over-cap tube must use a material array for multi-draw"
     assert len(info["groups"]) > 1, "over-cap tube must be split into >1 group"
     # Groups must tile [0, total) contiguously, each <= cap and triangle-aligned.
     expected_start = 0
-    covered = 0
     for g in info["groups"]:
         assert g["start"] == expected_start, "groups must be contiguous"
-        assert g["count"] <= info["cap"], "each group must fit under the cap"
+        assert g["count"] <= cap, "each group must fit under the cap"
         assert g["count"] % 3 == 0, "each group must be whole triangles"
         expected_start += g["count"]
-        covered += g["count"]
-    assert covered == info["total"], "groups must cover the whole index buffer"
+    assert expected_start == info["total"], "groups must cover the whole index buffer"
 
-
-@pytest.mark.browser
-def test_parametric_tube_draw_range_spans_chunks(viewer_client, viewer_page):
-    """set_draw_range on a chunked tube reveals a single contiguous [0, N)
-    range that the renderer intersects with each group — the reveal spans
-    chunks with no special handling."""
-    viewer_page.evaluate("() => { window.__tubeDrawCapOverride = 5000; }")
-    spine, widths, heights = _helix_tube_args(400)
-    viewer_client.add_parametric_tube("dr", spine, widths, heights, lod=False)
-    _wait_for_object(viewer_page, "dr")
-
-    viewer_client.set_draw_range("dr", 0.5)
-    time.sleep(0.3)
-    info = viewer_page.evaluate(
-        """(id) => {
-            const obj = window.threejsViewer._objects.get(id);
-            return {
-                total: obj.geometry.getIndex().count,
-                drawStart: obj.geometry.drawRange.start,
-                drawCount: obj.geometry.drawRange.count,
-                nGroups: obj.geometry.groups.length,
-            };
-        }""",
-        "dr",
-    )
-    # Half-reveal draws a partial contiguous range that crosses group
-    # boundaries; groups stay intact (they partition the buffer positionally).
+    # A half reveal is one contiguous [0, N) range crossing group boundaries.
+    viewer_client.set_draw_range("big", 0.5)
+    settle(viewer_client)
+    info = viewer_page.evaluate(probe, "big")
     assert info["drawStart"] == 0
-    assert 0 < info["drawCount"] < info["total"], (
-        f"draw range {info['drawCount']} should be a partial reveal of {info['total']}"
-    )
-    assert info["nGroups"] > 1, "chunking must survive a draw-range update"
+    assert 0 < info["drawCount"] < info["total"], info
+    assert len(info["groups"]) > 1, "chunking must survive a draw-range update"
 
-
-@pytest.mark.browser
-def test_parametric_tube_under_cap_no_chunking(viewer_client, viewer_page):
-    """A tube under the cap keeps a single material and no geometry groups —
-    byte-identical to the pre-#113 behaviour."""
     viewer_page.evaluate("() => { window.__tubeDrawCapOverride = 0; }")  # default cap
     spine, widths, heights = _simple_tube_args()
     viewer_client.add_parametric_tube("small", spine, widths, heights, lod=False)
     _wait_for_object(viewer_page, "small")
-    info = viewer_page.evaluate(
-        """(id) => {
-            const obj = window.threejsViewer._objects.get(id);
-            return {
-                isArray: Array.isArray(obj.material),
-                nGroups: obj.geometry.groups.length,
-            };
-        }""",
-        "small",
-    )
+    info = viewer_page.evaluate(probe, "small")
     assert not info["isArray"], "under-cap tube must keep a single material"
-    assert info["nGroups"] == 0, "under-cap tube must have no geometry groups"
+    assert info["groups"] == [], "under-cap tube must have no geometry groups"
 
 
 # --- Bead texture (arc-length UVs) ---
@@ -2832,12 +2194,22 @@ def test_parametric_tube_texture_uvs_survive_lod(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_parametric_tube_texture_u_wraps_on_long_bead(viewer_client, viewer_page):
+def test_parametric_tube_texture_u_wraps_on_long_bead(
+    viewer_client, viewer_page, monkeypatch
+):
     """A float32 arc length loses texel precision on a long bead, so u is
     stored wrapped to a whole number of tiles, in two phases whose wrap points
-    never fall in the same segment; the shader samples the continuous one."""
-    from conftest import settle
+    never fall in the same segment; the shader samples the continuous one.
+    The message omits `color` (a direct handleMessage embedder), so the viewer
+    must default the textured bead to white."""
+    send = viewer_client._send
 
+    def send_without_color(msg, *a, **k):
+        if msg.get("type") == "add_parametric_tube_binary":
+            msg.pop("color", None)
+        return send(msg, *a, **k)
+
+    monkeypatch.setattr(viewer_client, "_send", send_without_color)
     # 3 km of bead in 10-unit segments, tile length 25: the period is 2048 tiles.
     n = 301
     x = np.arange(n, dtype=np.float64) * 10_000.0
@@ -2872,6 +2244,8 @@ def test_parametric_tube_texture_u_wraps_on_long_bead(viewer_client, viewer_page
         assert turns == pytest.approx(np.round(turns), abs=1e-6)
     # No segment has both phases wrapping.
     assert not ((np.abs(np.diff(a)) > 10_001) & (np.abs(np.diff(b)) > 10_001)).any()
+    info = viewer_page.evaluate(_TUBE_UV_INFO, "bead")
+    assert info["hasMap"] and info["color"] == 0xFFFFFF
 
 
 @pytest.mark.browser
@@ -2910,36 +2284,6 @@ def test_parametric_tube_texture_fetch_aborts_on_delete(viewer_client, viewer_pa
     assert not [m for m in messages if m[0] in ("error", "warning")], messages
 
 
-@pytest.mark.browser
-def test_parametric_tube_texture_color_defaults_to_white_in_viewer(
-    viewer_client, viewer_page, monkeypatch
-):
-    """A textured tube whose message omits `color` (a direct handleMessage
-    embedder) is white so the map is not tinted."""
-    from conftest import settle
-
-    send = viewer_client._send
-
-    def send_without_color(msg, *a, **k):
-        if msg.get("type") == "add_parametric_tube_binary":
-            msg.pop("color", None)
-        return send(msg, *a, **k)
-
-    monkeypatch.setattr(viewer_client, "_send", send_without_color)
-    spine = _bent_spine()
-    n = len(spine)
-    viewer_client.add_parametric_tube(
-        "bare",
-        spine,
-        np.full(n, 4.0, dtype=np.float32),
-        np.full(n, 2.0, dtype=np.float32),
-        texture=_png_bytes(),
-    )
-    settle(viewer_client)
-    info = viewer_page.evaluate(_TUBE_UV_INFO, "bare")
-    assert info["hasMap"] and info["color"] == 0xFFFFFF
-
-
 _RIBBON_CASES = {
     # Planar: the travel runs sideways from one ribbon's end to the next start.
     "planar": [
@@ -2966,16 +2310,12 @@ _RIBBON_CASES = {
 
 @pytest.mark.browser
 @pytest.mark.parametrize("joins", ["miter", "round"])
-@pytest.mark.parametrize("case", list(_RIBBON_CASES))
 def test_ribbons_across_a_break_match_each_ribbon_alone(
-    viewer_client, viewer_page, joins, case
+    viewer_client, viewer_page, joins
 ):
     """A travel break separates two ribbons completely: each one's strip rings
-    are the rings of that ribbon drawn alone."""
-    ribbons = [np.asarray(r, np.float32) * 0.001 for r in _RIBBON_CASES[case]]
-    widths = [np.full(len(r), 0.02, np.float32) for r in ribbons]
-    if case == "duplicate start":
-        widths[1][1:] = 0.014
+    are the rings of that ribbon drawn alone. With round joins this also keeps
+    the fold trim's search inside its own ribbon."""
     read = """([id, n]) => Array.from(window.threejsViewer._objects.get(id)
         .geometry.attributes.position.array.slice(0, n * 18))"""
 
@@ -2995,18 +2335,23 @@ def test_ribbons_across_a_break_match_each_ribbon_alone(
         got = viewer_page.evaluate(read, [name, len(spine)])
         return np.asarray(got).reshape(len(spine), 6, 3)
 
-    n0 = len(ribbons[0])
-    both = rings(
-        "both",
-        np.vstack(ribbons),
-        np.concatenate(widths),
-        [k == n0 for k in range(n0 + len(ribbons[1]))],
-    )
-    first = rings("first", ribbons[0], widths[0])
-    second = rings("second", ribbons[1], widths[1])
-    # The deposition bias, scaled over the whole path, accounts for microns.
-    assert np.abs(both[:n0] - first).max() < 1e-4
-    assert np.abs(both[n0:] - second).max() < 1e-4
+    for case, raw in _RIBBON_CASES.items():
+        ribbons = [np.asarray(r, np.float32) * 0.001 for r in raw]
+        widths = [np.full(len(r), 0.02, np.float32) for r in ribbons]
+        if case == "duplicate start":
+            widths[1][1:] = 0.014
+        n0 = len(ribbons[0])
+        both = rings(
+            f"{case} both",
+            np.vstack(ribbons),
+            np.concatenate(widths),
+            [k == n0 for k in range(n0 + len(ribbons[1]))],
+        )
+        first = rings(f"{case} first", ribbons[0], widths[0])
+        second = rings(f"{case} second", ribbons[1], widths[1])
+        # The deposition bias, scaled over the whole path, accounts for microns.
+        assert np.abs(both[:n0] - first).max() < 1e-4, case
+        assert np.abs(both[n0:] - second).max() < 1e-4, case
 
 
 def _drawn_volume_and_x_range(page, obj_id):
@@ -3065,7 +2410,7 @@ def test_volume_bead_ends_keep_the_path_material(viewer_client, viewer_page, joi
 
 
 @pytest.mark.browser
-def test_volume_bead_ends_reveal_grows_by_the_same_rule(viewer_client, viewer_page):
+def test_volume_reveal_grows_by_the_same_rule(viewer_client, viewer_page):
     """Once its start cap's worth is deposited, the revealed part of a bead
     has the shape of a bead that long."""
     w, n = 1.0, 21
@@ -3093,6 +2438,65 @@ def test_volume_bead_ends_reveal_grows_by_the_same_rule(viewer_client, viewer_pa
     assert _drawn_volume_and_x_range(viewer_page, "tube")["vol"] == pytest.approx(
         full["vol"], rel=1e-4
     )
+
+    # While less than a cap's worth is deposited, both ends are sized from the
+    # deposited length: the drawn prefix matches a standalone bead.
+    x = np.linspace(0.0, 10.0, 101)
+    _straight_tube(viewer_client, viewer_page, "fine", x, np.ones(101))
+    _straight_tube(viewer_client, viewer_page, "fine_alone", x[:2], np.ones(2))
+    alone = _drawn_volume_and_x_range(viewer_page, "fine_alone")
+    viewer_client.set_draw_range("fine", 0.01)
+    settle(viewer_client)
+    r = _drawn_volume_and_x_range(viewer_page, "fine")
+    assert r["vol"] == pytest.approx(alone["vol"], rel=1e-3), (r, alone)
+    assert r["lo"] == pytest.approx(alone["lo"], abs=1e-4), (r, alone)
+    assert r["hi"] == pytest.approx(alone["hi"], abs=1e-4), (r, alone)
+
+    # The revealed prefix depends only on the deposited path: changing the
+    # width of the last, undrawn point leaves the half-revealed bead as is.
+    x = np.linspace(0.0, 10.0, 11)
+    w = np.ones(11)
+    _straight_tube(viewer_client, viewer_page, "a", x, w)
+    w[-1] = 5.0
+    _straight_tube(viewer_client, viewer_page, "b", x, w)
+    ranges = []
+    for oid in ("a", "b"):
+        viewer_client.set_draw_range(oid, 0.5)
+        settle(viewer_client)
+        ranges.append(_drawn_volume_and_x_range(viewer_page, oid))
+    assert ranges[1]["hi"] == pytest.approx(ranges[0]["hi"], abs=1e-4), ranges
+    assert ranges[1]["vol"] == pytest.approx(ranges[0]["vol"], rel=1e-4), ranges
+
+    # The startup rule also holds for a bead that starts after a round travel
+    # break, whose start cap sits in the break's slot.
+    x = np.concatenate([np.linspace(0, 4, 41), np.linspace(10, 14, 41)])
+    m = x.shape[0]
+    mask = np.zeros(m, dtype=bool)
+    mask[41] = True
+    _straight_tube(
+        viewer_client,
+        viewer_page,
+        "broken",
+        x,
+        np.ones(m),
+        break_before=mask,
+        joins="round",
+    )
+    _straight_tube(viewer_client, viewer_page, "broken_alone", x[41:43], np.ones(2))
+    pairs = m - 1
+    viewer_client.set_draw_range("broken", 40.5 / pairs)  # on the travel move
+    settle(viewer_client)
+    first = _drawn_volume_and_x_range(viewer_page, "broken")
+    viewer_client.set_draw_range("broken", 42.0 / pairs)  # 0.1 into the second bead
+    settle(viewer_client)
+    both = _drawn_volume_and_x_range(viewer_page, "broken")
+    alone = _drawn_volume_and_x_range(viewer_page, "broken_alone")
+    assert both["vol"] - first["vol"] == pytest.approx(alone["vol"], rel=1e-2), (
+        first,
+        both,
+        alone,
+    )
+    assert both["hi"] == pytest.approx(alone["hi"], abs=1e-3), (both, alone)
 
 
 @pytest.mark.browser
@@ -3162,7 +2566,8 @@ def _section_area(w, h=0.2):
 @pytest.mark.browser
 def test_volume_bead_ends_keep_a_widening_beads_material(viewer_client, viewer_page):
     """A bead that widens toward its end keeps its material and still reaches
-    past its last point: the cap is sized from the strip it replaces."""
+    past its last point: the cap is sized from the strip it replaces. Explicit
+    orientations are kept at the inset ends."""
     x = np.linspace(0.0, 10.0, 11)
     w = np.ones(11)
     w[-1] = 5.0
@@ -3177,47 +2582,8 @@ def test_volume_bead_ends_keep_a_widening_beads_material(viewer_client, viewer_p
     assert r["vol"] == pytest.approx(want, rel=1e-2), r
     assert r["lo"] < 0.0, r
 
-
-@pytest.mark.browser
-def test_volume_reveal_starts_as_a_bead_of_the_deposited_length(
-    viewer_client, viewer_page
-):
-    """While less than a cap's worth is deposited, both ends are sized from
-    the deposited length: the drawn prefix matches a standalone bead."""
-    x = np.linspace(0.0, 10.0, 101)
-    _straight_tube(viewer_client, viewer_page, "tube", x, np.ones(101))
-    _straight_tube(viewer_client, viewer_page, "alone", x[:2], np.ones(2))
-    alone = _drawn_volume_and_x_range(viewer_page, "alone")
-    viewer_client.set_draw_range("tube", 0.01)
-    settle(viewer_client)
-    r = _drawn_volume_and_x_range(viewer_page, "tube")
-    assert r["vol"] == pytest.approx(alone["vol"], rel=1e-3), (r, alone)
-    assert r["lo"] == pytest.approx(alone["lo"], abs=1e-4), (r, alone)
-    assert r["hi"] == pytest.approx(alone["hi"], abs=1e-4), (r, alone)
-
-
-@pytest.mark.browser
-def test_volume_reveal_ignores_the_undrawn_part_of_the_bead(viewer_client, viewer_page):
-    """The revealed prefix depends only on the deposited path: changing the
-    width of the last, undrawn point leaves the half-revealed bead as is."""
-    x = np.linspace(0.0, 10.0, 11)
-    w = np.ones(11)
-    _straight_tube(viewer_client, viewer_page, "a", x, w)
-    w[-1] = 5.0
-    _straight_tube(viewer_client, viewer_page, "b", x, w)
-    ranges = []
-    for oid in ("a", "b"):
-        viewer_client.set_draw_range(oid, 0.5)
-        settle(viewer_client)
-        ranges.append(_drawn_volume_and_x_range(viewer_page, oid))
-    assert ranges[1]["hi"] == pytest.approx(ranges[0]["hi"], abs=1e-4), ranges
-    assert ranges[1]["vol"] == pytest.approx(ranges[0]["vol"], rel=1e-4), ranges
-
-
-@pytest.mark.browser
-def test_volume_bead_ends_keep_explicit_orientations(viewer_client, viewer_page):
-    """An explicit section frame is kept at the inset ends: every ring of a
-    straight bead with one constant quaternion has the same shape."""
+    # An explicit section frame is kept at the inset ends: every ring of a
+    # straight bead with one constant quaternion has the same shape.
     n = 11
     x = np.linspace(0.0, 10.0, n)
     spine = np.column_stack([x, np.zeros(n), np.zeros(n)]).astype(np.float32)
@@ -3253,40 +2619,6 @@ def test_volume_bead_ends_keep_explicit_orientations(viewer_client, viewer_page)
     # Within the per-index height bias that keeps retraced passes apart.
     np.testing.assert_allclose(shape[0], shape[1], atol=1e-3)
     np.testing.assert_allclose(shape[2], shape[1], atol=1e-3)
-
-
-@pytest.mark.browser
-def test_volume_reveal_startup_after_a_round_break(viewer_client, viewer_page):
-    """The startup rule also holds for a bead that starts after a travel break,
-    whose start cap sits in the break's slot."""
-    x = np.concatenate([np.linspace(0, 4, 41), np.linspace(10, 14, 41)])
-    n = x.shape[0]
-    mask = np.zeros(n, dtype=bool)
-    mask[41] = True
-    _straight_tube(
-        viewer_client,
-        viewer_page,
-        "tube",
-        x,
-        np.ones(n),
-        break_before=mask,
-        joins="round",
-    )
-    _straight_tube(viewer_client, viewer_page, "alone", x[41:43], np.ones(2))
-    pairs = n - 1
-    viewer_client.set_draw_range("tube", 40.5 / pairs)  # on the travel move
-    settle(viewer_client)
-    first = _drawn_volume_and_x_range(viewer_page, "tube")
-    viewer_client.set_draw_range("tube", 42.0 / pairs)  # 0.1 into the second bead
-    settle(viewer_client)
-    both = _drawn_volume_and_x_range(viewer_page, "tube")
-    alone = _drawn_volume_and_x_range(viewer_page, "alone")
-    assert both["vol"] - first["vol"] == pytest.approx(alone["vol"], rel=1e-2), (
-        first,
-        both,
-        alone,
-    )
-    assert both["hi"] == pytest.approx(alone["hi"], abs=1e-3), (both, alone)
 
 
 @pytest.mark.browser

@@ -18,43 +18,33 @@ def _connect_and_catch(client, timeout):
         return e
 
 
-def test_open_browser_false_never_calls_webbrowser():
-    """open_browser=False should never invoke webbrowser.open."""
+def test_open_browser_false_times_out_cleanly():
+    """open_browser=False never opens a tab; the timeout is honoured and the
+    servers are shut down so the port is released."""
     client = ViewerClient(port=0, open_browser=False)
+    start = time.monotonic()
     with patch("threejs_viewer.client.webbrowser.open") as mock_open:
-        err = _connect_and_catch(client, timeout=0.2)
+        err = _connect_and_catch(client, timeout=0.3)
+    assert time.monotonic() - start < 1.0
     mock_open.assert_not_called()
     assert isinstance(err, TimeoutError)
+    assert client._http_servers == []
+    assert client._ws_servers == []
 
 
-def test_open_browser_true_calls_open_method():
-    """open_browser=True should call _open_viewer_in_browser when no tab connects."""
+def test_open_browser_true_opens_the_viewer_file_uri():
+    """With no tab connecting, open_browser=True opens viewer.html as a file://
+    URI carrying the bound ws_port."""
     client = ViewerClient(port=0, open_browser=True)
-    with patch.object(client, "_open_viewer_in_browser") as mock_open:
+    with patch("threejs_viewer.client.webbrowser.open", return_value=True) as mock_wb:
         err = _connect_and_catch(client, timeout=0.5)
-    mock_open.assert_called_once()
     assert isinstance(err, TimeoutError)
-
-
-def test_open_browser_url_contains_ws_port():
-    """Opened URL should contain ws_port query parameter matching the port."""
-    client = ViewerClient(port=0, open_browser=True)
-    with patch("threejs_viewer.client.webbrowser.open", return_value=True) as mock_wb:
-        _connect_and_catch(client, timeout=0.5)
     mock_wb.assert_called_once()
-    url = mock_wb.call_args[0][0]
-    assert client.port > 0
-    assert f"?ws_port={client.port}" in url
-
-
-def test_open_browser_url_is_valid_file_uri():
-    """Opened URL should be a valid file:// URI via Path.as_uri()."""
-    client = ViewerClient(port=0, open_browser=True)
-    with patch("threejs_viewer.client.webbrowser.open", return_value=True) as mock_wb:
-        _connect_and_catch(client, timeout=0.5)
     url = mock_wb.call_args[0][0]
     assert url.startswith("file:///")
     assert "viewer.html" in url
+    assert client.port > 0
+    assert f"?ws_port={client.port}" in url
 
 
 def test_open_browser_skipped_when_tab_reconnects_during_grace():
@@ -82,30 +72,6 @@ def test_timeout_zero_does_not_open_browser():
         err = _connect_and_catch(client, timeout=0)
     mock_open.assert_not_called()
     assert isinstance(err, TimeoutError)
-
-
-def test_timeout_cleans_up_servers():
-    """On timeout, servers should be shut down so the port is released."""
-    client = ViewerClient(port=0, open_browser=False)
-    err = _connect_and_catch(client, timeout=0.2)
-    assert isinstance(err, TimeoutError)
-    assert client._http_servers == []
-    assert client._ws_servers == []
-
-
-def test_timeout_respects_deadline():
-    """Total wait should not significantly exceed the requested timeout."""
-    client = ViewerClient(port=0, open_browser=False)
-    start = time.monotonic()
-    _connect_and_catch(client, timeout=0.3)
-    elapsed = time.monotonic() - start
-    assert elapsed < 1.0
-
-
-def test_constructor_open_browser_default():
-    """open_browser should default to True."""
-    client = ViewerClient()
-    assert client.open_browser is True
 
 
 class _FakeWebSocket:

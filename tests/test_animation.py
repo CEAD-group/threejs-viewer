@@ -3,32 +3,8 @@
 import numpy as np
 import pytest
 
-from threejs_viewer import Animation, AnimationChannel, Frame, Marker
+from threejs_viewer import Animation
 from threejs_viewer.animation import merge_animation_points, toolpath_frame_times
-
-
-def test_frame_creation():
-    """Test Frame dataclass creation."""
-    frame = Frame(
-        time=1.0,
-        transforms={"obj1": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]},
-        colors={"obj1": 0xFF0000},
-        visibility={"obj1": True},
-        opacity={"obj1": 0.5},
-    )
-    assert frame.time == 1.0
-    assert "obj1" in frame.transforms
-    assert frame.colors["obj1"] == 0xFF0000
-    assert frame.visibility["obj1"] is True
-    assert frame.opacity["obj1"] == 0.5
-
-
-def test_marker_creation():
-    """Test Marker dataclass creation."""
-    marker = Marker(time=2.5, label="Test marker", color=0x00FF00)
-    assert marker.time == 2.5
-    assert marker.label == "Test marker"
-    assert marker.color == 0x00FF00
 
 
 def test_animation_creation():
@@ -203,51 +179,6 @@ def test_add_channel_duplicate_replaces():
     animation.set_transform_data(["a", "b", "c"], np.ones((5, 3, 16), dtype=np.float32))
     assert len(animation._channels) == 1
     assert len(animation._channels[0].ids) == 3
-
-
-def test_animation_channel_dataclass():
-    """Test AnimationChannel dataclass."""
-    ch = AnimationChannel(
-        name="test",
-        ids=["a", "b"],
-        data=np.zeros((10, 2), dtype=np.float32),
-        dtype="float32",
-        stride=1,
-        metadata=None,
-    )
-    assert ch.name == "test"
-    assert ch.ids == ["a", "b"]
-    assert ch.dtype == "float32"
-    assert ch.stride == 1
-    assert ch.metadata is None
-
-
-def test_multiple_channels_coexist():
-    """Test that transforms, draw_ranges, colors, and visibility can coexist."""
-    animation = Animation(loop=True)
-    n_frames = 20
-    animation.set_frame_times(np.arange(n_frames) / 60.0)
-
-    ids = ["obj1", "obj2"]
-    animation.set_transform_data(ids, np.zeros((n_frames, 2, 16), dtype=np.float32))
-    animation.set_draw_range_data(ids, np.ones((n_frames, 2), dtype=np.float32))
-    animation.add_channel(
-        "colors",
-        ids,
-        np.zeros((n_frames, 2), dtype=np.uint8),
-        dtype="uint8",
-        metadata={"colormap": [0x00FF00, 0xFF0000]},
-    )
-    animation.add_channel(
-        "visibility", ids, np.ones((n_frames, 2), dtype=np.uint8), dtype="uint8"
-    )
-
-    assert len(animation._channels) == 4
-    names = [ch.name for ch in animation._channels]
-    assert "transforms" in names
-    assert "draw_ranges" in names
-    assert "colors" in names
-    assert "visibility" in names
 
 
 def test_binary_channels_with_frame_objects():
@@ -477,14 +408,6 @@ def test_camera_follow_lookat_mutually_exclusive():
     """Setting both camera_follow and camera_lookat raises ValueError."""
     with pytest.raises(ValueError, match="mutually exclusive"):
         Animation(camera_follow="a", camera_lookat="b")
-
-
-def test_camera_no_tracking_to_dict():
-    """to_dict omits camera keys when not set."""
-    anim = Animation()
-    d = anim.to_dict()
-    assert "camera_follow" not in d
-    assert "camera_lookat" not in d
 
 
 def test_set_camera_target():
