@@ -26,6 +26,9 @@ import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 
 const VIEWER_VERSION = '0.0.0-dev';
 
+// viewer.html imports this module from a blob: URL, which cannot be a base URL (#381).
+const MODULE_BASE = import.meta.url.startsWith('blob:') ? document.baseURI : import.meta.url;
+
 // Optional protocol additions an embedder can test for with `hasFeature`, so a
 // page can use them and still run against an older viewer that lacks them.
 const VIEWER_FEATURES = Object.freeze([
@@ -10448,7 +10451,7 @@ function createDracoLoader(options) {
     } else if (options.dracoDecoderPath) {
         loader.setDecoderPath(options.dracoDecoderPath);
     } else {
-        loader.setDecoderPath(new URL('static/draco/', import.meta.url).href);
+        loader.setDecoderPath(new URL('static/draco/', MODULE_BASE).href);
     }
     return loader;
 }
@@ -19919,7 +19922,7 @@ export class ThreeJSViewer {
         const token = (this._cubemapToken = (this._cubemapToken || 0) + 1);
         const stale = () => token !== this._cubemapToken || this._destroyed;
         const dir = set ? `static/cubemaps/${name}` : 'static/cubemaps/paul-lobe-haus';
-        const staticUrls = () => faces.map(f => new URL(`${dir}/${f}.${format}`, import.meta.url).href);
+        const staticUrls = () => faces.map(f => new URL(`${dir}/${f}.${format}`, MODULE_BASE).href);
         /** @type {string[]} */
         let blobUrls = [];
         try {
@@ -19984,7 +19987,7 @@ export class ThreeJSViewer {
         let sets = this._options.cubemaps || {};
         if (!Object.keys(sets).length) {
             try {
-                const resp = await fetch(new URL('static/cubemaps/index.json', import.meta.url).href);
+                const resp = await fetch(new URL('static/cubemaps/index.json', MODULE_BASE).href);
                 if (resp.ok) {
                     sets = {};
                     for (const e of await resp.json()) sets[e.name] = { format: e.format };
