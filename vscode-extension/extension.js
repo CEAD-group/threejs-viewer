@@ -22,8 +22,15 @@ const API_VERSION = 1;
 const THEME_SCRIPT = `
 <script type="module">
 {
-    const viewer = window.threejsViewer ?? await window.threejsViewerReady;
     const vscodeApi = acquireVsCodeApi();
+    let viewer;
+    try {
+        viewer = window.threejsViewer ?? await window.threejsViewerReady;
+    } catch (err) {
+        // Without this the panel stays blank with no hint why (no WebGL, a module that failed).
+        vscodeApi.postMessage({ type: 'error', text: \`Three.js viewer failed to start: \${err && err.message || err}\` });
+        throw err;
+    }
     const original = viewer.setBackground.bind(viewer);
     const themeBg = () => getComputedStyle(document.documentElement)
         .getPropertyValue('--vscode-editor-background').trim();

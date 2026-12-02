@@ -10997,6 +10997,40 @@ def test_standalone_viewer_renders_without_network(viewer_client, page):
     assert not errors, errors
 
 
+_NO_WEBGL_JS = """
+const getContext = HTMLCanvasElement.prototype.getContext;
+HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
+    return /webgl/.test(kind) ? null : getContext.call(this, kind, ...rest);
+};
+"""
+
+# Hands the viewer's import map dead blob URLs, so its three.js imports fail to load.
+_DEAD_BLOBS_JS = """
+const create = URL.createObjectURL;
+URL.createObjectURL = (blob) => { const u = create(blob); URL.revokeObjectURL(u); return u; };
+"""
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("breakage", ["no_webgl", "dead_modules"])
+def test_standalone_viewer_ready_rejects_when_startup_fails(
+    viewer_client, page, breakage
+):
+    """threejsViewerReady rejects instead of staying pending when the viewer
+    cannot start, so hosts that await it (the VS Code preview) can report it."""
+    page.add_init_script(_NO_WEBGL_JS if breakage == "no_webgl" else _DEAD_BLOBS_JS)
+    page.goto(
+        f"{viewer_client.viewer_path.resolve().as_uri()}?ws_port={viewer_client.port}",
+        timeout=90_000,
+    )
+    outcome = page.evaluate(
+        "() => Promise.race(["
+        " window.threejsViewerReady.then(() => 'resolved', (e) => 'rejected: ' + (e && e.message)),"
+        " new Promise((r) => setTimeout(() => r('pending'), 20000))])"
+    )
+    assert outcome.startswith("rejected"), outcome
+
+
 # --- Firefox smoke test: sidecar fetch from a file:// page (issue #187) ---
 
 

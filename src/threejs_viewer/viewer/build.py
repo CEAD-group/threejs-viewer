@@ -333,6 +333,7 @@ def build():
 
 // Standalone instantiation
 const container = document.getElementById('viewer-container');
+try {{
 window.threejsViewer = new ThreeJSViewer(container, {{
     htmlTemplate: HTML_TEMPLATE,
     cubemapData: CUBEMAPS['{DEFAULT_CUBEMAP}'].faces,
@@ -344,6 +345,11 @@ window.threejsViewer = new ThreeJSViewer(container, {{
     // extension's previews: window.threejsViewerOptions = {{ autoConnect: false }}.
     ...(window.threejsViewerOptions || {{}})
 }});
+}} catch (err) {{
+    // Rejects threejsViewerReady (no WebGL, for example) instead of leaving it pending.
+    dispatchEvent(new CustomEvent('threejs-viewer-error', {{ detail: err }}));
+    throw err;
+}}
 dispatchEvent(new Event('threejs-viewer-ready'));
     </script>
     <script>
@@ -352,8 +358,21 @@ dispatchEvent(new Event('threejs-viewer-ready'));
 
 // The import map must precede every module script and inflating is async, so the
 // viewer module is inserted last; hosts await window.threejsViewerReady for it.
+// It rejects when the viewer cannot start: a constructor error, a module that fails
+// to fetch, or a parse or import-resolution error, which only reaches window.onerror.
 window.threejsViewerReady = new Promise((resolve, reject) => {{
+    const onWindowError = (e) => {{
+        if (e.filename === location.href) reject(e.error ?? new Error(e.message));
+    }};
+    const settle = (fn) => (arg) => {{
+        removeEventListener('error', onWindowError);
+        fn(arg);
+    }};
+    resolve = settle(resolve);
+    reject = settle(reject);
+    addEventListener('error', onWindowError);
     addEventListener('threejs-viewer-ready', () => resolve(window.threejsViewer), {{ once: true }});
+    addEventListener('threejs-viewer-error', (e) => reject(e.detail), {{ once: true }});
     const inflate = async (b64) => {{
         const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
         const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
@@ -369,6 +388,7 @@ window.threejsViewerReady = new Promise((resolve, reject) => {{
         const main = document.createElement('script');
         main.type = 'module';
         main.textContent = document.getElementById('threejs-viewer-module').textContent;
+        main.onerror = () => reject(new Error('threejs-viewer: the viewer module failed to load'));
         document.body.append(main);
     }}).catch(reject);
 }});
