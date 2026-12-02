@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.85
+
+### Viewer readiness ignores host page errors (#381, #385)
+
+- A host page with a failing inline script of its own no longer rejects `window.threejsViewerReady` (a 0.0.84 regression). The standalone page now loads the viewer module with `import()`, so the promise rejects only when the viewer itself fails to load or start.
+
+### Faster CI (#382)
+
+- The browser tests run in 10 parallel jobs with cached dependencies, so the browser stage takes about 2.5 minutes instead of 18.
+
 ## 0.0.84
 
 ### Orbit about the hovered polyline point (#377, #378)
