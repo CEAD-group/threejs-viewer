@@ -3408,7 +3408,7 @@ def test_tone_mapping_change_flushes_materials(page):
         # Wait for the WS handshake so we can push a box into the scene.
         assert client._connected_event.wait(timeout=10)
         client.add_box("flushbox")
-        time.sleep(0.1)
+        settle(client)
         # Force the box material's `version` to a known state, then swap modes
         # and confirm three.js bumped it (which is how `needsUpdate = true` is
         # observable — it increments `.version`).
