@@ -181,6 +181,38 @@ def vertical_hits(v, f, x=0.123, y=0.267):
     ).tolist()
 
 
+def warp_height_delta(reference, probes):
+    """Largest boundary height difference from the 3D reference. A probe with a
+    different number of hits has lost or gained a surface: the comparison
+    fails (None) and reports how many probes did."""
+    missing = sum(len(r) != len(h) for r, h in zip(reference, probes, strict=True))
+    delta = max(
+        (abs(a - b) for r, h in zip(reference, probes) for a, b in zip(r, h)),
+        default=0.0,
+    )
+    return dict(max_height_delta_mm=None if missing else delta, missing_probes=missing)
+
+
+def valley_error(v, f):
+    """Largest upper-surface error across the valley between the parallel
+    passes. Every sample must hit a lower and an upper surface; otherwise the
+    comparison fails (None) and reports how many samples did not."""
+    ys = np.linspace(8.03, 9.97, 99)
+    errors, missing = [], 0
+    for y in ys:
+        hits = vertical_hits(v, f, y=y)
+        if len(hits) < 2:
+            missing += 1
+            continue
+        ideal = -1.98 + min(1.98, 10 - min(y, 18 - y))
+        errors.append(abs(hits[-1] - ideal))
+    return dict(
+        valley_max_mm=None if missing else max(errors),
+        valley_samples=len(ys),
+        valley_missing=missing,
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out", type=File, default=HERE.parent / "out/envelope")
@@ -246,28 +278,18 @@ def main():
                         shapely.contains_xy(target, grid[None, :], grid[:, None]),
                     )
                 if name == "parallel":
-                    errors = []
-                    for y in np.linspace(8.03, 9.97, 99):
-                        hits = vertical_hits(v, f, y=y)
-                        ideal = -1.98 + min(1.98, 10 - min(y, 18 - y))
-                        if hits:
-                            errors.append(abs(hits[-1] - ideal))
-                    row["valley_max_mm"] = max(errors)
-                    row["valley_samples"] = len(errors)
+                    row.update(valley_error(v, f))
                 if name == "warp":
+                    # Off the station grid: a ray through a mesh vertex can miss a surface.
                     probes = [
-                        vertical_hits(v, f, x=x, y=y + dy)
+                        vertical_hits(v, f, x=x + 0.013, y=y + dy + 0.013)
                         for x, y, _ in p.points[2:-2]
                         for dy in (-7.0, 0.0, 7.0)
                     ]
                     if method == "solid":
                         reference_probes = probes
                     if method in ("lift", "offset"):
-                        row["max_height_delta_mm"] = max(
-                            abs(a - b)
-                            for ref, hits in zip(reference_probes, probes)
-                            for a, b in zip(ref, hits)
-                        )
+                        row.update(warp_height_delta(reference_probes, probes))
                 np.savez_compressed(out / f"{name}_{method}.npz", v=v, f=f)
                 stats.append(row)
                 print(

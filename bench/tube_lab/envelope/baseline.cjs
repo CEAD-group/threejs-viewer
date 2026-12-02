@@ -1,38 +1,44 @@
-// Execute the same array builder used by the main thread and the LOD worker.
+// Execute the viewer's LOD worker script, which injects the array builder and
+// every helper it needs, and build through the worker's buildGeometry.
 const fs = require("node:fs");
 const vm = require("node:vm");
 const { performance } = require("node:perf_hooks");
 const [source, input, output, repeats] = process.argv.slice(2);
 const js = fs.readFileSync(source, "utf8");
-const names = [
-  "buildTubeArrays",
-  "sampleChamferedRect",
-  "computeMiterFrames",
-  "writeRingVerts",
-  "writeCapRingVerts",
-  "orientTubeTriangles",
-  "computeSectionNormals",
-  "writeAnalyticCapNormals",
-  "fillRGBBlock",
-  "markTubeJoins",
-  "tubeJoinRingCount",
-];
-const defs = names.map((name) => {
-  const start = js.indexOf("function " + name + "(");
-  if (start < 0) throw new Error("Missing builder dependency " + name);
+
+const definition = (name) => {
+  const start = js.search(new RegExp("^function " + name + "\\(", "m"));
+  if (start < 0) throw new Error("Missing function " + name);
   return js.slice(start, js.indexOf("\n}", start) + 2);
+};
+// Top-level numeric constants, the values the worker template interpolates.
+const values = {};
+for (const m of js.matchAll(/^const (\w+) = ([^;\n]+);/gm)) {
+  const n = Number(m[2]);
+  if (Number.isFinite(n) && !(m[1] in values)) values[m[1]] = m[2];
+}
+const head = "const _LOD_WORKER_CODE = `";
+const start = js.indexOf(head);
+if (start < 0) throw new Error("Missing _LOD_WORKER_CODE");
+const template = js.slice(start + head.length, js.indexOf("\n`;", start));
+// One pass, so interpolations inside the injected functions stay untouched.
+const worker = template.replace(/\$\{(\w+)(\.toString\(\))?\}/g, (_, name, fn) => {
+  if (fn) return definition(name);
+  if (!(name in values)) throw new Error("Missing constant " + name);
+  return values[name];
 });
-const constants = [
-  ...js.matchAll(/^const (?:N_CROSS_SECTION|TUBE_\w+) = [\d.e+-]+;/gm),
-];
-const run = vm.runInNewContext(
-  [
-    ...constants.map((x) => x[0]),
-    ...defs,
-    "(s,w,h,v,b)=>buildTubeArrays(s,w,h,null,null,null,v,b,TUBE_JOIN_TOLERANCE,null," +
-      "tubeJoinRingCount(TUBE_JOIN_TOLERANCE),TUBE_JOIN_BUDGET)",
-  ].join("\n"),
+
+// The main thread computes these before posting to the worker.
+const context = { self: { postMessage() {} }, console };
+vm.runInNewContext(
+  [worker, definition("tubeJoinRingCount"), "const TUBE_JOIN_TOLERANCE = " + values.TUBE_JOIN_TOLERANCE + ";",
+   // Nozzle ends: the swept candidates end each ribbon with the revolved section too.
+   "self.build = (s,w,h,v,b) => buildGeometry(s,w,h,null,null,v,b,TUBE_JOIN_TOLERANCE,null," +
+     "tubeJoinRingCount(TUBE_JOIN_TOLERANCE),TUBE_JOIN_BUDGET,false);"].join("\n"),
+  context,
 );
+const run = context.self.build;
+
 const data = fs.readFileSync(input);
 const n = data.length / 21;
 const floats = (offset, count) =>
@@ -51,9 +57,9 @@ const build = () => run(spine, widths, heights, offsets, breaks);
 let mesh = build();
 const times = [];
 for (let k = 0; k < Number(repeats); k++) {
-  const start = performance.now();
+  const t0 = performance.now();
   mesh = build();
-  times.push(performance.now() - start);
+  times.push(performance.now() - t0);
 }
 fs.writeFileSync(
   output,

@@ -1,10 +1,20 @@
 """Run these fixture and geometry checks in the optional bench environment."""
 
+import tempfile
 import unittest
+from pathlib import Path as File
 
 import numpy as np
 from metrics import contacts, iou, mask, section_edges
-from run import corners, scenes, vertical_hits
+from run import (
+    ROOT,
+    baseline,
+    corners,
+    scenes,
+    valley_error,
+    vertical_hits,
+    warp_height_delta,
+)
 from solids import envelope
 
 
@@ -23,9 +33,51 @@ class EnvelopeTests(unittest.TestCase):
             ([[0.2, 0.2, -1], [0.4, 0.4, 1], [1.4, 0.4, 0]], (1, 0)),
             ([[0.1, 0.1, 0], [1, 0.1, 0], [0.1, 1, 0]], (0, 1)),
             ([[0, 0, 0], [2, 0, 0], [0, -2, 0]], (0, 0)),
+            # Exact duplicates, with the same and the opposite winding.
+            ([[0, 0, 0], [2, 0, 0], [0, 2, 0]], (0, 1)),
+            ([[0, 0, 0], [0, 2, 0], [2, 0, 0]], (0, 1)),
         ]:
             result = contacts(np.vstack([face, other]), np.arange(6).reshape(2, 3))[0]
             self.assertEqual((result["transverse"], result["coplanar"]), expected)
+
+    def test_viewer_builds_from_the_checkout(self):
+        """The default --viewer is the checkout's viewer.js; the harness must
+        build with whatever helpers that builder needs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            blob = File(tmp) / "input.bin"
+            self.inputs["elbow"].write(blob)
+            v, f, _, times = baseline(
+                ROOT / "src/threejs_viewer/viewer/viewer.js",
+                blob,
+                File(tmp) / "mesh.json",
+                1,
+            )
+        self.assertEqual(len(times), 1)
+        np.testing.assert_allclose(vertical_hits(v, f), [-3.96, 0.0], atol=0.01)
+
+    def test_warp_delta_fails_on_a_missing_surface(self):
+        reference = [[-3.96, 0.0], [-3.96, 0.0]]
+        self.assertEqual(
+            warp_height_delta(reference, [[-3.95, 0.02], [-3.96, 0.0]]),
+            dict(max_height_delta_mm=0.02, missing_probes=0),
+        )
+        for lost in ([-3.96], []):
+            self.assertEqual(
+                warp_height_delta(reference, [[-3.95, 0.02], lost]),
+                dict(max_height_delta_mm=None, missing_probes=1),
+            )
+
+    def test_valley_error_fails_on_a_missing_surface(self):
+        v, f = next(self.candidates("parallel"))
+        whole = valley_error(v, f)
+        self.assertEqual(whole["valley_missing"], 0)
+        self.assertLess(whole["valley_max_mm"], 0.16)
+        # Drop the upper surface over part of the valley.
+        t = v[f]
+        hole = (abs(t[:, :, 1].mean(1) - 9) < 0.5) & (t[:, :, 2].mean(1) > -1.5)
+        holed = valley_error(v, f[~hole])
+        self.assertGreater(holed["valley_missing"], 0)
+        self.assertIsNone(holed["valley_max_mm"])
 
     def test_full_fixture(self):
         self.assertEqual(len(corners(self.inputs["stack"])), 77)

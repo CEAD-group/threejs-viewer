@@ -1,5 +1,7 @@
 """Independent triangle-pair and cross-section measurements in millimetres."""
 
+from itertools import combinations
+
 import numpy as np
 import shapely
 from igl.copyleft import cgal
@@ -16,6 +18,20 @@ def contacts(vertices, faces):
     tri, f = tri[valid], f[valid]
     normals = cross[valid] / area2[valid, None]
     _, _, pairs, _, _ = cgal.remesh_self_intersections(unique, f, detect_only=True)
+    pairs = np.asarray(pairs, dtype=np.int64).reshape(-1, 2)
+    # CGAL skips faces on the same three welded vertices (either winding); add those pairs.
+    _, group, counts = np.unique(
+        np.sort(f, axis=1), axis=0, return_inverse=True, return_counts=True
+    )
+    group = group.ravel()
+    known = {tuple(sorted(p)) for p in pairs.tolist()}
+    duplicates = [
+        p
+        for g in np.flatnonzero(counts > 1)
+        for p in combinations(np.flatnonzero(group == g).tolist(), 2)
+        if p not in known
+    ]
+    pairs = np.vstack([pairs, np.array(duplicates, dtype=np.int64).reshape(-1, 2)])
     a, b = pairs.T
     ta, tb, na, nb = tri[a], tri[b], normals[a], normals[b]
     da = np.einsum("nij,nj->ni", ta - tb[:, :1], nb)
