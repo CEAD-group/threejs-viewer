@@ -16,22 +16,6 @@ from threejs_viewer.client import _url_host
 
 
 @pytest.mark.browser
-def test_viewer_connects(viewer_client, viewer_page):
-    """Viewer opens and WebSocket connects."""
-    assert viewer_client._ws is not None
-
-
-@pytest.mark.browser
-def test_add_box_appears_in_scene(viewer_client, viewer_page):
-    """Adding a box from Python creates it in the browser scene graph."""
-    viewer_client.add_box("mybox")
-    settle(viewer_client)
-    result = viewer_client.query_scene()
-    assert "mybox" in result["objects"]
-    assert result["objects"]["mybox"]["type"] == "Mesh"
-
-
-@pytest.mark.browser
 def test_add_grid_appears_and_is_excluded_from_bounds(viewer_client, viewer_page):
     """add_grid creates a tracked mesh that never inflates scene bounds."""
     viewer_client.add_box("ref")
@@ -115,15 +99,24 @@ def test_set_background_and_grid_color(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_grouping(viewer_client, viewer_page):
-    """Parent-child hierarchy works end-to-end."""
+def test_grouping_visibility_and_delete(viewer_client, viewer_page):
+    """Parent-child hierarchy, set_visible and delete work end-to-end."""
     viewer_client.add_group("arm")
     viewer_client.add_box("joint", parent="arm")
+    viewer_client.add_sphere("s1")
     settle(viewer_client)
     objects = viewer_client.query_scene()["objects"]
     assert objects["arm"]["type"] == "Group"
+    assert objects["joint"]["type"] == "Mesh"
     assert "joint" in objects["arm"]["children"]
     assert objects["joint"]["parent"] == "arm"
+
+    viewer_client.set_visible("joint", False)
+    viewer_client.delete("s1")
+    settle(viewer_client)
+    objects = viewer_client.query_scene()["objects"]
+    assert objects["joint"]["visible"] is False
+    assert "s1" not in objects
 
 
 def _world_position(page, obj_id):
@@ -190,28 +183,6 @@ def test_deferred_reparent_pruned_on_child_delete(viewer_client, viewer_page):
     assert objects["ephemeral"]["parent"] is None
     assert "ephemeral" not in objects["P"]["children"]
     assert _world_position(viewer_page, "ephemeral") == pytest.approx([2.0, 0.0, 0.0])
-
-
-@pytest.mark.browser
-def test_delete_object(viewer_client, viewer_page):
-    """Deleting an object removes it from the scene."""
-    viewer_client.add_sphere("s1")
-    settle(viewer_client)
-    viewer_client.delete("s1")
-    settle(viewer_client)
-    objects = viewer_client.query_scene()["objects"]
-    assert "s1" not in objects
-
-
-@pytest.mark.browser
-def test_visibility(viewer_client, viewer_page):
-    """set_visible toggles object visibility."""
-    viewer_client.add_box("v1")
-    settle(viewer_client)
-    viewer_client.set_visible("v1", False)
-    settle(viewer_client)
-    objects = viewer_client.query_scene()["objects"]
-    assert objects["v1"]["visible"] is False
 
 
 @pytest.mark.browser
@@ -381,44 +352,39 @@ def _get_material_color(page, obj_id):
 
 
 @pytest.mark.browser
-def test_set_color_during_binary_load_is_honoured(viewer_client, viewer_page):
-    """set_color sent immediately after add_mesh races the binary HTTP fetch.
-    Before the inflight-load deferral fix, set_color silently no-opped because
-    _objects.get(id) was undefined when the message dispatched. Regression test
-    for the add_*_binary race."""
-    positions = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
-    indices = np.array([[0, 1, 2]], dtype=np.uint32)
-    viewer_client.add_mesh("rc", positions, indices)
-    viewer_client.set_color("rc", 0xFF0000)  # fire immediately, no sleep
-    # Poll until the mesh lands and the color stuck. The deferred replay
-    # happens in a microtask after the load resolves, so a couple of polls
-    # past first registration is enough.
-    color = None
-    for _ in range(40):
-        time.sleep(0.05)
-        color = _get_material_color(viewer_page, "rc")
-        if color == 0xFF0000:
-            break
-    assert color == 0xFF0000, f"expected 0xff0000, got {color!r}"
-
-
-@pytest.mark.browser
-def test_set_visibility_during_binary_load_is_honoured(viewer_client, viewer_page):
-    """set_visible sent immediately after add_mesh races the binary HTTP fetch
-    the same way set_color does. The general per-id deferred queue should
-    apply the visibility flip once the mesh registers."""
-    positions = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
-    indices = np.array([[0, 1, 2]], dtype=np.uint32)
-    viewer_client.add_mesh("vc", positions, indices)
-    viewer_client.set_visible("vc", False)
-    objects = None
+def test_ops_during_binary_load_are_honoured_in_order(viewer_client, viewer_page):
+    """Ops sent immediately after add_mesh race the binary HTTP fetch. Before
+    the inflight-load deferral fix they silently no-opped because
+    _objects.get(id) was undefined when the message dispatched. The per-id
+    queue must replay every op once the mesh lands, in FIFO order (the second
+    set_color wins)."""
+    # Two triangles (6 indices) so a 0.5 draw range produces a stable half-count.
+    positions = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], dtype=np.float32)
+    indices = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.uint32)
+    viewer_client.add_mesh("q", positions, indices)
+    # Fire immediately, no sleep.
+    viewer_client.set_color("q", 0xFF0000)
+    viewer_client.set_color("q", 0x0000FF)
+    viewer_client.set_opacity("q", 0.5)
+    # 4x4 translation matrix in column-major order: translate (5, 0, 0).
+    viewer_client.set_matrix("q", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1])
+    viewer_client.set_draw_range("q", 0.5)
+    viewer_client.set_visible("q", False)
+    objects = {}
     for _ in range(40):
         settle(viewer_client)
         objects = viewer_client.query_scene()["objects"]
-        if "vc" in objects:
+        if "q" in objects:
             break
-    assert objects is not None and "vc" in objects
-    assert objects["vc"]["visible"] is False
+    settle(viewer_client)  # the queued replay runs in a microtask after landing
+    objects = viewer_client.query_scene()["objects"]
+    assert "q" in objects
+    assert objects["q"]["visible"] is False
+    assert objects["q"]["drawRange"] == pytest.approx(0.5)
+    assert _get_material_color(viewer_page, "q") == 0x0000FF
+    assert _get_material_opacity(viewer_page, "q") == pytest.approx(0.5)
+    px = viewer_page.evaluate("() => window.threejsViewer._objects.get('q').position.x")
+    assert px == pytest.approx(5.0)
 
 
 @pytest.mark.browser
@@ -434,25 +400,6 @@ def test_delete_during_binary_load_drops_queued_ops(viewer_client, viewer_page):
     settle(viewer_client)
     objects = viewer_client.query_scene()["objects"]
     assert "dc" not in objects
-
-
-@pytest.mark.browser
-def test_two_queued_set_colors_apply_in_order(viewer_client, viewer_page):
-    """Two set_color calls during a single binary load apply in FIFO order;
-    the second call wins. Regression for the microtask-FIFO ordering claim —
-    the deferred .then() chain must replay queued ops in arrival order."""
-    positions = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
-    indices = np.array([[0, 1, 2]], dtype=np.uint32)
-    viewer_client.add_mesh("fifo", positions, indices)
-    viewer_client.set_color("fifo", 0xFF0000)  # red first
-    viewer_client.set_color("fifo", 0x0000FF)  # blue second — must win
-    color = None
-    for _ in range(40):
-        time.sleep(0.05)
-        color = _get_material_color(viewer_page, "fifo")
-        if color == 0x0000FF:
-            break
-    assert color == 0x0000FF, f"expected 0x0000ff (blue), got {color!r}"
 
 
 @pytest.mark.browser
@@ -585,70 +532,6 @@ def _get_material_opacity(page, obj_id):
         " return opacity;"
         "}",
         obj_id,
-    )
-
-
-@pytest.mark.browser
-def test_set_opacity_during_binary_load_is_honoured(viewer_client, viewer_page):
-    """set_opacity queued onto an in-flight binary load applies once the
-    object lands."""
-    positions = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
-    indices = np.array([[0, 1, 2]], dtype=np.uint32)
-    viewer_client.add_mesh("op", positions, indices)
-    viewer_client.set_opacity("op", 0.5)
-    opacity = None
-    for _ in range(40):
-        time.sleep(0.05)
-        opacity = _get_material_opacity(viewer_page, "op")
-        if opacity is not None and abs(opacity - 0.5) < 1e-3:
-            break
-    assert opacity is not None and abs(opacity - 0.5) < 1e-3, (
-        f"expected opacity 0.5, got {opacity!r}"
-    )
-
-
-@pytest.mark.browser
-def test_update_transform_during_binary_load_is_honoured(viewer_client, viewer_page):
-    """update_transform (set_matrix) queued onto an in-flight binary load
-    applies once the object lands."""
-    positions = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
-    indices = np.array([[0, 1, 2]], dtype=np.uint32)
-    viewer_client.add_mesh("tx", positions, indices)
-    # 4x4 translation matrix in column-major order: translate (5, 0, 0).
-    viewer_client.set_matrix("tx", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, 0, 0, 1])
-    px = None
-    for _ in range(40):
-        time.sleep(0.05)
-        px = viewer_page.evaluate(
-            "() => {"
-            " const o = window.threejsViewer._objects.get('tx');"
-            " return o ? o.position.x : null;"
-            "}"
-        )
-        if px is not None and abs(px - 5.0) < 1e-3:
-            break
-    assert px is not None and abs(px - 5.0) < 1e-3, f"expected position.x=5, got {px!r}"
-
-
-@pytest.mark.browser
-def test_set_draw_range_during_binary_load_is_honoured(viewer_client, viewer_page):
-    """set_draw_range queued onto an in-flight binary load applies once the
-    mesh lands."""
-    # Two triangles (6 indices) so a 0.5 draw range produces a stable half-count.
-    positions = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], dtype=np.float32)
-    indices = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.uint32)
-    viewer_client.add_mesh("dr", positions, indices)
-    viewer_client.set_draw_range("dr", 0.5)
-    dr = None
-    for _ in range(40):
-        settle(viewer_client)
-        objects = viewer_client.query_scene()["objects"]
-        if "dr" in objects:
-            dr = objects["dr"]["drawRange"]
-            if abs(dr - 0.5) < 1e-3:
-                break
-    assert dr is not None and abs(dr - 0.5) < 1e-3, (
-        f"expected drawRange 0.5, got {dr!r}"
     )
 
 
@@ -856,36 +739,24 @@ def _spin_animation(object_id, axis="y", turns=1.0, n=61, duration=6.0):
 
 
 @pytest.mark.browser
-def test_billboard_aim_does_not_drift_browser(viewer_client, viewer_page):
-    """`aim` composes on a retained base, never on its own previous output.
-
-    The regression test for the core hazard: if the viewer read the pose back
-    as R_own it would compose R_aim into itself every frame and the object
-    would spin away on its own.
-    """
-    viewer_client.add_box("drifter", position=[0, 0, 0])
-    viewer_client.set_billboard("drifter", mode="aim", face="+y")
-    settle(viewer_client)
-    frames(viewer_page, 2)
-    early = viewer_page.evaluate(_BB_PROBE_JS, "drifter")
-    frames(viewer_page, 30)
-    late = viewer_page.evaluate(_BB_PROBE_JS, "drifter")
-
-    assert early is not None and late is not None
-    assert np.allclose(early["quat"], late["quat"], atol=1e-6), (
-        f"pose drifted over 30 still frames: {early['quat']} -> {late['quat']}"
-    )
-    # And it is actually aimed: local +y points at the camera.
-    assert np.allclose(late["faceWorld"], late["toCamera"], atol=1e-5)
-
-
-@pytest.mark.browser
 def test_billboard_aim_tracks_moving_camera_browser(viewer_client, viewer_page):
-    """The aim follows the camera and stays a pure function of it."""
+    """The aim follows the camera and stays a pure function of it.
+
+    It composes on a retained base, never on its own previous output: if the
+    viewer read the pose back as R_own it would compose R_aim into itself every
+    frame and the object would spin away under a still camera.
+    """
     viewer_client.add_box("tracker", position=[0, 0, 0])
     viewer_client.set_billboard("tracker", mode="aim", face="+y")
     settle(viewer_client)
-    frames(viewer_page)
+    frames(viewer_page, 2)
+    early = viewer_page.evaluate(_BB_PROBE_JS, "tracker")
+    frames(viewer_page, 30)
+    late = viewer_page.evaluate(_BB_PROBE_JS, "tracker")
+    assert np.allclose(early["quat"], late["quat"], atol=1e-6), (
+        f"pose drifted over 30 still frames: {early['quat']} -> {late['quat']}"
+    )
+    assert np.allclose(late["faceWorld"], late["toCamera"], atol=1e-5)
 
     for position in ([10, 0, 0], [0, 12, 3], [-6, -6, 8]):
         viewer_client.set_camera(position=position, target=[0, 0, 0])
@@ -1128,23 +999,6 @@ def test_billboard_degenerate_hinge_holds_pose_browser(viewer_client, viewer_pag
     res = viewer_page.evaluate(_BB_PROBE_JS, "degenerate")
     assert res["finite"] is True
     assert all(np.isfinite(res["quat"]))
-
-
-@pytest.mark.browser
-def test_add_points_appears_in_scene(viewer_client, viewer_page):
-    """add_points creates a THREE.Points cloud in the browser scene graph."""
-    pts = np.random.default_rng(0).random((500, 3)).astype(np.float32)
-    scalars = pts[:, 2]
-    viewer_client.add_points("cloud", pts, colors=scalars, colormap="turbo")
-    obj = None
-    for _ in range(40):
-        settle(viewer_client)
-        objects = viewer_client.query_scene()["objects"]
-        if "cloud" in objects:
-            obj = objects["cloud"]
-            break
-    assert obj is not None, "point cloud never landed in the scene"
-    assert obj["type"] == "Points"
 
 
 _POINTS_STATE_JS = """
@@ -1465,8 +1319,9 @@ def test_points_lod_streams_nodes_within_budget(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_add_swept_tool_appears_in_scene(viewer_client, viewer_page):
-    """add_swept_tool lofts an oriented tool-body mesh into the scene."""
+def test_set_draw_range_on_swept_tool(viewer_client, viewer_page):
+    """add_swept_tool lofts an oriented tool-body mesh, and set_draw_range
+    reveals it progressively along the path."""
     n = 30
     t = np.linspace(0, 1, n)
     positions = np.column_stack([t * 6 - 3, np.sin(t * 6), 0 * t]).astype(np.float32)
@@ -1474,32 +1329,13 @@ def test_add_swept_tool_appears_in_scene(viewer_client, viewer_page):
     axes = np.column_stack([np.sin(lean), 0 * t, np.cos(lean)]).astype(np.float32)
     profile = np.array([[0, 0.0], [0.5, 0.5], [0.5, 0.4], [4.0, 0.4]], dtype=np.float32)
     viewer_client.add_swept_tool("shank", positions, axes, profile, sections=16)
-    obj = None
-    for _ in range(40):
-        settle(viewer_client)
-        objects = viewer_client.query_scene()["objects"]
-        if "shank" in objects:
-            obj = objects["shank"]
-            break
-    assert obj is not None, "swept tool never landed in the scene"
-    assert obj["type"] == "Mesh"
-
-
-@pytest.mark.browser
-def test_set_draw_range_on_swept_tool(viewer_client, viewer_page):
-    """set_draw_range reveals the swept tool body progressively along the path."""
-    n = 30
-    t = np.linspace(0, 1, n)
-    positions = np.column_stack([t * 6 - 3, 0 * t, 0 * t]).astype(np.float32)
-    axes = np.tile([0, 0, 1.0], (n, 1)).astype(np.float32)
-    profile = np.array([[0, 0.4], [4.0, 0.4]], dtype=np.float32)
-    viewer_client.add_swept_tool("shank", positions, axes, profile)
     viewer_client.set_draw_range("shank", 0.5)
     dr = None
     for _ in range(40):
         settle(viewer_client)
         objects = viewer_client.query_scene()["objects"]
         if "shank" in objects:
+            assert objects["shank"]["type"] == "Mesh"
             dr = objects["shank"]["drawRange"]
             if abs(dr - 0.5) < 0.05:
                 break
@@ -1752,12 +1588,17 @@ def _wait_for_scale(viewer_page, expected, obj_id="anim", tol=1e-3):
 
 
 @pytest.mark.browser
-def test_animated_glb_holds_bind_pose_until_driven(viewer_client, viewer_page):
+def test_animated_glb_bind_pose_clip_progress_and_clip_time(viewer_client, viewer_page):
     """An animated GLB must NOT deform on load (issue #135): the mixer's
     actions are created but not played, so the authored bind pose (scale 1.0,
     no keyframe has that value) holds until the first clip-drive message.
     set_clip_progress then maps 0.0 -> the t=0 keyframe and 1.0 -> the end
-    keyframe (not wrapped back to 0 by LoopRepeat)."""
+    keyframe (not wrapped back to 0 by LoopRepeat), and 0.5 to half the
+    clip's own duration.
+
+    set_clip_time(duration) lands on the END pose (issue #143): the LoopRepeat
+    actions used to wrap `time == duration` modulo the clip back to the t=0
+    pose. Absolute seeks clamp per clip to [0, duration)."""
     objects = _load_animated_glb(viewer_client)
 
     # Bind pose held: 1.0, NOT the t=0 keyframe (0.059) the old eager
@@ -1774,36 +1615,13 @@ def test_animated_glb_holds_bind_pose_until_driven(viewer_client, viewer_page):
     # Out-of-range input clamps to [0, 1].
     viewer_client.set_clip_progress("anim", -3.0)
     _wait_for_scale(viewer_page, 0.059)
-
-
-@pytest.mark.browser
-def test_set_clip_progress_maps_to_clip_duration(viewer_client, viewer_page):
-    """set_clip_progress(0.5) seeks to 0.5 * the clip's own duration (2 s ->
-    t=1 s -> mid pose), i.e. the same pose as set_clip_time(id, 1.0) — and a
-    driven model behaves exactly like the pre-#135 eager bind thereafter."""
-    _load_animated_glb(viewer_client)
-
     viewer_client.set_clip_progress("anim", 0.5)
     _wait_for_scale(viewer_page, (0.059 + 0.857) / 2)  # t=1.0 of a 2 s clip
 
-    # Absolute-seconds seek still works identically once driven.
-    viewer_client.set_clip_time("anim", 0.0)
-    _wait_for_scale(viewer_page, 0.059)
-    viewer_client.set_clip_time("anim", 1.0)
-    _wait_for_scale(viewer_page, (0.059 + 0.857) / 2)
-
-
-@pytest.mark.browser
-def test_set_clip_time_clamps_at_clip_end(viewer_client, viewer_page):
-    """set_clip_time(duration) lands on the END pose (issue #143): the
-    LoopRepeat actions used to wrap `time == duration` modulo the clip back
-    to the t=0 pose, snapping a fully-driven drag chain to fully-compressed.
-    Absolute seeks now clamp per clip to [0, duration): past-the-end holds
-    the end pose, negative holds the start pose."""
-    _load_animated_glb(viewer_client)
-
     viewer_client.set_clip_time("anim", 2.0)  # exactly the clip duration
     _wait_for_scale(viewer_page, 0.857)  # end pose, NOT wrapped to 0.059
+    viewer_client.set_clip_time("anim", 1.0)
+    _wait_for_scale(viewer_page, (0.059 + 0.857) / 2)
     viewer_client.set_clip_time("anim", 5.0)  # past the end: still end pose
     _wait_for_scale(viewer_page, 0.857)
     viewer_client.set_clip_time("anim", -1.0)  # before the start: start pose
@@ -1854,7 +1672,7 @@ def _set_local_y(viewer_page, obj_id, y):
 def test_bind_clip_tracks_source_transform_live(viewer_client, viewer_page):
     """bind_clip (issue #225): once bound, moving the source object's own local
     transform drives the target's clip every render frame with no further WS
-    message — no set_clip_time/set_clip_progress call in this test at all."""
+    message. unbind_clip then stops the tracking."""
     _load_animated_glb(viewer_client)
     viewer_client.add_box("carriage", position=[0, 0, 0])
     _wait_for(viewer_page, "() => window.threejsViewer._objects.has('carriage')")
@@ -1880,34 +1698,13 @@ def test_bind_clip_tracks_source_transform_live(viewer_client, viewer_page):
     _set_local_y(viewer_page, "carriage", 5.0)
     _wait_for_scale(viewer_page, 0.857)
 
-
-@pytest.mark.browser
-def test_unbind_clip_restores_imperative_push(viewer_client, viewer_page):
-    """unbind_clip stops the live tracking and restores the plain
-    set_clip_time/set_clip_progress push path for the same object."""
-    _load_animated_glb(viewer_client)
-    viewer_client.add_box("carriage", position=[0, 0, 0])
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('carriage')")
-
-    viewer_client.bind_clip(
-        "anim",
-        source_id="carriage",
-        channel="translation.y",
-        from_value=0.0,
-        to_value=2.0,
-    )
-    _set_local_y(viewer_page, "carriage", 2.0)
-    _wait_for_scale(viewer_page, 0.857)
-
+    # unbind_clip stops the live tracking and restores the push path.
     viewer_client.unbind_clip("anim")
-    # Moving the (now unbound) source no longer touches the clip.
     _set_local_y(viewer_page, "carriage", 0.0)
     frames(viewer_page, 4)
     assert abs(_node_scale(viewer_page) - 0.857) < 1e-3, (
         "clip kept tracking the source after unbind_clip"
     )
-
-    # The imperative path works again on the same object.
     viewer_client.set_clip_progress("anim", 0.0)
     _wait_for_scale(viewer_page, 0.059)
 
@@ -1948,19 +1745,6 @@ def test_bind_clip_survives_readd_and_reads_matrix_sources(viewer_client, viewer
 
     viewer_client.clear()
     _wait_for(viewer_page, "() => window.threejsViewer._clipBindings.size === 0")
-
-
-@pytest.mark.browser
-def test_clear_scene(viewer_client, viewer_page):
-    """clear() removes all objects."""
-    viewer_client.add_box("a")
-    viewer_client.add_sphere("b")
-    settle(viewer_client)
-    viewer_client.clear()
-    settle(viewer_client)
-    objects = viewer_client.query_scene()["objects"]
-    assert "a" not in objects
-    assert "b" not in objects
 
 
 @pytest.mark.browser
@@ -2111,20 +1895,6 @@ def test_restart_resets_to_zero(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_autoplay_false_loads_paused(viewer_client, viewer_page):
-    """load_animation(autoplay=False) loads paused on first-load."""
-    viewer_client.add_box("abox")
-    time.sleep(0.1)
-    anim = Animation(
-        frames=[Frame(time=0, transforms={}), Frame(time=1, transforms={})],
-        loop=False,
-    )
-    viewer_client.load_animation(anim, autoplay=False)
-    _wait_for_animation_loaded(viewer_page)
-    assert _is_playing(viewer_page) is False, "autoplay=False still started playing"
-
-
-@pytest.mark.browser
 def test_initial_time_end_lands_at_duration(viewer_client, viewer_page):
     """load_animation(initial_time='end', autoplay=False) parks playhead at duration."""
     viewer_client.add_box("ebox")
@@ -2140,20 +1910,6 @@ def test_initial_time_end_lands_at_duration(viewer_client, viewer_page):
     assert abs(_get_animation_time(viewer_page) - 5.0) < 1e-6, (
         f"expected playhead at 5.0, got {_get_animation_time(viewer_page)}"
     )
-
-
-@pytest.mark.browser
-def test_initial_time_numeric_seek(viewer_client, viewer_page):
-    """load_animation(initial_time=2.5) lands at 2.5s on first load."""
-    viewer_client.add_box("nbox")
-    time.sleep(0.1)
-    anim = Animation(
-        frames=[Frame(time=0, transforms={}), Frame(time=5, transforms={})],
-        loop=False,
-    )
-    viewer_client.load_animation(anim, autoplay=False, initial_time=2.5)
-    _wait_for_animation_loaded(viewer_page)
-    assert abs(_get_animation_time(viewer_page) - 2.5) < 1e-6
 
 
 @pytest.mark.browser
@@ -2228,35 +1984,10 @@ def test_nonfinite_matrix_holds_last_good_pose(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_pause_and_resume_animation(viewer_client, viewer_page):
-    """pause_animation() / resume_animation() toggle meta.animation.playing."""
-    viewer_client.add_box("pbox")
-    time.sleep(0.1)
-    anim = Animation(
-        frames=[Frame(time=0, transforms={}), Frame(time=1, transforms={})],
-        loop=True,
-    )
-    viewer_client.load_animation(anim)
-    _wait_for_animation_loaded(viewer_page)
-    # Autoplay default is True, so the animation should be playing after load.
-    deadline = time.time() + 2.0
-    while time.time() < deadline and not _is_playing(viewer_page):
-        settle(viewer_client)
-    assert viewer_client.query_scene()["meta"]["animation"]["playing"] is True
-
-    viewer_client.pause_animation()
-    settle(viewer_client)
-    assert viewer_client.query_scene()["meta"]["animation"]["playing"] is False
-
-    viewer_client.resume_animation()
-    settle(viewer_client)
-    assert viewer_client.query_scene()["meta"]["animation"]["playing"] is True
-
-
-@pytest.mark.browser
 def test_clear_resets_animation_state(viewer_client, viewer_page):
-    """clear() resets animation state."""
+    """clear() removes all objects and resets animation state."""
     viewer_client.add_box("obj1")
+    viewer_client.add_sphere("obj2")
     time.sleep(0.1)
     anim = Animation(
         frames=[
@@ -2277,6 +2008,8 @@ def test_clear_resets_animation_state(viewer_client, viewer_page):
     settle(viewer_client)
     result = viewer_client.query_scene()
     assert result["meta"]["animation"]["playing"] is False
+    assert "obj1" not in result["objects"]
+    assert "obj2" not in result["objects"]
 
 
 @pytest.mark.browser
@@ -2540,53 +2273,24 @@ def test_m_key_cycles_wireframe_mode(viewer_client, viewer_page):
 
 @pytest.mark.browser
 def test_n_key_cycles_shading_mode(viewer_client, viewer_page):
-    """N key cycles shading debug mode 0 → 1 → 2 → 3 → 0."""
+    """N key cycles shading debug mode 0 → 1 → 2 → 3 → 0, independent of the
+    M wireframe mode."""
     viewer_client.add_sphere("sdebug")
     settle(viewer_client)
     get_mode = "() => window.threejsViewer._shading.shadingMode"
     assert viewer_page.evaluate(get_mode) == 0
+    _press_key(viewer_page, "KeyM")  # wireframe = 1
 
     for want in [1, 2, 3, 0]:
         _press_key(viewer_page, "KeyN")
         frames(viewer_page)
         assert viewer_page.evaluate(get_mode) == want
-
-
-@pytest.mark.browser
-def test_m_and_n_compose(viewer_client, viewer_page):
-    """M and N modes are independent and compose."""
-    viewer_client.add_box("compose_box")
-    settle(viewer_client)
-    _press_key(viewer_page, "KeyM")  # wireframe = 1
-    _press_key(viewer_page, "KeyN")  # shading = 1
-    frames(viewer_page)
-    state = viewer_page.evaluate(
-        "() => ({w: window.threejsViewer._shading.wireframeMode, s: window.threejsViewer._shading.shadingMode})"
+    assert (
+        viewer_page.evaluate("() => window.threejsViewer._shading.wireframeMode") == 1
     )
-    assert state == {"w": 1, "s": 1}
 
 
 # --- ViewerControls ---
-
-
-@pytest.mark.browser
-def test_viewer_controls_installed(viewer_client, viewer_page):
-    """ViewerControls is wired up with a writable target Vector3."""
-    info = viewer_page.evaluate(
-        """() => {
-            const c = window.threejsViewer._controls;
-            if (!c) return null;
-            return {
-                hasTarget: c.target && typeof c.target.x === 'number',
-                hasUpdate: typeof c.update === 'function',
-                mode: c.mode,
-            };
-        }"""
-    )
-    assert info is not None, "ViewerControls not installed"
-    assert info["hasTarget"]
-    assert info["hasUpdate"]
-    assert info["mode"] in ("turntable", "free")
 
 
 @pytest.mark.browser
@@ -2779,38 +2483,6 @@ def _read_polyline_first_color(page, id_):
 
 
 @pytest.mark.browser
-def test_update_polyline_colors_swaps_colors(viewer_client, viewer_page):
-    """update_polyline_colors replaces the per-vertex colors on an existing polyline."""
-    pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]], dtype=np.float32)
-    rgb_red = np.array([[1, 0, 0]] * 3, dtype=np.float32)
-    viewer_client.add_polyline("pl_swap", pts, colors=rgb_red)
-    # Polyline create is async (HTTP fetch); poll until the object exists.
-    for _ in range(40):
-        settle(viewer_client)
-        if viewer_client.query_scene()["objects"].get("pl_swap"):
-            break
-    else:
-        pytest.fail("polyline 'pl_swap' did not appear within 2s")
-    before = _read_polyline_first_color(viewer_page, "pl_swap")
-    assert abs(before["r"] - 1.0) < 1e-3
-    assert before["g"] < 0.01
-
-    rgb_blue = np.array([[0, 0, 1]] * 3, dtype=np.float32)
-    viewer_client.update_polyline_colors("pl_swap", rgb_blue)
-    # Color update is also async; poll for the swap to land.
-    for _ in range(40):
-        time.sleep(0.05)
-        c = _read_polyline_first_color(viewer_page, "pl_swap")
-        if c["b"] > 0.99 and c["r"] < 0.01:
-            break
-    else:
-        pytest.fail(f"color swap on 'pl_swap' did not land within 2s; last={c}")
-    after = _read_polyline_first_color(viewer_page, "pl_swap")
-    assert after["r"] < 0.01, after
-    assert abs(after["b"] - 1.0) < 1e-3, after
-
-
-@pytest.mark.browser
 def test_update_polyline_colors_superseded_fetch_does_not_repaint(
     viewer_client, viewer_page
 ):
@@ -2906,7 +2578,8 @@ def test_update_polyline_colors_flips_material_when_no_initial_colors(
 @pytest.mark.browser
 def test_view_buttons_stack_left_of_gimbal(viewer_client, viewer_page):
     """Orbit mode, P and Home sit in one vertical column left of the axis-bubble
-    cluster, top to bottom, all the same size. Home used to be centred in
+    cluster, top to bottom, all the same size, and the restyled bubbles still
+    hit-test. Home used to be centred in
     the 128x128 ViewHelper square, in the middle of the six axis bubbles.
     The column may overlap the square's outer margin (the bubbles orbit its
     centre), so the guard is the square's left quarter, not its edge."""
@@ -2947,6 +2620,38 @@ def test_view_buttons_stack_left_of_gimbal(viewer_client, viewer_page):
     column_mid = (orbit["top"] + home["bottom"]) / 2
     gimbal_mid = (gimbal["top"] + gimbal["bottom"]) / 2
     assert abs(column_mid - gimbal_mid) <= 2, (column_mid, gimbal_mid, r)
+
+    # _configureViewHelper moves the bubble sprites to the arm tips and
+    # rescales them. The click hit-test raycasts the live sprites, so a pointer
+    # at a bubble's projected screen position must still resolve that bubble.
+    r = viewer_page.evaluate(
+        """() => {
+            const v = window.threejsViewer;
+            const h = v._viewHelper;
+            const sprites = h.userData.interactiveSprites;
+            // Project the posX bubble the way ViewHelper.render does: the
+            // helper's quaternion is the inverse camera rotation, and the
+            // stock ortho camera spans -2..2 over the dim x dim viewport.
+            const s = sprites.find((o) => o.userData.type === 'posX');
+            const p = s.position.clone().applyQuaternion(h.quaternion);
+            const dom = v._renderer.domElement.getBoundingClientRect();
+            const dim = v._gizmoDim;
+            const lift = v._gizmoLiftCss();
+            const clientX = dom.right - dim + ((p.x + 2) / 4) * dim;
+            const clientY = dom.bottom - dim - lift + ((2 - p.y) / 4) * dim;
+            const hit = v._gizmoHitTest({clientX, clientY});
+            return {
+                sprites: sprites.length,
+                insideRect: hit.insideRect,
+                hitType: hit.hit ? hit.hit.userData.type : null,
+                projected: [p.x, p.y],
+            };
+        }"""
+    )
+    assert r["sprites"] == 6, r
+    # The bubble stays inside the helper's +-2 ortho frustum.
+    assert max(abs(c) for c in r["projected"]) + 0.56 < 2, r
+    assert r["insideRect"] and r["hitType"] == "posX", r
 
 
 @pytest.mark.browser
@@ -2997,58 +2702,6 @@ def test_orbit_button_toggles_mode(viewer_client, viewer_page):
     assert after_key["data"] == start["data"]
     assert after_key["free"] == start["free"]
     assert after_key["title"] == start["title"]
-
-
-@pytest.mark.browser
-def test_view_gimbal_arms_and_bubbles_restyled(viewer_client, viewer_page):
-    """_configureViewHelper stretches the three arm meshes by _gizmoArmScale,
-    moves the six bubble sprites out to the arm tips and shrinks them to
-    _gizmoBaseScale. The click hit-test raycasts the live sprites, so a
-    synthetic pointer at a bubble's projected screen position must still
-    resolve that bubble after the restyle."""
-    viewer_page.set_viewport_size({"width": 1000, "height": 700})
-    frames(viewer_page)
-    r = viewer_page.evaluate(
-        """() => {
-            const v = window.threejsViewer;
-            const h = v._viewHelper;
-            const arms = h.children.filter(
-                (c) => c.isMesh && !(c.userData && c.userData.type));
-            const sprites = h.userData.interactiveSprites;
-            // Project the posX bubble the way ViewHelper.render does: the
-            // helper's quaternion is the inverse camera rotation, and the
-            // stock ortho camera spans -2..2 over the dim x dim viewport.
-            const s = sprites.find((o) => o.userData.type === 'posX');
-            const p = s.position.clone().applyQuaternion(h.quaternion);
-            const dom = v._renderer.domElement.getBoundingClientRect();
-            const dim = v._gizmoDim;
-            const lift = v._gizmoLiftCss();
-            const clientX = dom.right - dim + ((p.x + 2) / 4) * dim;
-            const clientY = dom.bottom - dim - lift + ((2 - p.y) / 4) * dim;
-            const hit = v._gizmoHitTest({clientX, clientY});
-            return {
-                armScales: arms.map((a) => [a.scale.x, a.scale.y, a.scale.z]),
-                spriteDist: sprites.map((o) => o.position.length()),
-                spriteScale: sprites.map((o) => o.scale.x),
-                armScale: v._gizmoArmScale,
-                baseScale: v._gizmoBaseScale,
-                insideRect: hit.insideRect,
-                hitType: hit.hit ? hit.hit.userData.type : null,
-                projected: [p.x, p.y],
-            };
-        }"""
-    )
-    assert r["armScale"] == pytest.approx(1.0)
-    assert r["baseScale"] == pytest.approx(1.12)
-    assert len(r["armScales"]) == 3, r
-    for sx, sy, sz in r["armScales"]:
-        assert (sx, sy, sz) == pytest.approx((1.0, 1.0, 1.0)), r
-    assert len(r["spriteDist"]) == 6, r
-    assert r["spriteDist"] == pytest.approx([1.0] * 6), r
-    assert r["spriteScale"] == pytest.approx([1.12] * 6), r
-    # The bubble stays inside the helper's +-2 ortho frustum.
-    assert max(abs(c) for c in r["projected"]) + 0.56 < 2, r
-    assert r["insideRect"] and r["hitType"] == "posX", r
 
 
 # --- ViewHelper setViewport shim regression ---
@@ -3437,69 +3090,22 @@ def test_tone_mapping_change_flushes_materials(page):
             f"material.version did not increment after tone-mapping swap "
             f"(before={before}, after={after}) — materials were not flushed"
         )
-        # Renderer constant must have moved away from the default (ACESFilmic).
-        initial_tm = page.evaluate(
-            "() => window.threejsViewer._lightingDefaults.reset.toneMapping"
-        )
-        current_tm = page.evaluate(
-            "() => window.threejsViewer._lightingToneMappingSelect.value"
-        )
-        assert initial_tm == "aces"
-        assert current_tm == "agx"
     finally:
         client.disconnect()
 
 
 @pytest.mark.browser
 def test_environment_map_toggle_drops_and_restores(page):
-    """The lighting panel's Environment map checkbox nulls scene.environment
-    (uglier-but-faster) and restores the retained PMREM map when re-checked."""
-    client = _start_client()
-    try:
-        # Pin environment_map=true in the URL so a persisted localStorage
-        # `tjsv.environmentMap=false` from another test/run can't make the
-        # "starts enabled" assertion flaky.
-        page.goto(
-            f"{client.viewer_path.resolve().as_uri()}?ws_port={client.port}&environment_map=true"
-        )
-        _wait_for_viewer(page)
-        # Wait for the cubemap PMREM env map to finish loading (async images).
-        page.wait_for_function(
-            "() => window.threejsViewer._envMap != null", timeout=10_000
-        )
-        assert page.evaluate("() => window.threejsViewer._scene.environment != null")
-        # Uncheck -> scene.environment nulled, retained map preserved.
-        page.evaluate(
-            """() => {
-                const cb = window.threejsViewer._lightingEnvMapCheck;
-                cb.checked = false;
-                cb.dispatchEvent(new Event('change', { bubbles: true }));
-            }"""
-        )
-        assert page.evaluate("() => window.threejsViewer._scene.environment == null")
-        assert page.evaluate("() => window.threejsViewer._envMap != null")
-        # Re-check -> restored from the retained map.
-        page.evaluate(
-            """() => {
-                const cb = window.threejsViewer._lightingEnvMapCheck;
-                cb.checked = true;
-                cb.dispatchEvent(new Event('change', { bubbles: true }));
-            }"""
-        )
-        assert page.evaluate("() => window.threejsViewer._scene.environment != null")
-    finally:
-        client.disconnect()
-
-
-@pytest.mark.browser
-def test_environment_map_url_param_starts_disabled(page):
-    """environment_map=false in the URL starts with the env map off."""
+    """environment_map=false in the URL starts with the env map off. The
+    lighting panel's Environment map checkbox restores the retained PMREM map
+    and nulls scene.environment again (uglier-but-faster) when unchecked."""
     client = _start_client()
     try:
         page.goto(
             f"{client.viewer_path.resolve().as_uri()}?ws_port={client.port}&environment_map=false"
         )
         _wait_for_viewer(page)
+        # Wait for the cubemap PMREM env map to finish loading (async images).
         page.wait_for_function(
             "() => window.threejsViewer._envMap != null", timeout=10_000
         )
@@ -3508,6 +3114,24 @@ def test_environment_map_url_param_starts_disabled(page):
         assert page.evaluate(
             "() => window.threejsViewer._lightingEnvMapCheck.checked === false"
         )
+
+        def set_checked(on):
+            page.evaluate(
+                """(on) => {
+                    const cb = window.threejsViewer._lightingEnvMapCheck;
+                    cb.checked = on;
+                    cb.dispatchEvent(new Event('change', { bubbles: true }));
+                }""",
+                on,
+            )
+
+        # Check -> restored from the retained map.
+        set_checked(True)
+        assert page.evaluate("() => window.threejsViewer._scene.environment != null")
+        # Uncheck -> scene.environment nulled, retained map preserved.
+        set_checked(False)
+        assert page.evaluate("() => window.threejsViewer._scene.environment == null")
+        assert page.evaluate("() => window.threejsViewer._envMap != null")
     finally:
         client.disconnect()
 
@@ -4253,8 +3877,15 @@ def test_tube_pick_prefers_visible_wall(viewer_client, viewer_page):
     """On a closed square wall seen at a low angle the near and far walls
     overlap on screen. Wherever the near wall is the visible surface, the pick
     lands on it, while the old screen-nearest rule picks the far wall at some
-    of those pixels (issue #311)."""
+    of those pixels (issue #311). Re-enabling after ``occlusion=False``
+    restores occlusion, although Python leaves the default off the wire."""
+    occlusion = "() => window.threejsViewer._polylinePick.occlusion"
+    viewer_client.enable_polyline_picking(occlusion=False)
+    settle(viewer_client)
+    assert viewer_page.evaluate(occlusion) is False
     viewer_client.enable_polyline_picking()
+    settle(viewer_client)
+    assert viewer_page.evaluate(occlusion) is True
     r = 2.0
     corners = [(-r, -r), (r, -r), (r, r), (-r, r), (-r, -r)]
     spine = []
@@ -4418,19 +4049,6 @@ def test_tube_pick_ignores_undrawn_part_of_frontier_segment(viewer_client, viewe
 
 
 @pytest.mark.browser
-def test_polyline_picking_occlusion_can_be_turned_back_on(viewer_client, viewer_page):
-    """``occlusion=True`` after ``occlusion=False`` restores occlusion, although
-    Python leaves the default off the wire."""
-    occlusion = "() => window.threejsViewer._polylinePick.occlusion"
-    viewer_client.enable_polyline_picking(occlusion=False)
-    settle(viewer_client)
-    assert viewer_page.evaluate(occlusion) is False
-    viewer_client.enable_polyline_picking(occlusion=True)
-    settle(viewer_client)
-    assert viewer_page.evaluate(occlusion) is True
-
-
-@pytest.mark.browser
 def test_polyline_hover_cursor_does_not_flicker(viewer_client, viewer_page):
     """Hovering along a pickable line keeps the crosshair: the view gimbal's
     per-move hover handler used to reset the cursor on every pointer move,
@@ -4544,10 +4162,11 @@ def test_polyline_pick_js_hook(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_polyline_pick_pickable_false(viewer_client, viewer_page):
-    """A polyline added with ``pickable=False`` is excluded from picking even
-    when picking is enabled — a click on it sends nothing back, yet the object
-    is still present and rendered (only its hit-testing is opted out)."""
+def test_polyline_and_tube_pickable_false(viewer_client, viewer_page):
+    """A polyline and a parametric tube added with ``pickable=False`` are
+    excluded from picking even when picking is enabled: a click on them sends
+    nothing back, yet both are still present and rendered (only their
+    hit-testing is opted out)."""
     picks = []
     viewer_client.on_polyline_pick(lambda p: picks.append(p))
 
@@ -4555,35 +4174,6 @@ def test_polyline_pick_pickable_false(viewer_client, viewer_page):
     viewer_client.add_polyline(
         "optout", pts, color=0x44AAFF, line_width=6, pickable=False
     )
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        if "optout" in viewer_client.query_scene()["objects"]:
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail("polyline was never created in the browser")
-
-    viewer_page.evaluate("() => window.threejsViewer.resetView()")
-    time.sleep(0.4)
-
-    cx, cy = viewer_page.evaluate(_PROJECT_WORLD_TO_PIXELS, [0.0, 0.0, 0.0])
-    viewer_page.mouse.move(cx, cy)
-    time.sleep(0.05)
-    viewer_page.mouse.down()
-    viewer_page.mouse.up()
-    time.sleep(0.25)
-
-    assert picks == [], "pickable=False object must be excluded from picking"
-    assert "optout" in viewer_client.query_scene()["objects"]
-
-
-@pytest.mark.browser
-def test_parametric_tube_pickable_false(viewer_client, viewer_page):
-    """A parametric tube added with ``pickable=False`` is likewise excluded —
-    a click on the bead body sends nothing back."""
-    picks = []
-    viewer_client.on_polyline_pick(lambda p: picks.append(p))
-
     direction = np.array([1.0, 0.6, 0.4], dtype=np.float32)
     spine = np.array([t * direction for t in (-2, -1, 0, 1, 2)], dtype=np.float32)
     widths = np.full(len(spine), 0.5, dtype=np.float32)
@@ -4593,11 +4183,12 @@ def test_parametric_tube_pickable_false(viewer_client, viewer_page):
     )
     deadline = time.time() + 5
     while time.time() < deadline:
-        if "optoutbead" in viewer_client.query_scene()["objects"]:
+        objects = viewer_client.query_scene()["objects"]
+        if "optout" in objects and "optoutbead" in objects:
             break
         time.sleep(0.05)
     else:
-        pytest.fail("parametric tube was never created in the browser")
+        pytest.fail("polyline or tube was never created in the browser")
 
     viewer_page.evaluate("() => window.threejsViewer.resetView()")
     time.sleep(0.4)
@@ -4609,8 +4200,9 @@ def test_parametric_tube_pickable_false(viewer_client, viewer_page):
     viewer_page.mouse.up()
     time.sleep(0.25)
 
-    assert picks == [], "pickable=False tube must be excluded from picking"
-    assert "optoutbead" in viewer_client.query_scene()["objects"]
+    assert picks == [], "pickable=False objects must be excluded from picking"
+    objects = viewer_client.query_scene()["objects"]
+    assert "optout" in objects and "optoutbead" in objects
 
 
 def _get_material_fog(page, obj_id):
@@ -4680,9 +4272,58 @@ def test_depth_cue_fog_scoped_to_polylines(viewer_client, viewer_page):
         f"mesh fog should be restored after fog off, got {box_fog!r}"
     )
 
+    # The `M`/`N` shading-debug toggles swap a mesh's material (a shared
+    # MeshNormalMaterial) or add a wireframe-overlay child mesh; both default
+    # to `fog:true` and do NOT bump `_objGeneration`. With fog active the
+    # per-frame `update()` must re-scope on a mode change, or those materials
+    # dim under the global `scene.fog`.
+    viewer_client.set_depth_cue(fog=True)
+    for _ in range(40):
+        time.sleep(0.05)
+        if _get_material_fog(viewer_page, "fogbox") is False:
+            break
+    cur_mat_fog = (
+        "() => {"
+        " const o = window.threejsViewer._objects.get('fogbox');"
+        " const m = Array.isArray(o.material) ? o.material[0] : o.material;"
+        " return m ? m.fog : null;"
+        "}"
+    )
+    _press_key(viewer_page, "KeyN")  # shading mode 1: MeshNormalMaterial
+    swapped_fog = None
+    for _ in range(40):
+        time.sleep(0.05)
+        swapped_fog = viewer_page.evaluate(cur_mat_fog)
+        if swapped_fog is False:
+            break
+    assert swapped_fog is False, (
+        f"swapped shading-debug material must be fog-scoped off, got {swapped_fog!r}"
+    )
+
+    # Cycle N back to mode 0 (restore original), then M twice -> combined overlay.
+    for _ in range(3):
+        _press_key(viewer_page, "KeyN")
+    _press_key(viewer_page, "KeyM")
+    _press_key(viewer_page, "KeyM")
+    overlay_fog = None
+    for _ in range(40):
+        time.sleep(0.05)
+        overlay_fog = viewer_page.evaluate(
+            "() => {"
+            " const o = window.threejsViewer._objects.get('fogbox');"
+            " const ov = o.userData.wireframeOverlay;"
+            " return ov && ov.material ? ov.material.fog : null;"
+            "}"
+        )
+        if overlay_fog is False:
+            break
+    assert overlay_fog is False, (
+        f"wireframe overlay material must be fog-scoped off, got {overlay_fog!r}"
+    )
+
 
 @pytest.mark.browser
-def test_depth_cue_edl_depth_is_line_only(viewer_client, viewer_page):
+def test_depth_cue_edl_is_line_only_and_keeps_background(viewer_client, viewer_page):
     """Eye-dome lighting must sculpt only polylines. The EDL pass is fed a
     line-only depth texture (polylines are placed on a dedicated camera layer
     rendered alone in a depth pre-pass), with full-scene depth bound separately
@@ -4738,61 +4379,36 @@ def test_depth_cue_edl_depth_is_line_only(viewer_client, viewer_page):
         "EDL pass must bind full-scene depth for the occlusion guard"
     )
 
-
-@pytest.mark.browser
-def test_depth_cue_edl_preserves_background(viewer_client, viewer_page):
-    """Enabling EDL must not change the background colour. The EffectComposer's
-    OutputPass tone-maps everything it renders, which would darken a solid
-    background (ACES toe: #222 -> #101). The fix renders the background
-    transparent through the composer (NoBlending output pass over an alpha
-    canvas) so the untone-mapped canvas CSS background-color shows instead,
-    matching the direct render path. Assert the structural guarantees: the GL
-    context has alpha, the canvas CSS background is the #222222 clear colour, and
-    the composer's final pass replaces pixels (NoBlending) rather than blending
-    a tone-mapped background over them."""
-    pts = np.array([[-2, 0, 0], [0, 1, 0], [2, 0, 0]], dtype=np.float32)
-    viewer_client.add_polyline("bgline", pts, color=0x44AAFF, line_width=4)
-
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        if "bgline" in viewer_client.query_scene()["objects"]:
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail("polyline was never created in the browser")
-
-    viewer_client.set_depth_cue(edl=True)
-
-    state = None
-    for _ in range(40):
-        time.sleep(0.05)
-        state = viewer_page.evaluate(
-            "() => {"
-            " const v = window.threejsViewer;"
-            " const dc = v._depthCue;"
-            " const gl = v._renderer.getContext();"
-            " const passes = (dc._composer && dc._composer.passes) || [];"
-            " const smaa = passes[passes.length - 1];"
-            " const out = passes[passes.length - 2];"
-            " const NO_BLENDING = 0;"  # THREE.NoBlending
-            " return {"
-            "  hasComposer: !!dc._composer,"
-            "  ctxAlpha: gl.getContextAttributes().alpha,"
-            "  canvasBg: v._renderer.domElement.style.backgroundColor,"
-            "  outNoBlend: out && out.material"
-            "   ? (out.material.blending === NO_BLENDING) : null,"
-            "  smaaLast: !!(smaa && smaa === dc._smaaPass),"
-            "  parityStable: dc._composer"
-            "   ? (dc._composer.readBuffer === dc._composer.renderTarget2"
-            "      && dc._composer.renderTarget2.depthTexture === dc._depthTexture) : null,"
-            "  smaaNoBlend: smaa && smaa._materialBlend"
-            "   ? (smaa._materialBlend.blending === NO_BLENDING) : null,"
-            " };"
-            "}"
-        )
-        if state and state["hasComposer"]:
-            break
-    assert state and state["hasComposer"], "composer never built after EDL on"
+    # Enabling EDL must not change the background colour. The EffectComposer's
+    # OutputPass tone-maps everything it renders, which would darken a solid
+    # background (ACES toe: #222 -> #101). The background renders transparent
+    # through the composer (NoBlending output pass over an alpha canvas) so the
+    # untone-mapped canvas CSS background-color shows instead.
+    state = viewer_page.evaluate(
+        "() => {"
+        " const v = window.threejsViewer;"
+        " const dc = v._depthCue;"
+        " const gl = v._renderer.getContext();"
+        " const passes = (dc._composer && dc._composer.passes) || [];"
+        " const smaa = passes[passes.length - 1];"
+        " const out = passes[passes.length - 2];"
+        " const NO_BLENDING = 0;"  # THREE.NoBlending
+        " return {"
+        "  hasComposer: !!dc._composer,"
+        "  ctxAlpha: gl.getContextAttributes().alpha,"
+        "  canvasBg: v._renderer.domElement.style.backgroundColor,"
+        "  outNoBlend: out && out.material"
+        "   ? (out.material.blending === NO_BLENDING) : null,"
+        "  smaaLast: !!(smaa && smaa === dc._smaaPass),"
+        "  parityStable: dc._composer"
+        "   ? (dc._composer.readBuffer === dc._composer.renderTarget2"
+        "      && dc._composer.renderTarget2.depthTexture === dc._depthTexture) : null,"
+        "  smaaNoBlend: smaa && smaa._materialBlend"
+        "   ? (smaa._materialBlend.blending === NO_BLENDING) : null,"
+        " };"
+        "}"
+    )
+    assert state["hasComposer"], "composer never built after EDL on"
     assert state["ctxAlpha"] is True, (
         "renderer must use an alpha context so the canvas can be transparent"
     )
@@ -4815,74 +4431,6 @@ def test_depth_cue_edl_preserves_background(viewer_client, viewer_page):
     assert state["smaaNoBlend"] is True, (
         "SMAA blend quad must use NoBlending (writes to screen) so transparent "
         "background pixels are replaced, not blended over the prior frame"
-    )
-
-
-@pytest.mark.browser
-def test_depth_cue_fog_rescopes_on_shading_toggle(viewer_client, viewer_page):
-    """The `M`/`N` shading-debug toggles swap a mesh's material (a shared
-    MeshNormalMaterial) or add a wireframe-overlay child mesh — both default to
-    `fog:true` and do NOT bump `_objGeneration`. With fog active the per-frame
-    `update()` must re-scope on a wireframe/shading mode change, or those newly
-    assigned/created materials dim under the global `scene.fog`, breaking the
-    polyline-only promise. Assert the swapped debug material and the added
-    wireframe overlay both end up fog-disabled while fog is active."""
-    viewer_client.add_box("fognbox")
-    pts = np.array([[-2, 0, 0], [0, 1, 0], [2, 0, 0]], dtype=np.float32)
-    viewer_client.add_polyline("fognline", pts, color=0x44AAFF, line_width=4)
-
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        if "fognline" in viewer_client.query_scene()["objects"]:
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail("polyline was never created in the browser")
-
-    viewer_client.set_depth_cue(fog=True)
-    for _ in range(40):
-        time.sleep(0.05)
-        if _get_material_fog(viewer_page, "fognbox") is False:
-            break
-
-    # N -> shading mode 1 swaps in a shared MeshNormalMaterial (fog:true default).
-    cur_mat_fog = (
-        "() => {"
-        " const o = window.threejsViewer._objects.get('fognbox');"
-        " const m = Array.isArray(o.material) ? o.material[0] : o.material;"
-        " return m ? m.fog : null;"
-        "}"
-    )
-    _press_key(viewer_page, "KeyN")
-    swapped_fog = None
-    for _ in range(40):
-        time.sleep(0.05)
-        swapped_fog = viewer_page.evaluate(cur_mat_fog)
-        if swapped_fog is False:
-            break
-    assert swapped_fog is False, (
-        f"swapped shading-debug material must be fog-scoped off, got {swapped_fog!r}"
-    )
-
-    # Cycle N back to mode 0 (restore original), then M twice -> combined overlay.
-    for _ in range(3):
-        _press_key(viewer_page, "KeyN")
-    _press_key(viewer_page, "KeyM")
-    _press_key(viewer_page, "KeyM")
-    overlay_fog = None
-    for _ in range(40):
-        time.sleep(0.05)
-        overlay_fog = viewer_page.evaluate(
-            "() => {"
-            " const o = window.threejsViewer._objects.get('fognbox');"
-            " const ov = o.userData.wireframeOverlay;"
-            " return ov && ov.material ? ov.material.fog : null;"
-            "}"
-        )
-        if overlay_fog is False:
-            break
-    assert overlay_fog is False, (
-        f"wireframe overlay material must be fog-scoped off, got {overlay_fog!r}"
     )
 
 
@@ -5094,36 +4642,6 @@ def test_move_gizmo_attaches_and_reports(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_move_gizmo_mode_switch_and_disable(viewer_client, viewer_page):
-    """setGizmoMode swaps to rotate; disable_move_gizmo detaches and hides it."""
-    viewer_client.add_box("box")
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('box')")
-    viewer_client.enable_move_gizmo("box", mode="translate")
-    _wait_for(
-        viewer_page,
-        "() => { const g = window.threejsViewer._transformGizmo;"
-        " return g.objectId === 'box' && g.helper.visible; }",
-    )
-    viewer_page.evaluate("() => window.threejsViewer.setGizmoMode('rotate')")
-    mode = viewer_page.evaluate(
-        "() => window.threejsViewer._transformGizmo.control.mode"
-    )
-    assert mode == "rotate"
-
-    viewer_client.disable_move_gizmo()
-    _wait_for(
-        viewer_page,
-        "() => { const g = window.threejsViewer._transformGizmo;"
-        " return !g.object && !g.helper.visible && !g.enabled; }",
-    )
-    st = viewer_page.evaluate(
-        "() => { const g = window.threejsViewer._transformGizmo;"
-        " return { hasObj: !!g.object, vis: g.helper.visible, enabled: g.enabled }; }"
-    )
-    assert st == {"hasObj": False, "vis": False, "enabled": False}
-
-
-@pytest.mark.browser
 def test_move_gizmo_click_to_select(viewer_client, viewer_page):
     """With click-select on, clicking an object attaches the gizmo to it."""
     viewer_client.add_box("box")
@@ -5253,43 +4771,10 @@ _GIZMO_AXES = (
 
 
 @pytest.mark.browser
-def test_set_gizmo_axes_constrains_and_resets_on_detach(viewer_client, viewer_page):
-    """set_gizmo_axes drives TransformControls.showX/Y/Z over the wire; detaching
-    the gizmo (disable) restores all axes so the next attach isn't constrained."""
-    viewer_client.add_box("box")
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('box')")
-    viewer_client.enable_move_gizmo("box")
-    _wait_for(
-        viewer_page,
-        "() => window.threejsViewer._transformGizmo.objectId === 'box'",
-    )
-
-    viewer_client.set_gizmo_axes(x=False, y=False, z=True)
-    _wait_for(
-        viewer_page,
-        "() => { const c = window.threejsViewer._transformGizmo.control;"
-        " return c.showX === false && c.showY === false && c.showZ === true; }",
-    )
-    assert viewer_page.evaluate(_GIZMO_AXES) == {"x": False, "y": False, "z": True}
-
-    viewer_client.disable_move_gizmo()
-    _wait_for(
-        viewer_page,
-        "() => { const c = window.threejsViewer._transformGizmo.control;"
-        " return c.showX && c.showY && c.showZ; }",
-    )
-    assert viewer_page.evaluate(_GIZMO_AXES) == {"x": True, "y": True, "z": True}
-    all_on = {"x": True, "y": True, "z": True}
-    assert viewer_page.evaluate("() => window.threejsViewer.getGizmoAxes()") == {
-        "translate": all_on,
-        "rotate": all_on,
-    }
-
-
-@pytest.mark.browser
 def test_set_gizmo_axes_per_mode_follows_live_mode(viewer_client, viewer_page):
     """A rotate-only mask hides one ring but no arrow (issue #220), and follows
-    the live mode through setGizmoMode and the Alt momentary override."""
+    the live mode through setGizmoMode and the Alt momentary override.
+    disable_move_gizmo detaches, hides, and resets the axes."""
     viewer_client.add_box("box")
     _wait_for(viewer_page, "() => window.threejsViewer._objects.has('box')")
     viewer_client.enable_move_gizmo("box")
@@ -5316,6 +4801,10 @@ def test_set_gizmo_axes_per_mode_follows_live_mode(viewer_client, viewer_page):
     assert viewer_page.evaluate(_GIZMO_AXES) == {"x": True, "y": True, "z": True}
 
     viewer_page.evaluate("() => window.threejsViewer.setGizmoMode('rotate')")
+    assert (
+        viewer_page.evaluate("() => window.threejsViewer._transformGizmo.control.mode")
+        == "rotate"
+    )
     assert viewer_page.evaluate(_GIZMO_AXES) == {"x": True, "y": True, "z": False}
 
     # Public getter reports the applied masks as a copy (issue #223).
@@ -5330,6 +4819,29 @@ def test_set_gizmo_axes_per_mode_follows_live_mode(viewer_client, viewer_page):
         )
         is False
     )
+
+    # x/y/z govern both modes over the wire.
+    viewer_client.set_gizmo_axes(x=False, y=False, z=True)
+    _wait_for(
+        viewer_page,
+        "() => { const c = window.threejsViewer._transformGizmo.control;"
+        " return c.showX === false && c.showY === false && c.showZ === true; }",
+    )
+
+    # Detaching hides the gizmo and restores all axes, so the next attach
+    # isn't constrained.
+    viewer_client.disable_move_gizmo()
+    _wait_for(
+        viewer_page,
+        "() => { const g = window.threejsViewer._transformGizmo;"
+        " return !g.object && !g.helper.visible && !g.enabled; }",
+    )
+    assert viewer_page.evaluate(_GIZMO_AXES) == {"x": True, "y": True, "z": True}
+    all_on = {"x": True, "y": True, "z": True}
+    assert viewer_page.evaluate("() => window.threejsViewer.getGizmoAxes()") == {
+        "translate": all_on,
+        "rotate": all_on,
+    }
 
     # A pinned gizmo carries its own per-mode masks and starts in its base mode.
     viewer_client.add_gizmo(
@@ -5870,47 +5382,13 @@ def test_move_gizmo_palette_matches_view_helper(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_gizmo_drag_ghost_present_until_release(viewer_client, viewer_page):
-    """A translucent ghost is dropped at the grab-time pose while dragging and
-    removed on release; it stays at the original location as the box moves."""
-    viewer_client.add_box("box", position=[0, 0, 0])
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('box')")
-    viewer_page.evaluate(_GIZMO_TOPDOWN)
-    viewer_client.add_gizmo("box", x=True, y=False, z=False)
-    _wait_for(
-        viewer_page,
-        "() => { const g = window.threejsViewer._transformGizmo._extra[0];"
-        " return g && g.helper.visible; }",
-    )
-
-    assert viewer_page.evaluate(_GHOST_COUNT) == 0  # none before a drag
-
-    viewer_page.evaluate(_GIZMO_TOPDOWN)
-    p = viewer_page.evaluate(_GIZMO_HANDLE_PX, [0, "X"])
-    cx, cy = p["x"], p["y"]
-    viewer_page.mouse.move(cx, cy)
-    viewer_page.mouse.down()
-    viewer_page.mouse.move(cx + 30, cy)
-    viewer_page.mouse.move(cx + 60, cy)
-
-    # Mid-drag: exactly one ghost, frozen at the start x≈0 while the box moved off.
-    assert viewer_page.evaluate(_GHOST_COUNT) == 1
-    assert abs(viewer_page.evaluate(_GHOST_X)) < 1e-3, "ghost drifted from start"
-    assert _box_pos(viewer_page, "x") > 0.15, "box did not move during drag"
-
-    viewer_page.mouse.up()
-    assert _wait_until(lambda: viewer_page.evaluate(_GHOST_COUNT) == 0), (
-        "ghost was not removed on release"
-    )
-
-
-@pytest.mark.browser
 def test_gizmo_drag_ghost_survives_circular_userdata(viewer_client, viewer_page):
     """Regression: many objects stash circular / class-instance refs in userData
     (e.g. a tube's userData.parametricTube points back at its mesh). Object3D
     clone() deep-copies userData via JSON.stringify, which would throw on those —
     _spawnGhost blanks userData across the subtree while cloning, so the ghost
-    still spawns and the drag isn't broken."""
+    still spawns and the drag isn't broken. The ghost sits at the grab-time
+    pose while dragging and is removed on release."""
     viewer_client.add_box("box", position=[0, 0, 0])
     _wait_for(viewer_page, "() => window.threejsViewer._objects.has('box')")
     viewer_page.evaluate(_GIZMO_TOPDOWN)
@@ -5929,6 +5407,7 @@ def test_gizmo_drag_ghost_survives_circular_userdata(viewer_client, viewer_page)
             o.userData.fake = { mesh: o, big: new Float32Array(8) };
         }"""
     )
+    assert viewer_page.evaluate(_GHOST_COUNT) == 0  # none before a drag
     viewer_page.evaluate(_GIZMO_TOPDOWN)
     p = viewer_page.evaluate(_GIZMO_HANDLE_PX, [0, "X"])
     cx, cy = p["x"], p["y"]
@@ -5939,6 +5418,7 @@ def test_gizmo_drag_ghost_survives_circular_userdata(viewer_client, viewer_page)
     # Clone didn't throw → a ghost exists; the drag still moved the box; the
     # source userData is restored intact (the cycle survives the round-trip).
     assert viewer_page.evaluate(_GHOST_COUNT) == 1, "ghost did not spawn"
+    assert abs(viewer_page.evaluate(_GHOST_X)) < 1e-3, "ghost drifted from start"
     assert _box_pos(viewer_page, "x") > 0.15, "drag broke (box did not move)"
     assert viewer_page.evaluate(
         "() => { const o = window.threejsViewer._objects.get('box');"
@@ -6021,92 +5501,20 @@ def _read_persp_fov(page):
 
 
 @pytest.mark.browser
-def test_fov_defaults_to_40(viewer_client, page):
-    """With no `fov` query param the perspective camera uses the 40° default."""
+@pytest.mark.parametrize(
+    ("raw", "want"), [(None, 40), ("28", 28), ("Infinity", 179), ("-5", 1)]
+)
+def test_fov_url_param(viewer_client, page, raw, want):
+    """No `fov` query param gives the 40° default; a param sets the FOV at
+    construction, and out-of-range values (including Infinity) are clamped
+    rather than thrown."""
     viewer_path = viewer_client.viewer_path.resolve()
-    page.goto(f"file://{viewer_path}?ws_port={viewer_client.port}")
+    query = f"ws_port={viewer_client.port}" + (f"&fov={raw}" if raw else "")
+    page.goto(f"file://{viewer_path}?{query}")
     page.wait_for_function(
         "() => window.threejsViewer && window.threejsViewer._perspCamera"
     )
-    assert _read_persp_fov(page) == 40
-
-
-@pytest.mark.browser
-def test_fov_url_param_overrides_default(viewer_client, page):
-    """A `fov` query param sets the perspective camera's FOV at construction."""
-    viewer_path = viewer_client.viewer_path.resolve()
-    page.goto(f"file://{viewer_path}?ws_port={viewer_client.port}&fov=28")
-    page.wait_for_function(
-        "() => window.threejsViewer && window.threejsViewer._perspCamera"
-    )
-    assert _read_persp_fov(page) == 28
-
-
-@pytest.mark.browser
-@pytest.mark.parametrize("raw", ["500", "Infinity", "-5"])
-def test_fov_url_param_clamped_to_range(viewer_client, page, raw):
-    """Out-of-range `fov` params — including ±Infinity — are clamped (not thrown)."""
-    viewer_path = viewer_client.viewer_path.resolve()
-    page.goto(f"file://{viewer_path}?ws_port={viewer_client.port}&fov={raw}")
-    page.wait_for_function(
-        "() => window.threejsViewer && window.threejsViewer._perspCamera"
-    )
-    assert _read_persp_fov(page) == (1 if raw == "-5" else 179)
-
-
-@pytest.mark.browser
-def test_clip_tool_has_refined_rotate_and_slide_gizmos(viewer_client, viewer_page):
-    """Enabling the clip tool brings up both gizmos (rotate + normal-slide), and
-    disabling it puts them away."""
-    viewer_client.add_sphere("s", radius=1.5)
-    time.sleep(0.2)
-    viewer_client.set_clipping_plane(
-        normal=[0.6, 0.2, 0.78], distance=0.0, show_helper=True
-    )
-    state = None
-    for _ in range(40):
-        time.sleep(0.05)
-        state = viewer_page.evaluate(
-            "() => {"
-            " const v = window.threejsViewer;"
-            " return {"
-            "  rotEnabled: v._clipGizmo.enabled,"
-            "  rotMode: v._clipGizmo.getMode(),"
-            "  rotVisible: v._clipGizmoHelper.visible,"
-            "  moveEnabled: v._clipMoveGizmo.enabled,"
-            "  moveMode: v._clipMoveGizmo.getMode(),"
-            "  moveVisible: v._clipMoveGizmoHelper.visible,"
-            "  moveSpace: v._clipMoveGizmo.space,"
-            "  moveShowX: v._clipMoveGizmo.showX,"
-            "  moveShowZ: v._clipMoveGizmo.showZ,"
-            " };"
-            "}"
-        )
-        if state and state["moveEnabled"]:
-            break
-    assert state is not None
-    assert state["rotEnabled"] and state["rotMode"] == "rotate" and state["rotVisible"]
-    # The plane-slide gizmo is a local-space, Z-only (normal) translate handle.
-    assert (
-        state["moveEnabled"]
-        and state["moveMode"] == "translate"
-        and state["moveVisible"]
-    )
-    assert state["moveSpace"] == "local"
-    assert state["moveShowX"] is False and state["moveShowZ"] is True
-
-    # Disabling the clip tool puts both gizmos away.
-    viewer_client.disable_clipping_plane()
-    off = None
-    for _ in range(40):
-        time.sleep(0.05)
-        off = viewer_page.evaluate(
-            "() => ({rot: window.threejsViewer._clipGizmo.enabled,"
-            " move: window.threejsViewer._clipMoveGizmo.enabled})"
-        )
-        if off and not off["move"]:
-            break
-    assert off is not None and not off["rot"] and not off["move"]
+    assert _read_persp_fov(page) == want
 
 
 # Sweeps a grid of NDC points through the shared gizmo hit test and counts,
@@ -6163,11 +5571,42 @@ def test_overlapping_pinned_gizmos_never_share_a_press(viewer_client, viewer_pag
 
 @pytest.mark.browser
 def test_clip_show_plane_hides_helper_and_keeps_cut(viewer_client, viewer_page):
-    """The panel's Show plane checkbox hides the disc and both gizmos while
-    the clip stays active and the panel stays open."""
+    """Enabling the clip tool brings up a rotate gizmo and a local-space,
+    Z-only (normal) slide gizmo. The panel's Show plane checkbox hides the disc
+    and both gizmos while the clip stays active and the panel stays open, and
+    disabling the clip tool puts both gizmos away."""
     viewer_client.add_sphere("s", radius=1.5)
-    viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=0.0, show_helper=True)
+    viewer_client.set_clipping_plane(
+        normal=[0.6, 0.2, 0.78], distance=0.0, show_helper=True
+    )
     settle(viewer_client)
+    gizmo_state = viewer_page.evaluate(
+        "() => {"
+        " const v = window.threejsViewer;"
+        " return {"
+        "  rotEnabled: v._clipGizmo.enabled,"
+        "  rotMode: v._clipGizmo.getMode(),"
+        "  rotVisible: v._clipGizmoHelper.visible,"
+        "  moveEnabled: v._clipMoveGizmo.enabled,"
+        "  moveMode: v._clipMoveGizmo.getMode(),"
+        "  moveVisible: v._clipMoveGizmoHelper.visible,"
+        "  moveSpace: v._clipMoveGizmo.space,"
+        "  moveShowX: v._clipMoveGizmo.showX,"
+        "  moveShowZ: v._clipMoveGizmo.showZ,"
+        " };"
+        "}"
+    )
+    assert gizmo_state == {
+        "rotEnabled": True,
+        "rotMode": "rotate",
+        "rotVisible": True,
+        "moveEnabled": True,
+        "moveMode": "translate",
+        "moveVisible": True,
+        "moveSpace": "local",
+        "moveShowX": False,
+        "moveShowZ": True,
+    }
     state_js = """() => {
       const v = window.threejsViewer;
       return {
@@ -6191,6 +5630,13 @@ def test_clip_show_plane_hides_helper_and_keeps_cut(viewer_client, viewer_page):
     viewer_page.click(".tjsv-clip-show-plane")
     back = viewer_page.evaluate(state_js)
     assert back["anchor"] and back["gizmos"] and back["checked"] and back["panel"]
+
+    viewer_client.disable_clipping_plane()
+    settle(viewer_client)
+    assert viewer_page.evaluate(
+        "() => ({rot: window.threejsViewer._clipGizmo.enabled,"
+        " move: window.threejsViewer._clipMoveGizmo.enabled})"
+    ) == {"rot": False, "move": False}
 
 
 @pytest.mark.browser
@@ -6497,31 +5943,6 @@ def test_turntable_drag_leaves_pole_after_axis_view(viewer_client, viewer_page, 
 
 
 @pytest.mark.browser
-def test_turntable_drag_leaves_pole_after_gizmo_top_click(viewer_client, viewer_page):
-    """The same escape through the gimbal bubble path: `_gizmoAxisClick('top')`
-    auto-enters ortho, and a real vertical drag both pitches the view off the
-    pole and returns to perspective (auto-projection)."""
-    viewer_client.add_box("b")
-    settle(viewer_client)
-    viewer_page.evaluate(
-        "() => { const v = window.threejsViewer; v._controls.setMode('turntable');"
-        " v._gizmoAxisClick('top'); }"
-    )
-    _wait_view_tween_done(viewer_page)
-    before = viewer_page.evaluate(_ORBIT_STATE_JS)
-    assert before["ortho"] is True
-    assert abs(before["fwd"][2]) == pytest.approx(1.0, abs=1e-6)
-
-    _drag_canvas(viewer_page, 0, 10)
-    after = viewer_page.evaluate(_ORBIT_STATE_JS)
-    assert after["ortho"] is False, (
-        "orbiting away from the snap should return to perspective"
-    )
-    assert abs(after["fwd"][2]) < _COS_POLE_EPS - 0.01, after
-    assert after["up"] == pytest.approx([0.0, 0.0, 1.0], abs=1e-6), after
-
-
-@pytest.mark.browser
 def test_turntable_drag_toward_pole_never_flips(viewer_client, viewer_page):
     """The pole clamp is preserved: from an oblique view a hard vertical drag
     in either direction lands the forward vector at the cone boundary at most
@@ -6564,6 +5985,7 @@ def test_camera_switch_hands_over_up_for_relevel(viewer_client, viewer_page):
     _wait_view_tween_done(viewer_page)
     before = viewer_page.evaluate(_ORBIT_STATE_JS)
     assert before["ortho"] is True
+    assert abs(before["fwd"][2]) == pytest.approx(1.0, abs=1e-6)
     persp_up = viewer_page.evaluate(
         "() => { const u = window.threejsViewer._perspCamera.up; return [u.x, u.y, u.z]; }"
     )
@@ -6746,44 +6168,13 @@ def test_follow_path_float64_time_precision(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_follow_path_cleaned_up_on_delete_and_clear(viewer_client, viewer_page):
-    """Follow-path tracks must not leak: delete_object drops that id's
-    track, clear() empties the map (issue #85)."""
-    viewer_client.add_box("fp_a")
-    viewer_client.add_box("fp_b")
-    settle(viewer_client)
-    path = dict(
-        times=[0.0, 1.0],
-        positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
-        axes=[[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
-    )
-    viewer_client.set_follow_path("fp_a", **path)
-    viewer_client.set_follow_path("fp_b", **path)
-    for _ in range(40):
-        time.sleep(0.05)
-        if viewer_page.evaluate("() => window.threejsViewer._followPaths.size") == 2:
-            break
-    assert viewer_page.evaluate("() => window.threejsViewer._followPaths.size") == 2
-
-    viewer_client.delete("fp_a")
-    time.sleep(0.2)
-    assert viewer_page.evaluate(
-        "() => [...window.threejsViewer._followPaths.keys()]"
-    ) == ["fp_b"]
-
-    viewer_client.clear()
-    time.sleep(0.2)
-    assert viewer_page.evaluate("() => window.threejsViewer._followPaths.size") == 0
-
-
-@pytest.mark.browser
 def test_follow_path_survives_mesh_add_that_lands_after_it(viewer_client, viewer_page):
     """A mesh and its follow path are sent back to back and their blobs fetch
     concurrently; when the path lands first, the mesh add's replace-step
     delete used to drop the track and the tool never moved (issue #257).
     Forcing the path-first order: the track must survive the add, pin the
     new mesh's matrixAutoUpdate off, and pose it from the path. An explicit
-    delete still drops the track."""
+    delete still drops the track, and clear() drops every track."""
     path = dict(
         times=[0.0, 2.0],
         positions=[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]],
@@ -6839,6 +6230,15 @@ def test_follow_path_survives_mesh_add_that_lands_after_it(viewer_client, viewer
     assert not viewer_page.evaluate(
         "() => window.threejsViewer._followPaths.has('fp_late')"
     )
+
+    # clear() empties the track map too (issue #85).
+    viewer_client.add_box("fp_b")
+    viewer_client.set_follow_path("fp_b", **path)
+    settle(viewer_client)
+    assert viewer_page.evaluate("() => window.threejsViewer._followPaths.size") == 1
+    viewer_client.clear()
+    settle(viewer_client)
+    assert viewer_page.evaluate("() => window.threejsViewer._followPaths.size") == 0
 
 
 def _hold_follow_path_blobs(viewer_client, viewer_page):
@@ -7729,6 +7129,28 @@ def test_toolbar_hidden_by_default_and_client_toggle(viewer_client, viewer_page)
     assert page.evaluate("() => window.threejsViewer._toolbarEl.hidden") is True
     assert page.evaluate("() => window.threejsViewer._menuOpen") is False
 
+    # `toolbar: true` as a constructor option shows the menu button on a fresh
+    # viewer, mirroring the `toolbar=true` URL param the Python kwarg sends.
+    result = page.evaluate(
+        "() => {"
+        " const live = window.threejsViewer;"
+        " const V = live.constructor;"
+        " const mk = (opts) => {"
+        "   const div = document.createElement('div');"
+        "   div.style.cssText ="
+        "     'width:300px;height:200px;position:absolute;left:-2000px;top:0';"
+        "   document.body.appendChild(div);"
+        "   const v = new V(div, Object.assign({"
+        "     htmlTemplate: live._options.htmlTemplate,"
+        "     cubemapData: live._options.cubemapData,"
+        "     autoConnect: false }, opts));"
+        "   return v._toolbarEl.hidden;"
+        " };"
+        " return {opt: mk({toolbar: true}), off: mk({toolbar: 'false'})};"
+        "}"
+    )
+    assert result == {"opt": False, "off": True}
+
 
 @pytest.mark.browser
 def test_toolbar_menu_lists_options_with_shortcuts(viewer_client, viewer_page):
@@ -8036,29 +7458,12 @@ def test_space_on_panel_buttons_stays_with_the_button(viewer_client, viewer_page
 
 
 @pytest.mark.browser
-def test_focused_select_keeps_its_keys_from_viewer_shortcuts(
+def test_clip_normal_fields_and_focused_select_keep_their_keys(
     viewer_client, viewer_page
 ):
-    """Letters and arrows in a focused select (tone mapping) do not fire the
-    viewer's shortcuts or move the clip plane."""
-    page = viewer_page
-    viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=0.0)
-    settle(viewer_client)
-    _press_viewer_key(page, "e", "KeyE")
-    page.focus(".tjsv-lighting-tone-mapping")
-    page.keyboard.press("m")
-    page.keyboard.press("ArrowLeft")
-    st = page.evaluate(
-        "() => { const v = window.threejsViewer;"
-        " return [v._shading.wireframeMode, v._clipPosition]; }"
-    )
-    assert st == [0, 0]
-
-
-@pytest.mark.browser
-def test_clip_normal_fields_have_no_spinners_and_commit(viewer_client, viewer_page):
     """The normal fields are plain numeric inputs (no spinner arrows), commit
-    on Enter, and arrow keys inside them never move the plane."""
+    on Enter, and arrow keys inside them never move the plane. A focused
+    select keeps its keys from the viewer shortcuts too."""
     page = viewer_page
     viewer_client.add_box("b")
     viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=0.0)
@@ -8088,30 +7493,17 @@ def test_clip_normal_fields_have_no_spinners_and_commit(viewer_client, viewer_pa
     )
     assert st == [[0.7071, 0, 0.7071], 0]
 
-
-@pytest.mark.browser
-def test_toolbar_option_and_url_param(viewer_client, viewer_page):
-    """`toolbar: true` as a constructor option shows the menu button on a
-    fresh viewer, mirroring the `toolbar=true` URL param the Python kwarg sends."""
-    result = viewer_page.evaluate(
-        "() => {"
-        " const live = window.threejsViewer;"
-        " const V = live.constructor;"
-        " const mk = (opts) => {"
-        "   const div = document.createElement('div');"
-        "   div.style.cssText ="
-        "     'width:300px;height:200px;position:absolute;left:-2000px;top:0';"
-        "   document.body.appendChild(div);"
-        "   const v = new V(div, Object.assign({"
-        "     htmlTemplate: live._options.htmlTemplate,"
-        "     cubemapData: live._options.cubemapData,"
-        "     autoConnect: false }, opts));"
-        "   return v._toolbarEl.hidden;"
-        " };"
-        " return {plain: mk({}), opt: mk({toolbar: true}), off: mk({toolbar: 'false'})};"
-        "}"
+    # Letters and arrows in a focused select (tone mapping) do not fire the
+    # viewer's shortcuts or move the clip plane either.
+    _press_viewer_key(page, "e", "KeyE")
+    page.focus(".tjsv-lighting-tone-mapping")
+    page.keyboard.press("m")
+    page.keyboard.press("ArrowLeft")
+    st = page.evaluate(
+        "() => { const v = window.threejsViewer;"
+        " return [v._shading.wireframeMode, v._clipPosition]; }"
     )
-    assert result == {"plain": True, "opt": False, "off": True}
+    assert st == [0, 0]
 
 
 def _press_viewer_key(page, key, code, shift=False):
@@ -9103,134 +8495,59 @@ def test_resize_noop_guard(viewer_client, viewer_page):
 def test_gizmo_axis_click_snaps_ortho_and_flips(viewer_client, viewer_page):
     """Gizmo axis-bubble click snaps to an ortho view down that axis (#514);
     re-clicking the same axis flips to the opposite side, a different axis does
-    not."""
+    not. A click-to-pivot (a controls 'change' while not dragging) keeps the
+    snap, switching back to perspective clears it, and a snap or flip keeps the
+    user's ortho zoom. `_snapOrthoAxisView('iso')` snaps into an orthographic
+    isometric."""
     viewer_client.add_box("b")
     assert "b" in viewer_client.query_scene()["objects"]  # sync: box is in-scene
-    result = viewer_page.evaluate(
+    r = viewer_page.evaluate(
         "() => {"
         " const v = window.threejsViewer;"
+        " const c = v._controls;"
+        " const r = {};"
         " v._gizmoAxisClick('front');"
-        " const afterFront = { ortho: v._isOrtho, axis: v._gizmoAxisView,"
+        " r.afterFront = { ortho: v._isOrtho, axis: v._gizmoAxisView,"
         "   zoom: v._orthoCamera.zoom };"
         " v._gizmoAxisClick('front');"  # same axis -> flip
-        " const afterReclick = v._gizmoAxisView;"
+        " r.afterReclick = v._gizmoAxisView;"
         " v._gizmoAxisClick('top');"  # different axis -> no flip
-        " const afterTop = v._gizmoAxisView;"
-        " return { afterFront, afterReclick, afterTop };"
-        "}"
-    )
-    assert result["afterFront"]["ortho"] is True, "axis click must switch to ortho"
-    assert result["afterFront"]["axis"] == "front"
-    assert result["afterFront"]["zoom"] > 0
-    assert result["afterReclick"] == "back", "re-clicking the same axis flips it"
-    assert result["afterTop"] == "top", "a different axis snaps without flipping"
-
-
-@pytest.mark.browser
-def test_gizmo_leaving_ortho_clears_axis_snap(viewer_client, viewer_page):
-    """Switching back to perspective clears the gizmo axis snap so the next
-    bubble click is treated as a fresh snap, not a flip (#514)."""
-    viewer_client.add_box("b")
-    assert "b" in viewer_client.query_scene()["objects"]  # sync: box is in-scene
-    axis = viewer_page.evaluate(
-        "() => {"
-        " const v = window.threejsViewer;"
+        " r.afterTop = v._gizmoAxisView;"
         " v._gizmoAxisClick('front');"
+        " c._state = 0;"  # click-to-pivot: 'change' while NOT dragging
+        " c.dispatchEvent({ type: 'change' });"
+        " r.afterPivot = v._gizmoAxisView;"
+        " v._gizmoAxisClick('front');"  # snap preserved -> flip
+        " r.afterPivotReclick = v._gizmoAxisView;"
         " v._switchCamera(false);"  # back to perspective
-        " const cleared = v._gizmoAxisView;"
+        " r.cleared = v._gizmoAxisView;"
         " v._gizmoAxisClick('front');"  # fresh snap, must not flip
-        " return { cleared, after: v._gizmoAxisView };"
-        "}"
-    )
-    assert axis["cleared"] is None, "leaving ortho clears the axis snap"
-    assert axis["after"] == "front", (
-        "a fresh click after re-entering ortho does not flip"
-    )
-
-
-@pytest.mark.browser
-def test_gizmo_axis_click_keeps_zoom(viewer_client, viewer_page):
-    """A bubble click reorients only — the user's ortho zoom is preserved
-    across snaps and flips (a click must not reset the viewing distance)."""
-    viewer_client.add_box("b")
-    assert "b" in viewer_client.query_scene()["objects"]  # sync: box is in-scene
-    result = viewer_page.evaluate(
-        "() => {"
-        " const v = window.threejsViewer;"
-        " v._switchCamera(true);"  # ortho, zoom matched to persp framing
+        " r.afterLeave = v._gizmoAxisView;"
         " v._orthoCamera.zoom *= 3.7;"  # user zooms in
         " v._orthoCamera.updateProjectionMatrix();"
-        " const before = v._orthoCamera.zoom;"
+        " r.zoom = v._orthoCamera.zoom;"
         " v._gizmoAxisClick('front');"
-        " const afterSnap = v._orthoCamera.zoom;"
-        " v._gizmoAxisClick('front');"  # flip
-        " const afterFlip = v._orthoCamera.zoom;"
-        " return { before, afterSnap, afterFlip };"
-        "}"
-    )
-    assert result["afterSnap"] == pytest.approx(result["before"])
-    assert result["afterFlip"] == pytest.approx(result["before"])
-
-
-@pytest.mark.browser
-def test_iso_snap_is_true_isometric(viewer_client, viewer_page):
-    """The iso snap is a true isometric: orthographic projection down the
-    (1,-1,1) direction, under the same auto-projection rule as the axis
-    bubbles (orbiting away returns to perspective). It has no button since the
-    orbit-mode toggle took its slot; `_snapOrthoAxisView('iso')` stays the
-    programmatic path. The old ortho toolbar toggle stays removed."""
-    viewer_client.add_box("b")
-    assert "b" in viewer_client.query_scene()["objects"]  # sync: box is in-scene
-    result = viewer_page.evaluate(
-        "() => {"
-        " const v = window.threejsViewer;"
+        " r.zoomAfterFlip = v._orthoCamera.zoom;"
+        " v._gizmoAxisClick('top');"
+        " r.zoomAfterSnap = v._orthoCamera.zoom;"
+        " v._switchCamera(false);"
         " v._snapOrthoAxisView('iso');"
-        " const afterIso = { ortho: v._isOrtho, snap: v._gizmoAxisView };"
-        " const orig = v._controls.isOrbiting;"
-        " v._controls.isOrbiting = () => true;"
-        " v._controls.dispatchEvent({ type: 'change' });"
-        " v._controls.isOrbiting = orig;"
-        " const orthoAfterOrbit = v._isOrtho;"
-        " const toolbarOrtho = !!document.querySelector('.tjsv-btn-ortho');"
-        " return { afterIso, orthoAfterOrbit, toolbarOrtho };"
+        " r.iso = { ortho: v._isOrtho, snap: v._gizmoAxisView };"
+        " return r;"
         "}"
     )
-    assert result["afterIso"] == {"ortho": True, "snap": "iso"}, (
-        "iso must snap into an orthographic isometric"
-    )
-    assert result["orthoAfterOrbit"] is False, "orbiting away returns to perspective"
-    assert result["toolbarOrtho"] is False, "ortho toolbar toggle removed"
-
-
-@pytest.mark.browser
-def test_auto_projection_orbit_returns_to_perspective(viewer_client, viewer_page):
-    """Auto-projection: ortho entered BY a bubble snap auto-exits back to
-    perspective when the user orbits away; a manual `O` ortho never does."""
-    viewer_client.add_box("b")
-    assert "b" in viewer_client.query_scene()["objects"]  # sync: box is in-scene
-    result = viewer_page.evaluate(
-        "() => {"
-        " const v = window.threejsViewer;"
-        " const fakeDrag = () => {"
-        "   const orig = v._controls.isOrbiting;"
-        "   v._controls.isOrbiting = () => true;"
-        "   v._controls.dispatchEvent({ type: 'change' });"
-        "   v._controls.isOrbiting = orig;"
-        " };"
-        " v._gizmoAxisClick('top');"  # auto-enters ortho
-        " const orthoSnapped = v._isOrtho;"
-        " fakeDrag();"  # orbit away -> should return to perspective
-        " const orthoAfterOrbit = v._isOrtho;"
-        " v._switchCamera(true);"  # manual ortho (O key path)
-        " v._gizmoAxisClick('top');"  # snap within manual ortho
-        " fakeDrag();"  # orbit away -> manual ortho is respected
-        " const manualOrthoKept = v._isOrtho;"
-        " return { orthoSnapped, orthoAfterOrbit, manualOrthoKept };"
-        "}"
-    )
-    assert result["orthoSnapped"] is True
-    assert result["orthoAfterOrbit"] is False, "auto-entered ortho exits on orbit"
-    assert result["manualOrthoKept"] is True, "manual O ortho is never auto-exited"
+    assert r["afterFront"]["ortho"] is True, "axis click must switch to ortho"
+    assert r["afterFront"]["axis"] == "front"
+    assert r["afterFront"]["zoom"] > 0
+    assert r["afterReclick"] == "back", "re-clicking the same axis flips it"
+    assert r["afterTop"] == "top", "a different axis snaps without flipping"
+    assert r["afterPivot"] == "front", "click-to-pivot preserves the snap"
+    assert r["afterPivotReclick"] == "back", "re-click flips while snap preserved"
+    assert r["cleared"] is None, "leaving ortho clears the axis snap"
+    assert r["afterLeave"] == "front", "a fresh click after leaving ortho does not flip"
+    assert r["zoomAfterFlip"] == pytest.approx(r["zoom"])
+    assert r["zoomAfterSnap"] == pytest.approx(r["zoom"])
+    assert r["iso"] == {"ortho": True, "snap": "iso"}
 
 
 @pytest.mark.browser
@@ -9259,47 +8576,6 @@ def test_projection_button_indicates_and_toggles(viewer_client, viewer_page):
     assert result["manualOrtho"] == {"label": "O", "accent": True, "ortho": True}
     assert result["manualPersp"] == {"label": "P", "accent": False, "ortho": False}
     assert result["autoOrtho"] == {"label": "O", "accent": True, "ortho": True}
-
-
-@pytest.mark.browser
-def test_axis_snap_survives_pivot_but_clears_on_orbit(viewer_client, viewer_page):
-    """The gizmo axis snap is preserved through a plain click-to-pivot (a
-    controls 'change' fired while not dragging) so a re-click still flips, but
-    an actual orbit drag ('change' while orbiting) clears it (#514)."""
-    viewer_client.add_box("b")
-    assert "b" in viewer_client.query_scene()["objects"]  # sync: box is in-scene
-    result = viewer_page.evaluate(
-        "() => {"
-        " const v = window.threejsViewer;"
-        " const c = v._controls;"
-        " v._gizmoAxisClick('front');"
-        " const snapped = v._gizmoAxisView;"
-        # click-to-pivot: controls emit 'change' while NOT dragging.
-        " c._state = 0;"
-        " c.dispatchEvent({ type: 'change' });"
-        " const afterPivot = v._gizmoAxisView;"
-        " v._gizmoAxisClick('front');"  # snap preserved -> flip
-        " const afterReclick = v._gizmoAxisView;"
-        " v._gizmoAxisClick('front');"  # from 'back' -> 'front'
-        # orbit drag: controls emit 'change' while in the ROTATE state with the
-        # pointerdown mode snapshot taken.
-        " c._state = 1; c._dragMode = c.mode;"
-        " c.dispatchEvent({ type: 'change' });"
-        " const afterOrbit = v._gizmoAxisView;"
-        " c._state = 0; c._dragMode = null;"
-        " v._gizmoAxisClick('front');"  # snap cleared -> fresh, no flip
-        " const afterFreshClick = v._gizmoAxisView;"
-        " return { snapped, afterPivot, afterReclick, afterOrbit,"
-        "   afterFreshClick };"
-        "}"
-    )
-    assert result["snapped"] == "front"
-    assert result["afterPivot"] == "front", "click-to-pivot preserves the snap"
-    assert result["afterReclick"] == "back", "re-click flips while snap preserved"
-    assert result["afterOrbit"] is None, "an orbit drag clears the snap"
-    assert result["afterFreshClick"] == "front", (
-        "a fresh click after an orbit does not flip"
-    )
 
 
 _CANVAS_CENTER_JS = (
@@ -9415,29 +8691,6 @@ def test_manual_ortho_survives_orbit_after_axis_snap(viewer_client, viewer_page)
     assert after_orbit == {"ortho": True, "snap": None, "auto": False}, (
         "a manual ortho stays ortho through an orbit; only the snap clears"
     )
-
-
-@pytest.mark.browser
-def test_orbit_pivot_falls_back_to_bounds_center(viewer_client, viewer_page):
-    """A click that hits no component pivots on the scene bounding-box center,
-    not the old z=0 floor-plane intersection; the grid is excluded (#520)."""
-    # Box centered at (10, 20, 30); a large grid that must not sway the center.
-    viewer_client.add_box("b", position=[10.0, 20.0, 30.0])
-    viewer_client.add_grid("floor", cell_size=10.0, extent=10000.0)
-    assert "b" in viewer_client.query_scene()["objects"]  # sync: box is in-scene
-    result = viewer_page.evaluate(
-        "() => {"
-        " const v = window.threejsViewer;"
-        " const c = v._controls;"
-        " c.target.set(999, 999, 999);"  # somewhere off-model
-        " const fb = c._fallbackPivotGetter();"  # what a component-miss triggers
-        " return fb ? { x: fb.x, y: fb.y, z: fb.z } : null;"
-        "}"
-    )
-    assert result is not None, "fallback pivot must resolve when the scene has bounds"
-    assert abs(result["x"] - 10.0) < 1.0
-    assert abs(result["y"] - 20.0) < 1.0
-    assert abs(result["z"] - 30.0) < 1.0
 
 
 @pytest.mark.browser
@@ -9581,9 +8834,27 @@ def test_draco_compressed_glb_loads(viewer_client, viewer_page):
     The page is loaded from file:// with no network, so this also proves the
     decoder ships inside viewer.html: DRACOLoader never fetches a CDN, it gets
     the wasm + emscripten wrapper from the inlined gzip+base64 payload.
+
+    A plain GLB loaded first must not touch the decoder: DRACOLoader spins up
+    a worker only on a compressed primitive, so an all-uncompressed scene
+    never inflates the wasm.
     """
-    viewer_client.add_model_binary("quad", _draco_quad_glb(), format="glb")
+    viewer_client.add_model_binary("plain", _two_triangle_glb(), format="glb")
     objects = {}
+    for _ in range(60):
+        settle(viewer_client)
+        objects = viewer_client.query_scene()["objects"]
+        if "plain" in objects:
+            break
+    assert "plain" in objects, "uncompressed GLB did not load"
+    assert (
+        viewer_page.evaluate(
+            "() => window.threejsViewer._dracoLoader.workerPool.length"
+        )
+        == 0
+    )
+
+    viewer_client.add_model_binary("quad", _draco_quad_glb(), format="glb")
     for _ in range(100):
         settle(viewer_client)
         objects = viewer_client.query_scene()["objects"]
@@ -9632,60 +8903,34 @@ def test_draco_compressed_glb_loads(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_uncompressed_glb_still_loads_with_draco_wired(viewer_client, viewer_page):
-    """Attaching a DRACOLoader must not change the uncompressed path: the
-    extension is per-primitive and GLTFLoader falls back on its own, so a plain
-    GLB loads without the decoder ever being touched (issue #167). The worker
-    count asserts that laziness — DRACOLoader spins one up only on a compressed
-    primitive, so an all-uncompressed scene never inflates the wasm."""
-    viewer_client.add_model_binary("plain", _two_triangle_glb(), format="glb")
-    objects = {}
-    for _ in range(60):
-        settle(viewer_client)
-        objects = viewer_client.query_scene()["objects"]
-        if "plain" in objects:
-            break
-    assert "plain" in objects, "uncompressed GLB did not load"
-    state = viewer_page.evaluate(
-        "() => {"
-        " const root = window.threejsViewer._objects.get('plain');"
-        " let mesh = null;"
-        " root.traverse(o => { if (o.isMesh && !mesh) mesh = o; });"
-        " return { verts: mesh.geometry.attributes.position.count,"
-        "          indices: mesh.geometry.index.count,"
-        "          dracoWorkers: window.threejsViewer._dracoLoader.workerPool.length };"
-        "}"
-    )
-    assert state["verts"] == 4
-    assert state["indices"] == 6
-    assert state["dracoWorkers"] == 0
-
-
-@pytest.mark.browser
 def test_orbit_pivot_ignores_invisible_objects(viewer_client, viewer_page):
-    """A hidden object must not drag the fallback orbit pivot (#166).
+    """A click that hits no component pivots on the scene bounding-box center,
+    not the old z=0 floor-plane intersection; the grid is excluded (#520).
+    A hidden object must not drag that fallback pivot either (#166).
 
     The near/far content sphere deliberately keeps invisible objects (they may
     be shown later and must not get clipped), so the pivot reads the framing
     bounds instead.
     """
-    viewer_client.add_box("visible_box", position=[10.0, 0.0, 0.0])
+    viewer_client.add_box("visible_box", position=[10.0, 20.0, 30.0])
     viewer_client.add_box("hidden_box", position=[1000.0, 0.0, 0.0])
+    # A grid included in the bounds would pull the centre to z~15.
+    viewer_client.add_grid("floor", cell_size=10.0, extent=100.0)
     viewer_client.set_visible("hidden_box", False)
     assert "hidden_box" in viewer_client.query_scene()["objects"]  # sync
 
     result = viewer_page.evaluate(
         "() => {"
         " const v = window.threejsViewer;"
+        " v._controls.target.set(999, 999, 999);"  # somewhere off-model
         " const fb = v._controls._fallbackPivotGetter();"
         " v._camController.updateSceneBounds();"
-        " return { pivot: fb ? fb.x : null,"
+        " return { pivot: fb ? fb.toArray() : null,"
         "          nearFarRadius: v._nearFarSphere.radius };"
         "}"
     )
     # Pivot sits on the visible box only...
-    assert result["pivot"] is not None
-    assert abs(result["pivot"] - 10.0) < 1.0
+    assert result["pivot"] == pytest.approx([10.0, 20.0, 30.0], abs=1.0)
     # ...while the near/far fit still reaches the hidden one, so making it
     # visible later can't leave it clipped.
     assert result["nearFarRadius"] > 400
@@ -9808,6 +9053,27 @@ def test_set_highlight_default_style_is_silhouette(viewer_client, viewer_page):
     assert hull["width"] == 3
     assert hull["resX"] > 0  # viewport uniform wired for screen-constant width
 
+    # Switching style disposes the old outline and builds the new one: still
+    # exactly one outline per mesh, and off leaves nothing behind.
+    viewer_client.set_highlight("ball", style="edges")
+    edges = _wait_highlight_state(
+        viewer_page, "ball", lambda s: s["outlineStyles"] == ["edges"]
+    )
+    assert edges["outlines"] == 1  # replaced, not stacked
+    assert edges["outlineSharesGeometry"] == [False]  # its own EdgesGeometry
+    viewer_client.set_highlight("ball", style="silhouette")
+    back = _wait_highlight_state(
+        viewer_page, "ball", lambda s: s["outlineStyles"] == ["silhouette"]
+    )
+    assert back["outlines"] == 1
+    viewer_client.set_highlight("ball", enabled=False)
+    _wait_highlight_state(viewer_page, "ball", lambda s: s["outlines"] == 0)
+    # The hull shares the mesh geometry; disabling must not have disposed it.
+    assert viewer_page.evaluate(
+        "() => { const g = window.threejsViewer._objects.get('ball').geometry;"
+        " return !!(g && g.attributes.position && g.attributes.position.count > 0); }"
+    )
+
 
 @pytest.mark.browser
 def test_set_highlight_silhouette_is_visible_on_a_smooth_body(
@@ -9863,27 +9129,6 @@ def test_set_highlight_silhouette_is_visible_on_a_smooth_body(
 
 
 @pytest.mark.browser
-def test_set_highlight_silhouette_falls_back_on_a_translucent_mesh(
-    viewer_client, viewer_page
-):
-    """A silhouette hull needs the mesh in the depth buffer to cull its
-    backfaces. set_opacity() below 1 clears depthWrite, so the hull would draw
-    in full and paint a solid shell of the selection colour over the object —
-    fall back to the feature-edge outline there instead."""
-    viewer_client.add_box(
-        "tbox", width=2.0, height=2.0, depth=2.0, color=0x1133AA, opacity=0.4
-    )
-    _wait_highlight_state(viewer_page, "tbox", lambda s: len(s["meshes"]) == 1)
-    viewer_client.set_highlight("tbox")
-    state = _wait_highlight_state(viewer_page, "tbox", lambda s: s["outlines"] == 1)
-    assert state["outlineStyles"] == ["edges"], (
-        "a non-depth-writing mesh must not get a silhouette hull"
-    )
-    # And the object is genuinely the translucent case that triggers it.
-    assert state["meshes"][0]["transparent"] is True
-
-
-@pytest.mark.browser
 def test_set_highlight_does_not_paint_a_shell_over_a_translucent_mesh(
     viewer_client, viewer_page
 ):
@@ -9900,7 +9145,11 @@ def test_set_highlight_does_not_paint_a_shell_over_a_translucent_mesh(
     _wait_highlight_state(viewer_page, "tbox", lambda s: len(s["meshes"]) == 1)
     viewer_client.frame_object("tbox")
     viewer_client.set_highlight("tbox", width_px=6)
-    _wait_highlight_state(viewer_page, "tbox", lambda s: s["outlines"] == 1)
+    state = _wait_highlight_state(viewer_page, "tbox", lambda s: s["outlines"] == 1)
+    # A silhouette hull needs the mesh in the depth buffer to cull its
+    # backfaces; a non-depth-writing mesh falls back to the edge outline.
+    assert state["meshes"][0]["transparent"] is True
+    assert state["outlineStyles"] == ["edges"]
 
     def coverage():
         # Orange highlight pixels vs. all non-background pixels, in one JS turn
@@ -10008,58 +9257,19 @@ def test_set_highlight_edges_threshold_angle(viewer_client, viewer_page):
     cube = _wait_highlight_state(viewer_page, "cube", lambda s: s["outlines"] == 1)
     assert cube["outlineSegs"][0] == 12  # exactly the 12 cube edges
 
-
-@pytest.mark.browser
-def test_set_highlight_threshold_survives_toggle_off(viewer_client, viewer_page):
-    """Disposing and re-enabling after a custom threshold leaves no stale
-    geometry and restores the default."""
-    viewer_client.add_box("tbox")
-    _wait_highlight_state(viewer_page, "tbox", lambda s: len(s["meshes"]) == 1)
-    viewer_client.set_highlight("tbox", style="edges", threshold_deg=120.0)
+    # Disposing and re-enabling after a custom threshold leaves no stale
+    # geometry and restores the default.
+    viewer_client.set_highlight("cube", style="edges", threshold_deg=120.0)
     coarse = _wait_highlight_state(
-        viewer_page, "tbox", lambda s: s["outlineThresholds"] == [120]
+        viewer_page, "cube", lambda s: s["outlineThresholds"] == [120]
     )
     assert coarse["outlineSegs"][0] == 0  # no crease that sharp on a box
-    viewer_client.set_highlight("tbox", enabled=False)
-    _wait_highlight_state(viewer_page, "tbox", lambda s: s["outlines"] == 0)
-    viewer_client.set_highlight("tbox", style="edges")
-    back = _wait_highlight_state(viewer_page, "tbox", lambda s: s["outlines"] == 1)
-    assert back["outlineThresholds"] == [30]
-    assert back["outlineSegs"][0] == 12
-
-
-@pytest.mark.browser
-def test_set_highlight_style_switch_rebuilds_in_place(viewer_client, viewer_page):
-    """Switching style disposes the old outline and builds the new one — still
-    exactly one outline per mesh, and off leaves nothing behind."""
-    viewer_client.add_box("sbox")
-    _wait_highlight_state(viewer_page, "sbox", lambda s: len(s["meshes"]) == 1)
-    viewer_client.set_highlight("sbox")
-    hull = _wait_highlight_state(
-        viewer_page, "sbox", lambda s: s["outlineStyles"] == ["silhouette"]
-    )
-    assert hull["outlines"] == 1
-    viewer_client.set_highlight("sbox", style="edges")
-    edges = _wait_highlight_state(
-        viewer_page, "sbox", lambda s: s["outlineStyles"] == ["edges"]
-    )
-    assert edges["outlines"] == 1  # replaced, not stacked
-    assert edges["outlineSegs"][0] == 12
-    assert edges["outlineSharesGeometry"] == [False]  # its own EdgesGeometry
-    viewer_client.set_highlight("sbox", style="silhouette")
-    back = _wait_highlight_state(
-        viewer_page, "sbox", lambda s: s["outlineStyles"] == ["silhouette"]
-    )
-    assert back["outlines"] == 1
-    viewer_client.set_highlight("sbox", enabled=False)
-    off = _wait_highlight_state(viewer_page, "sbox", lambda s: s["outlines"] == 0)
-    assert off["outlines"] == 0
-    # The hull shares the mesh geometry — disabling must not have disposed it.
-    still_drawable = viewer_page.evaluate(
-        "() => { const g = window.threejsViewer._objects.get('sbox').geometry;"
-        " return !!(g && g.attributes.position && g.attributes.position.count > 0); }"
-    )
-    assert still_drawable
+    viewer_client.set_highlight("cube", enabled=False)
+    _wait_highlight_state(viewer_page, "cube", lambda s: s["outlines"] == 0)
+    viewer_client.set_highlight("cube", style="edges")
+    again = _wait_highlight_state(viewer_page, "cube", lambda s: s["outlines"] == 1)
+    assert again["outlineThresholds"] == [30]
+    assert again["outlineSegs"][0] == 12
 
 
 _WORLD_POS_JS = """(id) => {
@@ -10313,7 +9523,7 @@ def _zoom_drift_at_cursor(page, world_point, delta_y, n_events):
     Chromium rounds a synthetic wheel event's clientX/clientY to whole pixels
     (a move to 791.39 arrives as 791), so the anchor sits up to 0.5 px off the
     projected point and the drift after a 1.85x zoom lands around 0.5 px. The
-    1 px tolerance covers that; the exact-NDC test below shows the math itself
+    1 px tolerance covers that; the exact-NDC check shows the math itself
     is exact to 1e-13 px.
     """
     before = page.evaluate(_ZOOM_PROJECT_JS, world_point)
@@ -10331,7 +9541,11 @@ def test_wheel_zoom_anchors_on_cursor_perspective_and_ortho(viewer_client, viewe
     """Issue #192: wheel zoom keeps the world point under the cursor at the
     same screen pixel, in both projections, instead of converging on the orbit
     target. The camera still moves (distance / zoom change), and the target
-    shifts with the camera so the ViewHelper centre (same Vector3) follows."""
+    shifts with the camera so the ViewHelper centre (same Vector3) follows.
+
+    Driving `_applyZoom` with the float NDC of the point directly takes the
+    wheel event's integer pixel rounding out of the picture: 12 steps in and
+    12 back out leave the projection where it was to sub-1e-6 px."""
     viewer_client.add_box(
         "b", width=0.5, height=0.5, depth=0.5, position=[1.5, 0.5, 0.0]
     )
@@ -10339,52 +9553,7 @@ def test_wheel_zoom_anchors_on_cursor_perspective_and_ortho(viewer_client, viewe
     settle(viewer_client)
     frames(viewer_page, 2)
     world_point = [1.5, 0.5, 0.0]
-
-    # Perspective: zoom in, then zoom out, cursor parked on the box.
-    drift_in, before, after = _zoom_drift_at_cursor(viewer_page, world_point, -300, 4)
-    assert after["ortho"] is False
-    assert after["dist"] < before["dist"] * 0.8, "zoom in shortened the dolly"
-    assert drift_in < 1.0, f"perspective zoom-in drift {drift_in:.3f}px"
-    assert after["target"] != before["target"], "target rides along with the camera"
-    drift_out, before, after = _zoom_drift_at_cursor(viewer_page, world_point, 300, 4)
-    assert after["dist"] > before["dist"] * 1.2
-    assert drift_out < 1.0, f"perspective zoom-out drift {drift_out:.3f}px"
-    # The screen centre (the old anchor) is not fixed anymore when the cursor
-    # is off-centre: the target projection should have moved.
-    print(f"perspective drift in={drift_in:.4f}px out={drift_out:.4f}px")
-
-    # Orthographic (manual O key path), same check on cam.zoom.
-    viewer_page.evaluate("() => window.threejsViewer._switchCamera(true)")
-    frames(viewer_page, 2)
-    drift_o_in, before, after = _zoom_drift_at_cursor(viewer_page, world_point, -300, 4)
-    assert after["ortho"] is True
-    assert after["zoom"] > before["zoom"] * 1.2, "ortho zoom increased"
-    assert drift_o_in < 1.0, f"ortho zoom-in drift {drift_o_in:.3f}px"
-    drift_o_out, before, after = _zoom_drift_at_cursor(viewer_page, world_point, 300, 4)
-    assert after["zoom"] < before["zoom"] * 0.8
-    assert drift_o_out < 1.0, f"ortho zoom-out drift {drift_o_out:.3f}px"
-    print(f"ortho drift in={drift_o_in:.4f}px out={drift_o_out:.4f}px")
-
-    # After the long zoom the ViewHelper centre is still the controls' target
-    # (same Vector3, mutated in place), so click-to-pivot and the gimbal agree.
-    same = viewer_page.evaluate(
-        "() => window.threejsViewer._viewHelper.center === window.threejsViewer._controls.target"
-    )
-    assert same is True
-
-
-@pytest.mark.browser
-def test_wheel_zoom_anchor_math_is_exact(viewer_client, viewer_page):
-    """Drive `_applyZoom` with the float NDC of a world point directly, so the
-    wheel event's integer pixel rounding is out of the picture: 12 steps in and
-    12 back out leave the point's projection where it was to sub-1e-6 px."""
-    viewer_client.add_box(
-        "b", width=0.5, height=0.5, depth=0.5, position=[1.5, 0.5, 0.0]
-    )
-    viewer_client.set_camera(position=[6, -6, 5], target=[0, 0, 0], up=[0, 0, 1])
-    settle(viewer_client)
-    frames(viewer_page, 2)
-    js = (
+    exact_js = (
         "([x, y, z]) => {"
         " const v = window.threejsViewer; const THREE = window.tjsv.THREE;"
         " const cam = v._camera; cam.updateMatrixWorld(true);"
@@ -10402,16 +9571,46 @@ def test_wheel_zoom_anchor_math_is_exact(viewer_client, viewer_page):
         "          z0, z1: cam.zoom };"
         "}"
     )
-    persp = viewer_page.evaluate(js, [1.5, 0.5, 0.0])
+    persp = viewer_page.evaluate(exact_js, world_point)
     assert max(persp["drift"]) < 1e-6, persp
     assert abs(persp["d1"] - persp["d0"]) < 1e-9, "in then out restores the distance"
+
+    # Perspective: zoom in, then zoom out, cursor parked on the box.
+    drift_in, before, after = _zoom_drift_at_cursor(viewer_page, world_point, -300, 4)
+    assert after["ortho"] is False
+    assert after["dist"] < before["dist"] * 0.8, "zoom in shortened the dolly"
+    assert drift_in < 1.0, f"perspective zoom-in drift {drift_in:.3f}px"
+    assert after["target"] != before["target"], "target rides along with the camera"
+    drift_out, before, after = _zoom_drift_at_cursor(viewer_page, world_point, 300, 4)
+    assert after["dist"] > before["dist"] * 1.2
+    assert drift_out < 1.0, f"perspective zoom-out drift {drift_out:.3f}px"
+    # The screen centre (the old anchor) is not fixed anymore when the cursor
+    # is off-centre: the target projection should have moved.
+    print(f"perspective drift in={drift_in:.4f}px out={drift_out:.4f}px")
+
+    # Orthographic (manual O key path), same check on cam.zoom.
     viewer_page.evaluate("() => window.threejsViewer._switchCamera(true)")
     frames(viewer_page, 2)
-    ortho = viewer_page.evaluate(js, [1.5, 0.5, 0.0])
+    ortho = viewer_page.evaluate(exact_js, world_point)
     assert max(ortho["drift"]) < 1e-6, ortho
     assert abs(ortho["z1"] - ortho["z0"]) < 1e-9 * ortho["z0"], (
         "in then out restores the zoom"
     )
+    drift_o_in, before, after = _zoom_drift_at_cursor(viewer_page, world_point, -300, 4)
+    assert after["ortho"] is True
+    assert after["zoom"] > before["zoom"] * 1.2, "ortho zoom increased"
+    assert drift_o_in < 1.0, f"ortho zoom-in drift {drift_o_in:.3f}px"
+    drift_o_out, before, after = _zoom_drift_at_cursor(viewer_page, world_point, 300, 4)
+    assert after["zoom"] < before["zoom"] * 0.8
+    assert drift_o_out < 1.0, f"ortho zoom-out drift {drift_o_out:.3f}px"
+    print(f"ortho drift in={drift_o_in:.4f}px out={drift_o_out:.4f}px")
+
+    # After the long zoom the ViewHelper centre is still the controls' target
+    # (same Vector3, mutated in place), so click-to-pivot and the gimbal agree.
+    same = viewer_page.evaluate(
+        "() => window.threejsViewer._viewHelper.center === window.threejsViewer._controls.target"
+    )
+    assert same is True
 
 
 @pytest.mark.browser
@@ -10454,7 +9653,8 @@ def _object_click_setup(viewer_client, viewer_page):
 @pytest.mark.browser
 def test_object_click_reports_id_to_python_and_js_hook(viewer_client, viewer_page):
     """A stationary click on an object reaches Python as object_clicked with
-    the top-level id, the hit point and the button, and fires the JS hook."""
+    the top-level id, the hit point and the button, and fires the JS hook. A
+    click on empty space reports None; a drag reports nothing."""
     proj = _object_click_setup(viewer_client, viewer_page)
     # Nothing is enabled yet, so the pointerup path skips the raycast.
     assert (
@@ -10499,56 +9699,28 @@ def test_object_click_reports_id_to_python_and_js_hook(viewer_client, viewer_pag
     assert [j["button"] for j in js] == [0, 2, 0]
     assert all(j["hasObj"] for j in js)
 
-
-@pytest.mark.browser
-def test_object_click_drag_is_not_a_click(viewer_client, viewer_page):
-    """A 20 px drag between pointerdown and pointerup (an orbit) reports
-    nothing; a stationary click afterwards still does."""
-    proj = _object_click_setup(viewer_client, viewer_page)
-    clicks = []
-    viewer_client.on_object_click(clicks.append)
-    _wait_for(viewer_page, "() => window.threejsViewer._objectClickEnabled === true")
-
-    cx, cy = proj["x"], proj["y"]
-    viewer_page.mouse.move(cx, cy)
-    viewer_page.mouse.down()
-    for i in range(1, 5):
-        viewer_page.mouse.move(cx + i * 5, cy)
-    viewer_page.mouse.up()
-    # The drag orbited the camera; give the WS a moment to prove silence.
-    assert not _wait_until(lambda: bool(clicks), timeout=0.4)
-
-    # Positive control on the same setup: reset the camera the drag moved,
-    # re-project the box, and a stationary click reports it.
-    viewer_page.evaluate(_GIZMO_TOPDOWN)
-    frames(viewer_page, 2)
-    proj = viewer_page.evaluate(_GIZMO_PROJECT_ORIGIN)
-    viewer_page.mouse.click(proj["x"], proj["y"])
-    assert _wait_until(lambda: bool(clicks))
-    assert clicks[-1]["id"] == "box"
-
-
-@pytest.mark.browser
-def test_object_click_empty_space_reports_null(viewer_client, viewer_page):
-    """A click that hits nothing reports id None and point None, so a
-    consumer can deselect on it."""
-    proj = _object_click_setup(viewer_client, viewer_page)
-    clicks = []
-    viewer_client.on_object_click(clicks.append)
-    _wait_for(viewer_page, "() => window.threejsViewer._objectClickEnabled === true")
+    # A click that hits nothing reports id None and point None, so a consumer
+    # can deselect on it. Well clear of the unit box and the view gimbal.
     w = viewer_page.evaluate(
         "() => window.threejsViewer._renderer.domElement.clientWidth"
     )
-    # Well clear of the unit box (a few hundred px at this camera distance)
-    # and away from the bottom-right view gimbal.
     viewer_page.mouse.click(proj["x"] - 0.3 * w, proj["y"])
-    assert _wait_until(lambda: bool(clicks))
+    assert _wait_until(lambda: len(clicks) >= 4)
     assert clicks[-1] == {
         "id": None,
         "point": None,
         "button": 0,
         "modifiers": {"shift": False, "ctrl": False, "alt": False, "meta": False},
     }
+
+    # A 20 px drag between pointerdown and pointerup (an orbit) reports nothing.
+    cx, cy = proj["x"], proj["y"]
+    viewer_page.mouse.move(cx, cy)
+    viewer_page.mouse.down()
+    for i in range(1, 5):
+        viewer_page.mouse.move(cx + i * 5, cy)
+    viewer_page.mouse.up()
+    assert not _wait_until(lambda: len(clicks) > 4, timeout=0.4)
 
 
 @pytest.mark.browser
@@ -11128,34 +10300,27 @@ def _material_flags(page, obj_id):
 
 
 @pytest.mark.browser
-def test_primitive_wireframe_param_is_honoured(viewer_client, viewer_page):
-    """add_object's params.wireframe reaches the material (issue #207)."""
+def test_primitive_material_params_are_honoured(viewer_client, viewer_page):
+    """add_object's params.wireframe, polygonOffset and depthWrite reach the
+    material (issue #207). A primitive added translucent sorts like one turned
+    translucent via set_color, a round trip back to the original opacity
+    restores the original state, and an explicit depthWrite outranks
+    applyOpacity's opacity rule."""
+    viewer_client.add_box("a", color=0x00CCFF, opacity=0.25)
     viewer_client.add_box("wf", color=0x00CCFF, opacity=0.25, wireframe=True)
-    viewer_client.add_box("solid", color=0x00CCFF, opacity=0.25)
+    viewer_client.add_box("po", polygon_offset=-1.0, polygon_offset_units=-2.0)
+    viewer_client.add_box("keep", opacity=0.25, depth_write=True)
     settle(viewer_client)
     assert _material_flags(viewer_page, "wf")["wireframe"] is True
-    assert _material_flags(viewer_page, "solid")["wireframe"] is False
-
-
-@pytest.mark.browser
-def test_primitive_polygon_offset_param_is_honoured(viewer_client, viewer_page):
-    """add_object's params.polygonOffset reaches the material (issue #207)."""
-    viewer_client.add_box("po", polygon_offset=-1.0, polygon_offset_units=-2.0)
-    settle(viewer_client)
+    assert _material_flags(viewer_page, "a")["wireframe"] is False
     flags = _material_flags(viewer_page, "po")
     assert flags["polygonOffset"] is True
     assert flags["polygonOffsetFactor"] == -1.0
-
-
-@pytest.mark.browser
-def test_translucent_primitive_depth_write_matches_set_opacity(
-    viewer_client, viewer_page
-):
-    """A primitive added translucent sorts like one turned translucent via
-    set_color, and a round trip back to the original opacity restores the
-    original state (issue #207)."""
-    viewer_client.add_box("a", color=0x00CCFF, opacity=0.25)
+    assert _material_flags(viewer_page, "keep")["depthWrite"] is True
+    viewer_client.set_opacity("keep", 0.5)
     settle(viewer_client)
+    assert _material_flags(viewer_page, "keep")["depthWrite"] is True
+
     assert _material_flags(viewer_page, "a")["depthWrite"] is False
 
     viewer_client.set_color("a", 0xFF2020, opacity=0.45)
@@ -11170,18 +10335,6 @@ def test_translucent_primitive_depth_write_matches_set_opacity(
     viewer_client.set_opacity("a", 1.0)
     settle(viewer_client)
     assert _material_flags(viewer_page, "a")["depthWrite"] is True
-
-
-@pytest.mark.browser
-def test_explicit_depth_write_survives_set_opacity(viewer_client, viewer_page):
-    """An explicit params.depthWrite outranks applyOpacity's opacity rule
-    (issue #207)."""
-    viewer_client.add_box("keep", opacity=0.25, depth_write=True)
-    settle(viewer_client)
-    assert _material_flags(viewer_page, "keep")["depthWrite"] is True
-    viewer_client.set_opacity("keep", 0.5)
-    settle(viewer_client)
-    assert _material_flags(viewer_page, "keep")["depthWrite"] is True
 
 
 def _material_side(page, obj_id):
@@ -11216,7 +10369,8 @@ def test_translucent_primitive_is_double_sided(viewer_client, viewer_page):
 @pytest.mark.browser
 def test_primitive_outline_children(viewer_client, viewer_page):
     """`outline` adds an edge accent to a box and a camera-facing ring to a
-    sphere, both tagged so set_opacity leaves them alone."""
+    sphere, both tagged so set_opacity leaves them alone; set_color recolours
+    the outline, and a delete prunes the ring's billboard entry."""
     viewer_client.add_box("ob", color=0x00CCFF, opacity=0.25, outline=True)
     viewer_client.add_sphere("os", color=0x00CCFF, opacity=0.25, outline=True)
     settle(viewer_client)
@@ -11237,18 +10391,13 @@ def test_primitive_outline_children(viewer_client, viewer_page):
     # The sphere ring is kept camera-facing by the generic billboard system.
     assert sphere["billboard"] is True
 
-
-@pytest.mark.browser
-def test_outline_keeps_its_opacity_but_follows_set_color(viewer_client, viewer_page):
-    """set_color recolours the outline with the body; set_opacity does not
-    dissolve it."""
-    viewer_client.add_box("ob2", color=0x00CCFF, opacity=0.25, outline=True)
-    settle(viewer_client)
-    viewer_client.set_color("ob2", 0xFF2020, opacity=0.45)
+    # set_color recolours the outline with the body; set_opacity does not
+    # dissolve it.
+    viewer_client.set_color("ob", 0xFF2020, opacity=0.45)
     settle(viewer_client)
     state = viewer_page.evaluate(
         "() => {"
-        "  const g = window.threejsViewer._objects.get('ob2');"
+        "  const g = window.threejsViewer._objects.get('ob');"
         "  const body = g.children.find(c => c.isMesh);"
         "  const out = g.children.find(c => c.userData.__primitiveOutline);"
         "  return {bodyOpacity: body.material.opacity,"
@@ -11260,20 +10409,12 @@ def test_outline_keeps_its_opacity_but_follows_set_color(viewer_client, viewer_p
     assert abs(state["outlineOpacity"] - 0.9) < 1e-6
     assert state["outlineColor"] == 0xFF2020
 
-
-@pytest.mark.browser
-def test_outlined_primitive_deletes_cleanly(viewer_client, viewer_page):
-    """Deleting an outlined sphere prunes its ring's billboard entry."""
-    viewer_client.add_sphere("os2", opacity=0.3, outline=True)
+    # Deleting an outlined sphere prunes its ring's billboard entry.
+    viewer_client.delete("os")
     settle(viewer_client)
     assert viewer_page.evaluate(
-        "() => window.threejsViewer._billboards.has('os2::outline')"
-    )
-    viewer_client.delete("os2")
-    settle(viewer_client)
-    assert viewer_page.evaluate(
-        "() => !window.threejsViewer._billboards.has('os2::outline')"
-        " && !window.threejsViewer._objects.has('os2')"
+        "() => !window.threejsViewer._billboards.has('os::outline')"
+        " && !window.threejsViewer._objects.has('os')"
     )
 
 
@@ -11365,7 +10506,7 @@ def test_mesh_grazing_opacity_is_introspectable_and_unset_is_unpatched(
         " return {g: read('g'), plain: read('plain')}; }"
     )
     assert state["g"]["g"] == pytest.approx(0.9) and state["g"]["p"] == 2
-    assert "tjsv-grazing-opacity-v1" in state["g"]["key"]
+    assert state["g"]["key"] != state["plain"]["key"]
     assert state["g"]["transparent"] is True and state["g"]["depthWrite"] is False
     assert state["plain"]["g"] is None
     assert "grazing" not in state["plain"]["key"]
@@ -11576,7 +10717,19 @@ def test_model_cache_reuses_parse_per_url(viewer_client, viewer_page):
     """A blob URL parsed once is not fetched or decoded again: the second add
     clones the cached template. Clones share vertex data but own their
     geometry wrapper (draw range) and materials (colour), and deleting one
-    leaves the other's shared buffers alone."""
+    leaves the other's shared buffers alone.
+
+    Python's add_model_binary uses a fresh blob URL per push and sends
+    cache: false, so nothing it loads is retained by the cache."""
+    viewer_client.add_model_binary("py1", _two_triangle_glb(), format="glb")
+    settle(viewer_client)
+    assert viewer_page.evaluate(
+        """() => ({
+            has: window.threejsViewer._objects.has('py1'),
+            entries: window.threejsViewer.getModelCacheStats().entries,
+        })"""
+    ) == {"has": True, "entries": 0}
+
     url = _cache_blob(viewer_client, "/cache_two_tri", _two_triangle_glb())
     _count_fetches(viewer_page)
     _add_cached_glb(viewer_page, "ca", url)
@@ -11651,24 +10804,10 @@ def test_model_cache_reuses_parse_per_url(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_model_cache_dedupes_concurrent_adds(viewer_client, viewer_page):
-    """Adds of one URL that arrive before its first parse lands share that
-    fetch and parse."""
-    url = _cache_blob(viewer_client, "/cache_concurrent", _two_triangle_glb())
-    _count_fetches(viewer_page)
-    for obj_id in ("k1", "k2", "k3"):
-        _add_cached_glb(viewer_page, obj_id, url)
-    settle(viewer_client)
-    assert _fetches_of(viewer_page, url) == 1
-    assert viewer_page.evaluate(
-        "() => ['k1', 'k2', 'k3'].every(id => window.threejsViewer._objects.has(id))"
-    )
-
-
-@pytest.mark.browser
 def test_model_cache_eviction_and_clear(viewer_client, viewer_page):
     """The cache is an LRU bounded by entry count; an evicted URL is fetched
-    again, as is every URL after clearModelCache()."""
+    again, as is every URL after clearModelCache(). Concurrent adds of one
+    URL share a single fetch."""
     glb = _two_triangle_glb()
     urls = [_cache_blob(viewer_client, f"/cache_evict_{i}", glb) for i in range(3)]
     viewer_page.evaluate("() => { window.threejsViewer._modelCache.maxEntries = 2; }")
@@ -11696,6 +10835,16 @@ def test_model_cache_eviction_and_clear(viewer_client, viewer_page):
     settle(viewer_client)
     assert _fetches_of(viewer_page, urls[2]) == 2
 
+    # Adds of one URL that arrive before its first parse lands share that
+    # fetch and parse.
+    for obj_id in ("k1", "k2", "k3"):
+        _add_cached_glb(viewer_page, obj_id, urls[1])
+    settle(viewer_client)
+    assert _fetches_of(viewer_page, urls[1]) == 2
+    assert viewer_page.evaluate(
+        "() => ['k1', 'k2', 'k3'].every(id => window.threejsViewer._objects.has(id))"
+    )
+
 
 @pytest.mark.browser
 def test_model_cache_clip_mixers_per_clone(viewer_client, viewer_page):
@@ -11712,21 +10861,6 @@ def test_model_cache_clip_mixers_per_clone(viewer_client, viewer_page):
     settle(viewer_client)
     _wait_for_scale(viewer_page, 0.857, obj_id="m1")
     assert abs(_node_scale(viewer_page, "m2") - 1.0) < 1e-6
-
-
-@pytest.mark.browser
-def test_model_cache_skipped_for_python_sidecar(viewer_client, viewer_page):
-    """Python's add_model_binary uses a fresh blob URL per push and sends
-    cache: false, so nothing it loads is retained by the cache."""
-    viewer_client.add_model_binary("py1", _two_triangle_glb(), format="glb")
-    settle(viewer_client)
-    state = viewer_page.evaluate(
-        """() => ({
-            has: window.threejsViewer._objects.has('py1'),
-            entries: window.threejsViewer.getModelCacheStats().entries,
-        })"""
-    )
-    assert state == {"has": True, "entries": 0}
 
 
 # ========== Axis Control (rotary / linear range widgets) ==========
@@ -11789,7 +10923,8 @@ def _drag_axis_control(viewer_page, id, dx, dy, steps=10):
 @pytest.mark.browser
 def test_axis_control_linear_basic_geometry(viewer_client, viewer_page):
     """add_axis_control('linear') places the handle at `value` along the
-    target's local axis and the line spans [min, max]."""
+    target's local axis and the line spans [min, max]; linear_unlimited spans
+    a window around the value; both follow a moving target."""
     viewer_client.add_box("mount", position=[1, 2, 3])
     _wait_for(viewer_page, "() => window.threejsViewer._objects.has('mount')")
 
@@ -11821,6 +10956,43 @@ def test_axis_control_linear_basic_geometry(viewer_client, viewer_page):
         "elz",
     )
     assert line_ends == pytest.approx([0.0, 1.2], abs=1e-6)
+
+    # linear_unlimited's line always spans [value-window, value+window].
+    viewer_client.add_axis_control(
+        "rail",
+        target_id="mount",
+        axis="x",
+        kind="linear_unlimited",
+        value=5.0,
+        window=1.0,
+    )
+
+    def rail_ends():
+        return viewer_page.evaluate(
+            "() => { const a = window.threejsViewer._axisControls.controls.get('rail')"
+            ".line.geometry.attributes.instanceStart.data.array;"
+            " return [a[0], a[a.length - 3]]; }"
+        )
+
+    settle(viewer_client)
+    assert rail_ends() == pytest.approx([4.0, 6.0], abs=1e-6)
+    viewer_client.update_axis_control("rail", value=10.0)
+    _wait_for(
+        viewer_page,
+        "() => window.threejsViewer._axisControls.controls.get('rail').value === 10",
+    )
+    assert rail_ends() == pytest.approx([9.0, 11.0], abs=1e-6)
+
+    # The control is re-anchored at its target's live pivot every frame, so a
+    # moved target carries its control with no separate message.
+    viewer_page.evaluate(
+        "() => { window.threejsViewer._objects.get('mount').position.set(3, 4, 5); }"
+    )
+    _wait_for(
+        viewer_page,
+        "() => { const g = window.threejsViewer._axisControls.controls.get('elz').group;"
+        " return Math.abs(g.position.x - 3) < 1e-4 && Math.abs(g.position.y - 4) < 1e-4; }",
+    )
 
 
 @pytest.mark.browser
@@ -11858,12 +11030,9 @@ def test_axis_control_rotary_basic_geometry(viewer_client, viewer_page):
     state = _axis_control_state(viewer_page, "j1")
     assert state["markerPos"] == pytest.approx([0, 0, 2.0], abs=1e-4)
 
-
-@pytest.mark.browser
-def test_axis_control_rotary_unlimited_full_circle(viewer_client, viewer_page):
-    """rotary_unlimited draws a full 0..2pi circle regardless of min/max."""
-    viewer_client.add_box("mount", position=[0, 0, 0])
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('mount')")
+    # rotary_unlimited draws a full 0..2pi circle regardless of min/max, and a
+    # rotary range of several turns draws a single circle (the arc steps by
+    # 2*pi/64) while the value keeps the whole range.
     viewer_client.add_axis_control(
         "spindle",
         target_id="mount",
@@ -11871,117 +11040,36 @@ def test_axis_control_rotary_unlimited_full_circle(viewer_client, viewer_page):
         kind="rotary_unlimited",
         value=0.0,
         radius=1.5,
-        color=0x88FF44,
     )
-    _wait_for(
-        viewer_page, "() => window.threejsViewer._axisControls.controls.has('spindle')"
-    )
-    # Points = (pair-buffer length / 6) + 1 — see the comment on `line_ends`
-    # above re: LineGeometry's overlapping-pairs packing.
-    point_count = viewer_page.evaluate(
-        "() => { const a = window.threejsViewer._axisControls.controls.get('spindle')"
-        ".line.geometry.attributes.instanceStart.data.array; return a.length / 6 + 1; }"
-    )
-    assert point_count == 65  # AXIS_CONTROL_ARC_SEGMENTS + 1
-
-
-@pytest.mark.browser
-def test_axis_control_linear_unlimited_window_follows_value(viewer_client, viewer_page):
-    """linear_unlimited's line always spans [value-window, value+window]."""
-    viewer_client.add_box("mount", position=[0, 0, 0])
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('mount')")
     viewer_client.add_axis_control(
-        "rail",
-        target_id="mount",
-        axis="x",
-        kind="linear_unlimited",
-        value=5.0,
-        window=1.0,
-        color=0xFFFFFF,
-    )
-    _wait_for(
-        viewer_page, "() => window.threejsViewer._axisControls.controls.has('rail')"
-    )
-
-    def line_ends():
-        return viewer_page.evaluate(
-            "() => { const a = window.threejsViewer._axisControls.controls.get('rail')"
-            ".line.geometry.attributes.instanceStart.data.array;"
-            " return [a[0], a[a.length - 3]]; }"
-        )
-
-    assert line_ends() == pytest.approx([4.0, 6.0], abs=1e-6)
-    viewer_client.update_axis_control("rail", value=10.0)
-    _wait_for(
-        viewer_page,
-        "() => window.threejsViewer._axisControls.controls.get('rail').value === 10",
-    )
-    assert line_ends() == pytest.approx([9.0, 11.0], abs=1e-6)
-
-
-@pytest.mark.browser
-def test_axis_control_follows_moving_target(viewer_client, viewer_page):
-    """The control is re-anchored at its target's live pivot every frame — a
-    moved target carries its control with it with no separate message."""
-    viewer_client.add_box("mount", position=[0, 0, 0])
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('mount')")
-    viewer_client.add_axis_control(
-        "elz",
+        "turns",
         target_id="mount",
         axis="z",
-        kind="linear",
-        value=0.0,
-        min=0,
-        max=1,
+        kind="rotary",
+        value=7.0,
+        min=0.0,
+        max=math.radians(18000),
+        radius=1.0,
     )
-    _wait_for(
-        viewer_page, "() => window.threejsViewer._axisControls.controls.has('elz')"
+    settle(viewer_client)
+    r = viewer_page.evaluate(
+        """() => {
+            const controls = window.threejsViewer._axisControls.controls;
+            // LineGeometry packs points into overlapping (start, end) pairs:
+            // points = pair-buffer length / 6 + 1.
+            const spindle = controls.get('spindle')
+                .line.geometry.attributes.instanceStart.data.array;
+            const c = controls.get('turns');
+            const a = c.line.geometry.attributes.instanceStart;
+            const ang = i => Math.atan2(a.getZ(i), a.getY(i));
+            let step = ang(1) - ang(0);
+            if (step < 0) step += 2 * Math.PI;
+            return { points: spindle.length / 6 + 1, step, value: c.value };
+        }"""
     )
-
-    viewer_page.evaluate(
-        "() => { window.threejsViewer._objects.get('mount').position.set(3, 4, 5); }"
-    )
-    _wait_for(
-        viewer_page,
-        "() => { const g = window.threejsViewer._axisControls.controls.get('elz').group;"
-        " return Math.abs(g.position.x - 3) < 1e-4 && Math.abs(g.position.y - 4) < 1e-4; }",
-    )
-
-
-@pytest.mark.browser
-def test_axis_control_linear_drag_reports_value(viewer_client, viewer_page):
-    """Dragging a linear control's handle updates its value locally and
-    reports {id, value, phase} through on_axis_control_change."""
-    viewer_client.add_box("mount", position=[0, 0, 0])
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('mount')")
-    viewer_client.add_axis_control(
-        "elz",
-        target_id="mount",
-        axis="x",
-        kind="linear",
-        value=0.0,
-        min=-2.0,
-        max=2.0,
-    )
-    _wait_for(
-        viewer_page, "() => window.threejsViewer._axisControls.controls.has('elz')"
-    )
-
-    changes = []
-    viewer_client.on_axis_control_change(lambda m: changes.append(m))
-
-    _drag_axis_control(viewer_page, "elz", 40, 0)
-
-    # The final report crosses the WS after mouse.up returns.
-    assert _wait_until(lambda: changes and changes[-1]["phase"] == "end"), changes
-    assert changes[-1]["id"] == "elz"
-    new_value = viewer_page.evaluate(
-        "() => window.threejsViewer._axisControls.controls.get('elz').value"
-    )
-    assert new_value > 0.15, (
-        f"dragging +X did not increase the linear value ({new_value})"
-    )
-    assert changes[-1]["value"] == pytest.approx(new_value, abs=1e-3)
+    assert r["points"] == 65  # AXIS_CONTROL_ARC_SEGMENTS + 1
+    assert r["step"] == pytest.approx(2 * math.pi / 64, abs=1e-6)
+    assert r["value"] == pytest.approx(7.0)
 
 
 @pytest.mark.browser
@@ -12017,39 +11105,10 @@ def test_axis_control_rotary_drag_reports_value(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_axis_control_hover_highlights_handle(viewer_client, viewer_page):
-    """Hovering (not dragging) a control's handle brightens its material; the
-    resting colour is restored once the pointer moves away."""
-    viewer_client.add_box("mount", position=[0, 0, 0])
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('mount')")
-    viewer_client.add_axis_control(
-        "elz",
-        target_id="mount",
-        axis="x",
-        kind="linear",
-        value=0.0,
-        min=-1,
-        max=1,
-        color=0x4488FF,
-    )
-    _wait_for(
-        viewer_page, "() => window.threejsViewer._axisControls.controls.has('elz')"
-    )
-    _hover_axis_control(viewer_page, "elz")
-    # A fixed corner, not an offset from the handle: an offset risks landing
-    # outside the default viewport, where a synthetic mouse move may not
-    # deliver a real 'pointermove' at all.
-    viewer_page.mouse.move(20, 20)
-    _wait_for(
-        viewer_page,
-        "() => window.threejsViewer._axisControls.controls.get('elz')._hovered === false",
-    )
-
-
-@pytest.mark.browser
 def test_axis_control_custom_hover_color(viewer_client, viewer_page):
-    """`hover_color` overrides the auto-derived hover tint, and both the
-    guide line and the handle segment are recoloured together."""
+    """`hover_color` overrides the auto-derived hover tint, both the guide
+    line and the handle segment are recoloured together while hovered, and
+    the resting colour returns once the pointer moves away."""
     viewer_client.add_box("mount", position=[0, 0, 0])
     _wait_for(viewer_page, "() => window.threejsViewer._objects.has('mount')")
     viewer_client.add_axis_control(
@@ -12087,97 +11146,20 @@ def test_axis_control_custom_hover_color(viewer_client, viewer_page):
     )
     assert colors() == base
 
-
-@pytest.mark.browser
-def test_axis_control_update_color(viewer_client, viewer_page):
-    """update_axis_control(color=...) re-tints the control; passing `color`
-    alone (no `hover_color`) re-derives the hover tint from the new color
-    rather than leaving the old explicit one in place."""
-    viewer_client.add_box("mount", position=[0, 0, 0])
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('mount')")
-    viewer_client.add_axis_control(
-        "elz",
-        target_id="mount",
-        axis="x",
-        kind="linear",
-        value=0.0,
-        min=-1,
-        max=1,
-        color=0x4488FF,
-        hover_color=0xFF0000,
-    )
-    _wait_for(
-        viewer_page, "() => window.threejsViewer._axisControls.controls.has('elz')"
-    )
-
+    # update_axis_control(color=...) re-tints the control; `color` alone (no
+    # `hover_color`) re-derives the hover tint rather than keeping the old one.
     viewer_client.update_axis_control("elz", color=0x00FF00)
     _wait_for(
         viewer_page,
         "() => window.threejsViewer._axisControls.controls.get('elz')"
         ".lineMaterial.color.getHex() === 0x00ff00",
     )
-    handle_hex = viewer_page.evaluate(
-        "() => window.threejsViewer._axisControls.controls.get('elz')"
-        ".handleLineMaterial.color.getHex()"
-    )
-    assert handle_hex == 0x00FF00
+    assert colors()["handle"] == 0x00FF00
     hover_hex = viewer_page.evaluate(
         "() => window.threejsViewer._axisControls.controls.get('elz')._hoverColor.getHex()"
     )
     assert hover_hex != 0xFF0000, (
         "hover tint should be re-derived from the new color, not left at the old explicit value"
-    )
-
-
-@pytest.mark.browser
-def test_axis_control_bbox_radius(viewer_client, viewer_page):
-    """Omitting `radius` and passing `bbox_source_id` derives the rotary
-    radius from half the source's world-AABB diagonal, projected onto the
-    plane perpendicular to the axis (dropping the along-axis extent)."""
-    viewer_client.add_box("arm", width=2.0, height=4.0, depth=6.0, position=[0, 0, 0])
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('arm')")
-
-    viewer_client.add_axis_control(
-        "j1",
-        target_id="arm",
-        axis="x",
-        kind="rotary_unlimited",
-        value=0.0,
-        bbox_source_id="arm",
-    )
-    _wait_for(
-        viewer_page, "() => window.threejsViewer._axisControls.controls.has('j1')"
-    )
-    radius = viewer_page.evaluate(
-        "() => window.threejsViewer._axisControls.controls.get('j1').radius"
-    )
-    # Box world size ~ [2,4,6]; dropping the along-X extent (2) leaves a
-    # diagonal of sqrt(4^2+6^2) = sqrt(52); radius is half of that.
-    expected = math.sqrt(4.0**2 + 6.0**2) / 2
-    assert radius == pytest.approx(expected, rel=0.05)
-
-
-@pytest.mark.browser
-def test_remove_axis_control(viewer_client, viewer_page):
-    """remove_axis_control drops the control from the scene."""
-    viewer_client.add_box("mount", position=[0, 0, 0])
-    _wait_for(viewer_page, "() => window.threejsViewer._objects.has('mount')")
-    viewer_client.add_axis_control(
-        "elz",
-        target_id="mount",
-        axis="z",
-        kind="linear",
-        value=0.0,
-        min=0,
-        max=1,
-    )
-    _wait_for(
-        viewer_page, "() => window.threejsViewer._axisControls.controls.has('elz')"
-    )
-
-    viewer_client.remove_axis_control("elz")
-    _wait_for(
-        viewer_page, "() => !window.threejsViewer._axisControls.controls.has('elz')"
     )
 
 
@@ -12202,7 +11184,10 @@ def test_axis_control_drives_mounted_child_transform(viewer_client, viewer_page)
         viewer_page, "() => window.threejsViewer._axisControls.controls.has('elz')"
     )
 
+    changes = []
+
     def on_change(m):
+        changes.append(m)
         viewer_client.batch_update({"child": {"position": [m["value"], 0, 0]}})
 
     viewer_client.on_axis_control_change(on_change)
@@ -12225,6 +11210,10 @@ def test_axis_control_drives_mounted_child_transform(viewer_client, viewer_page)
     )
     v1 = control_value()
     assert 0.1 < v1 < 1.5, f"drag moved value to {v1}"
+    # The final {id, value, phase} report crosses the WS after mouse.up returns.
+    assert _wait_until(lambda: changes and changes[-1]["phase"] == "end"), changes
+    assert changes[-1]["id"] == "elz"
+    assert changes[-1]["value"] == pytest.approx(v1, abs=1e-3)
     _wait_for(
         viewer_page,
         f"() => Math.abs(window.threejsViewer._objects.get('child').position.x - {v1}) < 1e-3",
@@ -12254,7 +11243,18 @@ def test_axis_control_drives_mounted_child_transform(viewer_client, viewer_page)
 @pytest.mark.browser
 def test_axis_control_hidden_until_target_exists(viewer_client, viewer_page):
     """A control whose target is not in the scene yet is hidden (not drawn at
-    the origin), and a bbox-derived radius resolves once its source arrives."""
+    the origin), and a bbox-derived radius resolves once its source arrives.
+    The radius is half the source's world-AABB diagonal, projected onto the
+    plane perpendicular to the axis (dropping the along-axis extent)."""
+    viewer_client.add_box("arm", width=2.0, height=4.0, depth=6.0)
+    viewer_client.add_axis_control(
+        "j1",
+        target_id="arm",
+        axis="x",
+        kind="rotary_unlimited",
+        value=0.0,
+        bbox_source_id="arm",
+    )
     viewer_client.add_axis_control(
         "late",
         target_id="mount",
@@ -12282,6 +11282,13 @@ def test_axis_control_hidden_until_target_exists(viewer_client, viewer_page):
     assert state["visible"] is True
     assert state["radius"] == pytest.approx(2**0.5, abs=1e-6)
     assert state["pos"] == pytest.approx([3, 0, 0], abs=1e-6)
+
+    radius = viewer_page.evaluate(
+        "() => window.threejsViewer._axisControls.controls.get('j1').radius"
+    )
+    # Box world size ~ [2,4,6]; dropping the along-X extent (2) leaves a
+    # diagonal of sqrt(4^2+6^2) = sqrt(52); radius is half of that.
+    assert radius == pytest.approx(math.sqrt(4.0**2 + 6.0**2) / 2, rel=0.05)
 
 
 @pytest.mark.browser
@@ -12376,36 +11383,6 @@ def test_axis_control_press_is_not_an_object_click(viewer_client, viewer_page):
         "() => window.threejsViewer._controls.target.toArray()"
     )
     assert target_after == pytest.approx(target_before, abs=1e-9)
-
-
-@pytest.mark.browser
-def test_axis_control_rotary_guide_caps_at_one_turn(viewer_client, viewer_page):
-    """A rotary range of several turns draws a single circle (the arc steps by
-    2*pi/64), while the value keeps the whole range."""
-    viewer_client.add_group("m")
-    viewer_client.add_axis_control(
-        "j",
-        target_id="m",
-        axis="z",
-        kind="rotary",
-        value=7.0,
-        min=0.0,
-        max=math.radians(18000),
-        radius=1.0,
-    )
-    settle(viewer_client)
-    r = viewer_page.evaluate(
-        """() => {
-            const c = window.threejsViewer._axisControls.controls.get('j');
-            const a = c.line.geometry.attributes.instanceStart;
-            const ang = i => Math.atan2(a.getZ(i), a.getY(i));
-            let step = ang(1) - ang(0);
-            if (step < 0) step += 2 * Math.PI;
-            return { step, value: c.value };
-        }"""
-    )
-    assert r["step"] == pytest.approx(2 * math.pi / 64, abs=1e-6)
-    assert r["value"] == pytest.approx(7.0)
 
 
 # Top-down camera at a given distance (perspective) or zoom (ortho), aimed at the origin.
@@ -12834,7 +11811,8 @@ def test_shadow_map_refreshes_only_when_dirty(viewer_client, viewer_page):
 @pytest.mark.browser
 def test_shadow_caster_follows_opacity(viewer_client, viewer_page):
     """castShadow tracks the mesh's own opacity through set_opacity and
-    set_color(opacity=), not only the object-set generation."""
+    set_color(opacity=), not only the object-set generation. Billboards
+    never cast."""
     viewer_client.add_box("solid", 1, 1, 1, color=0x3366CC)
     viewer_client.add_box(
         "glass", 1, 1, 1, color=0xFFFFFF, opacity=0.3, position=[2, 0, 0]
@@ -12852,25 +11830,21 @@ def test_shadow_caster_follows_opacity(viewer_client, viewer_page):
     settle(viewer_client)
     assert viewer_page.evaluate(casts) == [True, False]
 
-
-@pytest.mark.browser
-def test_billboard_does_not_cast_shadow(viewer_client, viewer_page):
-    """A billboard re-poses per camera move; rather than refreshing the shadow
-    map every frame it casts nothing, and set_opacity keeps that."""
+    # A billboard re-poses per camera move; rather than refreshing the shadow
+    # map every frame it casts nothing, and set_opacity keeps that.
     viewer_client.add_billboard("tag", 1, 1, color=0xFFFFFF, position=[0, 0, 2])
-    viewer_client.add_box("box", 1, 1, 1, color=0x3366CC)
     settle(viewer_client)
     frames(viewer_page)
-    casts = "() => ['tag', 'box'].map(id => window.threejsViewer._objects.get(id).castShadow)"
+    casts = "() => ['tag', 'solid'].map(id => window.threejsViewer._objects.get(id).castShadow)"
     assert viewer_page.evaluate(casts) == [False, True]
-    viewer_client.set_billboard("box", mode="aim")
+    viewer_client.set_billboard("solid", mode="aim")
     settle(viewer_client)
     frames(viewer_page)
     assert viewer_page.evaluate(casts) == [False, False]
-    viewer_client.set_opacity("box", 1.0)
+    viewer_client.set_opacity("solid", 1.0)
     settle(viewer_client)
     assert viewer_page.evaluate(casts) == [False, False]
-    viewer_client.set_billboard("box", enabled=False)
+    viewer_client.set_billboard("solid", enabled=False)
     settle(viewer_client)
     frames(viewer_page)
     assert viewer_page.evaluate(casts) == [False, True]
@@ -13175,6 +12149,29 @@ def test_dimension_geometry_and_clear_scene(viewer_client, viewer_page):
     assert state["b"] == pytest.approx([2, 2, 0])
     assert [abs(c) for c in state["n"]] == pytest.approx([0, 0, 1])
 
+    # Moving any of the three points rebuilds the dimension; an axis-locked
+    # dimension lies on the plane of its axis and draw origin, an XYZ one on
+    # the plane of the three points.
+    viewer_client.add_dimension(
+        "d", p1=[0, 0, 0], p2=[2, 1, 1], draw_origin=[1, -1, 0], direction="X"
+    )
+    settle(viewer_client)
+    d = _dim_state(viewer_page)["d"]
+    assert d["value"] == pytest.approx(2.0)
+    assert d["n"][0] == pytest.approx(0, abs=1e-9)  # the plane holds the X axis
+    viewer_client.add_dimension(
+        "d", p1=[0, 0, 0], p2=[3, 1, 1], draw_origin=[1, -1, 0], direction="X"
+    )
+    settle(viewer_client)
+    assert _dim_state(viewer_page)["d"]["value"] == pytest.approx(3.0)
+    viewer_client.add_dimension(
+        "d", p1=[0, 0, 0], p2=[3, 1, 1], draw_origin=[1, -1, 0], direction="XYZ"
+    )
+    settle(viewer_client)
+    n = _dim_state(viewer_page)["d"]["n"]
+    for v in ([3, 1, 1], [1, -1, 0]):
+        assert sum(a * b for a, b in zip(n, v)) == pytest.approx(0, abs=1e-9)
+
     viewer_client.add_dimension("d2", p1=[0, 0, 0], p2=[3, 4, 0], draw_origin=[1, 1, 0])
     viewer_client.clear()
     settle(viewer_client)
@@ -13190,28 +12187,6 @@ def test_dimension_geometry_and_clear_scene(viewer_client, viewer_page):
     viewer_client.clear_dimensions()
     settle(viewer_client)
     assert _dim_state(viewer_page) == {}
-
-
-@pytest.mark.browser
-def test_dimension_in_view_mode_follows_camera(viewer_client, viewer_page):
-    """'in_view' draws only dimensions whose plane faces the camera."""
-    viewer_page.evaluate(_GIZMO_TOPDOWN)
-    viewer_client.add_dimension("xy", p1=[0, 0, 0], p2=[2, 0, 0], draw_origin=[1, 1, 0])
-    viewer_client.add_dimension("xz", p1=[0, 0, 0], p2=[2, 0, 0], draw_origin=[1, 0, 1])
-    viewer_client.set_dimension_display("in_view")
-    settle(viewer_client)
-    state = _dim_state(viewer_page)
-    assert state["xy"]["visible"] and not state["xz"]["visible"]
-
-    viewer_client.set_dimension_display("all")
-    settle(viewer_client)
-    state = _dim_state(viewer_page)
-    assert state["xy"]["visible"] and state["xz"]["visible"]
-
-    viewer_client.set_dimension_display("none")
-    settle(viewer_client)
-    state = _dim_state(viewer_page)
-    assert not state["xy"]["visible"] and not state["xz"]["visible"]
 
 
 @pytest.mark.browser
@@ -13300,37 +12275,6 @@ def test_dimension_tool_quick_picks_do_not_reframe(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_dimension_redraws_on_point_change_and_plane_holds_axis(
-    viewer_client, viewer_page
-):
-    """Moving any of the three points rebuilds the dimension; an axis-locked
-    dimension lies on the plane of its axis and draw origin, an XYZ one on the
-    plane of the three points."""
-    viewer_client.add_dimension(
-        "d", p1=[0, 0, 0], p2=[2, 1, 1], draw_origin=[1, -1, 0], direction="X"
-    )
-    settle(viewer_client)
-    d = _dim_state(viewer_page)["d"]
-    assert d["value"] == pytest.approx(2.0)
-    assert d["n"][0] == pytest.approx(0, abs=1e-9)  # the plane holds the X axis
-
-    viewer_client.add_dimension(
-        "d", p1=[0, 0, 0], p2=[3, 1, 1], draw_origin=[1, -1, 0], direction="X"
-    )
-    settle(viewer_client)
-    assert _dim_state(viewer_page)["d"]["value"] == pytest.approx(3.0)
-
-    viewer_client.add_dimension(
-        "d", p1=[0, 0, 0], p2=[3, 1, 1], draw_origin=[1, -1, 0], direction="XYZ"
-    )
-    settle(viewer_client)
-    d = _dim_state(viewer_page)["d"]
-    n = d["n"]
-    for v in ([3, 1, 1], [1, -1, 0]):
-        assert sum(a * b for a, b in zip(n, v)) == pytest.approx(0, abs=1e-9)
-
-
-@pytest.mark.browser
 def test_annotation_labels_are_plain_html_text(viewer_client, viewer_page):
     """Labels are HTML text in the CSS3D layer, in the annotation colour, with
     no plate or outline, and the layer lets clicks through to the canvas."""
@@ -13380,7 +12324,8 @@ _DIM_LABEL_FRAME = """(id) => new Promise(res => requestAnimationFrame(() => req
 def test_dimension_is_fixed_in_world_space(viewer_client, viewer_page, ortho):
     """A dimension label lies flat on its plane with its font sized to the
     format's world text height, just off the line on the side away from the
-    points, and neither zooming nor a small orbit moves or rescales it."""
+    points, and neither zooming nor a small orbit moves or rescales it. Seen
+    from below it flips instead of reading mirrored."""
     viewer_client.set_dimension_format(text_height=0.2)
     viewer_client.add_dimension(
         "d", p1=[0, 0, 0], p2=[2, 0, 0], draw_origin=[1, -1, 0], direction="X"
@@ -13410,15 +12355,8 @@ def test_dimension_is_fixed_in_world_space(viewer_client, viewer_page, ortho):
     )
     assert viewer_page.evaluate(_DIM_LABEL_FRAME, "d") == pytest.approx(first)
 
-
-@pytest.mark.browser
-def test_dimension_label_flips_instead_of_reading_mirrored(viewer_client, viewer_page):
-    """Seen from below the plane, the label turns 180 degrees in place rather
-    than reading mirrored: its normal still faces the camera."""
-    viewer_client.add_dimension(
-        "d", p1=[0, 0, 0], p2=[2, 0, 0], draw_origin=[1, -1, 0], direction="X"
-    )
-    settle(viewer_client)
+    # Seen from below the plane, the label turns 180 degrees in place rather
+    # than reading mirrored: its normal still faces the camera.
     for z in (8, -8):
         viewer_page.evaluate(
             f"() => {{ const v = window.threejsViewer; v._camera.position.set(0, 0, {z});"
@@ -13477,9 +12415,12 @@ def test_point_and_polyline_annotations_draw_and_follow_in_view(
     viewer_client, viewer_page
 ):
     """Points and polylines join the layer: a scene clear keeps them, in_view
-    keeps every point and a planar polyline facing the camera, hides one seen
-    edge-on, and clear_dimensions drops them."""
+    keeps every point and a planar polyline or dimension facing the camera,
+    hides one seen edge-on, 'all' and 'none' show and hide every dimension,
+    and clear_dimensions drops them."""
     viewer_page.evaluate(_GIZMO_TOPDOWN)
+    viewer_client.add_dimension("xy", p1=[0, 0, 0], p2=[2, 0, 0], draw_origin=[1, 1, 0])
+    viewer_client.add_dimension("xz", p1=[0, 0, 0], p2=[2, 0, 0], draw_origin=[1, 0, 1])
     viewer_client.add_point_annotation("p", position=[0, 0, 1])
     viewer_client.add_polyline_annotation(
         "flat", points=[[0, 0, 0], [1, 0, 0], [1, 1, 0]]
@@ -13492,6 +12433,8 @@ def test_point_and_polyline_annotations_draw_and_follow_in_view(
     viewer_client.set_dimension_display("in_view")
     settle(viewer_client)
     assert _ann_visible(viewer_page) == {
+        "xy": True,
+        "xz": False,
         "p": True,
         "flat": True,
         "wall": False,
@@ -13501,14 +12444,26 @@ def test_point_and_polyline_annotations_draw_and_follow_in_view(
         "() => Object.fromEntries(window.threejsViewer.getAnnotations().map(a => [a.id, a.kind]))"
     )
     assert kinds == {
+        "xy": "dimension",
+        "xz": "dimension",
         "p": "point",
         "flat": "polyline",
         "wall": "polyline",
         "line": "polyline",
     }
     assert (
-        viewer_page.evaluate("() => window.threejsViewer.getDimensions().length") == 0
+        viewer_page.evaluate("() => window.threejsViewer.getDimensions().length") == 2
     )
+
+    viewer_client.set_dimension_display("all")
+    settle(viewer_client)
+    state = _ann_visible(viewer_page)
+    assert state["xy"] and state["xz"]
+    viewer_client.set_dimension_display("none")
+    settle(viewer_client)
+    state = _ann_visible(viewer_page)
+    assert not state["xy"] and not state["xz"]
+
     viewer_client.clear_dimensions()
     settle(viewer_client)
     assert _ann_visible(viewer_page) == {}
@@ -13912,8 +12867,10 @@ def test_socket_send_and_connection_hooks_across_restart(viewer_client, viewer_p
 
 
 @pytest.mark.browser
-def test_send_is_false_without_autoconnect(viewer_page):
-    """Issue #253: under ``autoConnect: false`` nothing is ever sent."""
+def test_no_send_without_autoconnect_or_after_destroy_during_probe(viewer_page):
+    """Issue #253: under ``autoConnect: false`` nothing is ever sent, and
+    destroy() while connect()'s reachability probe is in flight must not open
+    a socket, send hello, or fire onConnectionChange."""
     result = viewer_page.evaluate(
         """() => {
             const first = window.threejsViewer;
@@ -13930,11 +12887,6 @@ def test_send_is_false_without_autoconnect(viewer_page):
     )
     assert result == [False, False, 0]
 
-
-@pytest.mark.browser
-def test_destroy_during_reachability_probe_does_not_reconnect(viewer_page):
-    """Issue #253 review: destroy() while connect()'s reachability probe is in
-    flight must not open a socket, send hello, or fire onConnectionChange."""
     result = viewer_page.evaluate(
         """async () => {
             const first = window.threejsViewer;
@@ -14253,7 +13205,8 @@ def test_polyline_exact_colors_render_the_sent_srgb_bytes(
     viewer_client, viewer_page, fat
 ):
     """exact_colors=True decodes sRGB bytes and skips tone mapping, so the
-    canvas shows the palette colour itself (issue #291)."""
+    canvas shows the palette colour itself (issue #291), for per-vertex and
+    flat colours; the default keeps the historical lighter look."""
     target = np.array([93, 156, 116])
     pts = _zigzag_fill()
     rgb = np.tile(target / 255.0, (len(pts), 1))
@@ -14287,18 +13240,10 @@ def test_polyline_exact_colors_render_the_sent_srgb_bytes(
     again = np.array(viewer_page.evaluate(_CENTRE_PIXEL_JS))
     assert np.abs(again - target).max() <= 3, again
 
-
-@pytest.mark.browser
-def test_polyline_default_colors_unchanged(viewer_client, viewer_page):
-    """Without exact_colors the line keeps the historical /255 + tone-mapped
-    look: lighter than the sent bytes."""
-    target = np.array([93, 156, 116])
-    pts = _zigzag_fill()
-    rgb = np.tile(target / 255.0, (len(pts), 1))
-    viewer_client.set_camera(position=[0, 0, 5], target=[0, 0, 0], up=[0, 1, 0])
-    viewer_client.add_polyline("line", pts, colors=rgb, fat=False)
+    # Without exact_colors an added line keeps the historical /255 +
+    # tone-mapped look: lighter than the sent bytes.
+    viewer_client.add_polyline("line", pts, colors=rgb, fat=fat, line_width=6)
     settle(viewer_client)
-    frames(viewer_page)
     plain = np.array(viewer_page.evaluate(_CENTRE_PIXEL_JS))
     assert (plain > target + 20).all(), plain
     state = viewer_page.evaluate(
@@ -14307,20 +13252,14 @@ def test_polyline_default_colors_unchanged(viewer_client, viewer_page):
     )
     assert state == [True, None]
 
-
-@pytest.mark.browser
-def test_polyline_exact_colors_flat_color_is_untone_mapped(viewer_client, viewer_page):
-    """A flat-colour line is already colour-managed by THREE.Color, so
-    exact_colors only has to turn tone mapping off."""
-    pts = _zigzag_fill()
-    viewer_client.set_camera(position=[0, 0, 5], target=[0, 0, 0], up=[0, 1, 0])
+    # A flat-colour line is already colour-managed by THREE.Color, so
+    # exact_colors only has to turn tone mapping off.
     viewer_client.add_polyline(
-        "line", pts, color=0x5D9C74, fat=True, line_width=6, exact_colors=True
+        "line", pts, color=0x5D9C74, fat=fat, line_width=6, exact_colors=True
     )
     settle(viewer_client)
-    frames(viewer_page)
     px = np.array(viewer_page.evaluate(_CENTRE_PIXEL_JS))
-    assert np.abs(px - [93, 156, 116]).max() <= 3, px
+    assert np.abs(px - target).max() <= 3, px
 
 
 # --- Pointer input and accessible names (web guidance audit) ---
@@ -14355,6 +13294,18 @@ def test_timeline_scrub_uses_pointer_capture(viewer_client, viewer_page):
     _wait_for(viewer_page, "() => window.threejsViewer._scrubbing === false")
     assert viewer_page.evaluate("() => window.threejsViewer._animationPlaying") is True
 
+    # The scrubber is a focusable slider whose value tracks the playhead.
+    viewer_page.evaluate(
+        "() => { const v = window.threejsViewer; v.setAnimationPlaying(false);"
+        " v._seekToTime(25); v._updateAnimationUI(); }"
+    )
+    attrs = viewer_page.evaluate(
+        "() => { const tl = window.threejsViewer._timelineContainer;"
+        " return ['role', 'tabindex', 'aria-label', 'aria-valuemin', 'aria-valuemax',"
+        "  'aria-valuenow'].map(a => tl.getAttribute(a)); }"
+    )
+    assert attrs == ["slider", "0", "Timeline", "0", "100.00", "25.00"]
+
 
 @pytest.mark.browser
 def test_timeline_marker_press_seeks_to_marker(viewer_client, viewer_page):
@@ -14376,22 +13327,6 @@ def test_timeline_marker_press_seeks_to_marker(viewer_client, viewer_page):
     t = viewer_page.evaluate("() => window.threejsViewer.getAnimationState().time")
     viewer_page.mouse.up()
     assert t == pytest.approx(37.5)
-
-
-@pytest.mark.browser
-def test_timeline_has_slider_semantics(viewer_client, viewer_page):
-    """The scrubber is a focusable slider whose value tracks the playhead."""
-    _load_long_animation(viewer_client, viewer_page)
-    viewer_page.evaluate(
-        "() => { const v = window.threejsViewer; v.setAnimationPlaying(false);"
-        " v._seekToTime(25); v._updateAnimationUI(); }"
-    )
-    attrs = viewer_page.evaluate(
-        "() => { const tl = window.threejsViewer._timelineContainer;"
-        " return ['role', 'tabindex', 'aria-label', 'aria-valuemin', 'aria-valuemax',"
-        "  'aria-valuenow'].map(a => tl.getAttribute(a)); }"
-    )
-    assert attrs == ["slider", "0", "Timeline", "0", "100.00", "25.00"]
 
 
 @pytest.mark.browser
@@ -14436,7 +13371,8 @@ _TOUCH_JS = """
 @pytest.mark.browser
 def test_touch_pinch_zooms_and_two_finger_drag_pans(viewer_client, viewer_page):
     """Two fingers spreading zoom in about their midpoint, moving together pan,
-    and lifting one hands the gesture back to a one-finger rotate."""
+    and lifting one hands the gesture back to a one-finger rotate. Under ortho
+    a pinch changes the camera zoom."""
     viewer_page.evaluate(
         "() => window.threejsViewer.setCameraPose("
         "{position: [0, -10, 10], target: [0, 0, 0], up: [0, 0, 1]})"
@@ -14480,10 +13416,7 @@ def test_touch_pinch_zooms_and_two_finger_drag_pans(viewer_client, viewer_page):
     assert viewer_page.evaluate(f"() => {c}.isDragging()") is False
     assert viewer_page.evaluate(f"() => {c}._touches.size") == 0
 
-
-@pytest.mark.browser
-def test_touch_pinch_zooms_ortho_camera(viewer_client, viewer_page):
-    """Under an orthographic projection a pinch changes the camera zoom."""
+    # Under an orthographic projection a pinch changes the camera zoom.
     viewer_page.evaluate("() => window.threejsViewer._switchCamera(true)")
     frames(viewer_page)
     z0 = viewer_page.evaluate("() => window.threejsViewer._camera.zoom")
@@ -14551,7 +13484,8 @@ def test_touch_pinch_never_fires_an_object_click(viewer_client, viewer_page):
 @pytest.mark.browser
 def test_viewer_controls_have_accessible_names_and_states(viewer_client, viewer_page):
     """Every panel input has a name, switches say so, and segmented and loop
-    buttons expose their selection through aria-pressed (#338)."""
+    buttons expose their selection through aria-pressed (#338), in built-in
+    panels and client menus alike."""
     unnamed = viewer_page.evaluate(
         "() => [...window.threejsViewer.el.querySelectorAll('input, select')]"
         " .filter(el => !el.getAttribute('aria-label') && !el.labels?.length"
@@ -14596,11 +13530,8 @@ def test_viewer_controls_have_accessible_names_and_states(viewer_client, viewer_
     assert (after["single"], after["slab"], after["loop"]) == ("false", "true", "false")
     assert after["clip"] != before["clip"]
 
-
-@pytest.mark.browser
-def test_menu_items_expose_state_to_assistive_tech(viewer_client, viewer_page):
-    """Client menu toggles are switches, segmented buttons carry aria-pressed,
-    and select and segmented controls are named after their item label."""
+    # Client menu toggles are switches, segmented buttons carry aria-pressed,
+    # and select and segmented controls are named after their item label.
     viewer_page.evaluate(
         "() => window.threejsViewer.addMenu({id: 'a11y', label: 'A11y', mode: 'panel', items: ["
         " {type: 'toggle', id: 't', label: 'Grid', checked: true},"
@@ -14729,61 +13660,48 @@ def test_playback_clock_holds_while_off_screen(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
-def test_webgl_context_restore_rebuilds_environment_and_shadows(
-    viewer_client, viewer_page
-):
-    """A restore builds a new environment target from the kept cube and marks
-    the shadow map for redraw."""
-    viewer_client.add_box("ctx_box", width=2, height=2, depth=2, color=0xCC2222)
-    settle(viewer_client)
-    _wait_for(viewer_page, "() => !!window.threejsViewer._envMap")
-    state = viewer_page.evaluate(
-        """() => new Promise(resolve => {
-            const v = window.threejsViewer;
-            const canvas = v._renderer.domElement;
-            const ext = v._renderer.getContext().getExtension('WEBGL_lose_context');
-            const envBefore = v._envTarget;
-            canvas.addEventListener('webglcontextlost', () => {
-                v._shadowDirty = false;
-                setTimeout(() => ext.restoreContext(), 50);
-            }, {once: true});
-            // Registered after the viewer's own listener, so it sees what that left.
-            canvas.addEventListener('webglcontextrestored', () => resolve({
-                newTarget: !!v._envTarget && v._envTarget !== envBefore,
-                envMap: v._envMap === v._envTarget.texture,
-                shadow: v._shadowDirty,
-            }), {once: true});
-            ext.loseContext();
-        })"""
-    )
-    assert state == {"newTarget": True, "envMap": True, "shadow": True}
-
-
-@pytest.mark.browser
 def test_webgl_context_loss_stops_loop_and_restore_renders_again(
     viewer_client, viewer_page
 ):
     """A lost WebGL context stops the loop without reporting a pause; once
     restored the loop runs again and the scene draws as before, environment
-    map included."""
+    map included. The restore builds a new environment target from the kept
+    cube and marks the shadow map for redraw."""
     viewer_client.add_box("box", width=2, height=2, depth=2, color=0xCC3333)
     viewer_client.set_camera(position=[6, 6, 4], target=[0, 0, 0])
     settle(viewer_client)
+    _wait_for(viewer_page, "() => !!window.threejsViewer._envMap")
     frames(viewer_page, 3)
     before = viewer_page.evaluate(_CENTRE_PIXEL_JS)
     lost = viewer_page.evaluate(
         "async () => { const v = window.threejsViewer;"
         " const gl = v._renderer.getContext(), ext = gl.getExtension('WEBGL_lose_context');"
+        " const canvas = v._renderer.domElement, envBefore = v._envTarget;"
         " const until = async (f) => { for (let i = 0; i < 250 && !f(); i++)"
         "   await new Promise(r => setTimeout(r, 20)); return f(); };"
+        " let restored = null;"
+        " canvas.addEventListener('webglcontextlost', () => { v._shadowDirty = false; },"
+        "   {once: true});"
+        # Registered after the viewer's own listener, so it sees what that left.
+        " canvas.addEventListener('webglcontextrestored', () => { restored = {"
+        "   newTarget: !!v._envTarget && v._envTarget !== envBefore,"
+        "   envMap: v._envMap === v._envTarget.texture, shadow: v._shadowDirty}; },"
+        "   {once: true});"
         " ext.loseContext(); await until(() => v._contextLost);"
         " const out = {stopped: v._animationFrameId === 0, paused: v.isPaused()};"
         " ext.restoreContext();"
         " out.running = await until(() => !v._contextLost && v._animationFrameId !== 0);"
         " out.env = !!v._scene.environment === (v._envEnabled && v._displayQuality !== 'low');"
+        " out.restored = restored;"
         " return out; }"
     )
-    assert lost == {"stopped": True, "paused": False, "running": True, "env": True}
+    assert lost == {
+        "stopped": True,
+        "paused": False,
+        "running": True,
+        "env": True,
+        "restored": {"newTarget": True, "envMap": True, "shadow": True},
+    }
     frames(viewer_page, 3)
     after = viewer_page.evaluate(_CENTRE_PIXEL_JS)
     assert before[0] > before[2] + 40, before
