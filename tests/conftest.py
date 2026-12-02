@@ -1,5 +1,6 @@
 """Shared fixtures for threejs-viewer tests."""
 
+import hashlib
 import time
 
 import pytest
@@ -14,14 +15,53 @@ except ImportError:
     _has_playwright = False
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--shard",
+        default=None,
+        metavar="K/N",
+        help="Run only shard K of N (1-based) of the selected tests; CI splits "
+        "the browser suite across parallel jobs with this.",
+    )
+
+
+def _parse_shard(value):
+    try:
+        k, n = (int(part) for part in value.split("/"))
+    except ValueError:
+        raise pytest.UsageError(f"--shard expects K/N, got {value!r}") from None
+    if not 1 <= k <= n:
+        raise pytest.UsageError(f"--shard {value}: K must be in 1..N")
+    return k, n
+
+
+def pytest_configure(config):
+    # Reject a bad --shard before collection rather than after listing tests.
+    if config.getoption("--shard"):
+        _parse_shard(config.getoption("--shard"))
+
+
+# trylast: shard what is left after `-m`/`-k` deselection, so shards stay equal.
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    """Auto-skip browser-marked tests when pytest-playwright is not installed."""
-    if _has_playwright:
+    """Auto-skip browser tests without pytest-playwright, then apply ``--shard``."""
+    if not _has_playwright:
+        skip = pytest.mark.skip(reason="pytest-playwright not installed")
+        for item in items:
+            if "browser" in item.keywords:
+                item.add_marker(skip)
+
+    shard = config.getoption("--shard")
+    if not shard:
         return
-    skip = pytest.mark.skip(reason="pytest-playwright not installed")
-    for item in items:
-        if "browser" in item.keywords:
-            item.add_marker(skip)
+    k, n = _parse_shard(shard)
+    # A content hash (not hash(), which is salted per process) gives every job
+    # and xdist worker the same order, so each test lands in exactly one shard.
+    ranked = sorted(items, key=lambda it: hashlib.sha1(it.nodeid.encode()).digest())
+    keep = {it.nodeid for it in ranked[k - 1 :: n]}
+    deselected = [it for it in items if it.nodeid not in keep]
+    items[:] = [it for it in items if it.nodeid in keep]
+    config.hook.pytest_deselected(items=deselected)
 
 
 @pytest.fixture()
@@ -97,7 +137,7 @@ if _has_playwright:
         while (
             not viewer_client._connected_event.is_set() and time.monotonic() < deadline
         ):
-            page.wait_for_timeout(50)
+            page.wait_for_timeout(10)
         connected = viewer_client._connected_event.is_set()
         state = None
         if not connected:
