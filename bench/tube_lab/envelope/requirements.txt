@@ -1,0 +1,6 @@
+numpy==2.5.5
+manifold3d==3.5.5
+shapely==2.2.0
+libigl==2.6.3
+matplotlib==3.11.2
+playwright==1.65.2
