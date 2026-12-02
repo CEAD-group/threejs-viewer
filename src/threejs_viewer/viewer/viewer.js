@@ -43,6 +43,7 @@ const VIEWER_FEATURES = Object.freeze([
     'world_to_canvas',
     'clipping_state',
     'animation_window',
+    'orbit_pivot',
 ]);
 
 /**
@@ -16978,6 +16979,18 @@ class PolylinePickController {
         this._emitHover(pick);
     }
 
+    /**
+     * World point of the polyline pick under a pointer, for the orbit pivot
+     * (issue #377). Picked afresh rather than read from `hover`, which lags a
+     * coalesced move by up to a frame. @param {number} clientX @param {number} clientY
+     * @returns {THREE.Vector3|null}
+     */
+    pivotAt(clientX, clientY) {
+        if (!this.enabled) return null;
+        const pick = this._pickAt(clientX, clientY);
+        return pick ? pick.point : null;
+    }
+
     /** @param {PointerEvent} e */
     _onDown(e) {
         // Only a plain left press is a pick candidate; right/middle and pan
@@ -19751,6 +19764,8 @@ export class ThreeJSViewer {
         // click sends the picked arc-length fraction + coordinate back.
         this._polylinePick = new PolylinePickController(this);
         this._polylinePick.attach();
+        // Orbit about the hovered spine point, not whatever surface or floor the raycast hits behind it.
+        this._controls.setPivotProvider((e) => this._polylinePick.pivotAt(e.clientX, e.clientY));
 
         // Move/rotate gizmo (opt-in; enabled from Python via enable_move_gizmo or
         // from JS via enableMoveGizmo). Inert until enabled. Its helpers live in
@@ -26812,6 +26827,27 @@ export class ThreeJSViewer {
         cam.lookAt(this._controls.target);
         cam.updateMatrixWorld(true);
         this._controls.update();
+    }
+
+    /**
+     * Move the orbit pivot to a world point, as a click-to-pivot does: the
+     * camera keeps its position and orientation (the image does not move),
+     * the pivot marker flashes, camera-change listeners fire, and the next
+     * orbit turns about the point. Unlike `setCameraPose({target})`, the view
+     * is not re-aimed at the point.
+     *
+     * Returns false and changes nothing when the point is not three finite
+     * numbers, or when rotation is off (`setNavigation({rotate: false})`, the
+     * pan-only 2D mode), where clicks leave the pivot alone as well.
+     * @param {[number, number, number] | {x:number, y:number, z:number}} point
+     *   `[x, y, z]` or any object with x/y/z (a THREE.Vector3 included)
+     * @returns {boolean} whether the pivot moved
+     */
+    setOrbitPivot(point) {
+        const p = vec3Tuple(point);
+        if (!p || this._rotationLocked()) return false;
+        this._controls.setPivot(new THREE.Vector3(p[0], p[1], p[2]), true);
+        return true;
     }
 
     /**

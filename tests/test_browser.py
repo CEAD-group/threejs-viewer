@@ -4056,6 +4056,164 @@ def test_parametric_tube_pick(viewer_client, viewer_page):
     assert abs(px) < 0.4 and abs(py) < 0.4 and abs(pz) < 0.4, pick["point"]
 
 
+# Orbit pivot, camera pose and the polyline hover marker (hidden marker -> None).
+_PIVOT_STATE_JS = """() => {
+    const v = window.threejsViewer;
+    const m = v._polylinePick.marker;
+    return {
+        target: v._controls.target.toArray(),
+        position: v._camera.position.toArray(),
+        quaternion: v._camera.quaternion.toArray(),
+        marker: m.visible ? m.position.toArray() : null,
+    };
+}"""
+
+
+def _off_spine(p):
+    """Distance from a point to the pivot test spine, the line y = 0, z = 1."""
+    return math.hypot(p[1], p[2] - 1.0)
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("kind", ["line", "tube"])
+def test_orbit_pivot_follows_polyline_hover_point(viewer_client, viewer_page, kind):
+    """A drag that starts on a hovered line or tube between two far-apart
+    vertices orbits about the hover marker's spine point, not the bead surface
+    or the floor the raycast hits, and the camera holds still until the drag
+    turns it about that point (issue #377). Off the path, or with picking
+    off, the old raycast pivot still applies."""
+    spine = np.array([[-4.0, 0.0, 1.0], [4.0, 0.0, 1.0]], dtype=np.float32)
+    if kind == "line":
+        viewer_client.add_polyline("path", spine, color=0xFF8800, line_width=4)
+    else:
+        w = np.full(2, 0.6, dtype=np.float32)
+        viewer_client.add_parametric_tube("path", spine, w, w, color=0x44AAFF)
+    viewer_client.add_grid("floor", cell_size=1.0, extent=50.0)
+    viewer_client.set_camera(
+        position=[2.0, -9.0, 6.0], target=[0.0, 0.0, 1.0], up=[0, 0, 1]
+    )
+    settle(viewer_client)
+    frames(viewer_page)
+
+    cx, cy = viewer_page.evaluate(_PROJECT_WORLD_TO_PIXELS, [-1.6, 0.0, 1.0])
+    if kind == "line":
+        cy += 8  # beside the drawn line: the raycast misses it and lands on the floor
+
+    def click(x, y):
+        viewer_page.mouse.move(x, y)
+        frames(viewer_page, 3)
+        viewer_page.mouse.down()
+        state = viewer_page.evaluate(_PIVOT_STATE_JS)
+        viewer_page.mouse.up()
+        return state
+
+    # Picking off: the raycast pivot (bead surface or floor), not the spine.
+    assert _off_spine(click(cx, cy)["target"]) > 0.2
+
+    viewer_client.enable_polyline_picking()
+    settle(viewer_client)
+    # Picking on but the press is far from the path: the floor point under it.
+    fx, fy = viewer_page.evaluate(_PROJECT_WORLD_TO_PIXELS, [0.0, 5.0, 0.0])
+    floor = click(fx, fy)
+    assert floor["marker"] is None
+    assert floor["target"] == pytest.approx([0.0, 5.0, 0.0], abs=0.1)
+
+    viewer_page.mouse.move(cx, cy)
+    frames(viewer_page, 3)
+    hover = viewer_page.evaluate(_PIVOT_STATE_JS)
+    assert hover["marker"] is not None, "no hover marker on the path"
+    viewer_page.mouse.down()
+    down = viewer_page.evaluate(_PIVOT_STATE_JS)
+    pivot = down["target"]
+    assert pivot == pytest.approx(hover["marker"], abs=1e-6)
+    assert _off_spine(pivot) < 1e-6 and -3.0 < pivot[0] < 0.0, pivot
+    # Moving the pivot leaves the camera, so the image, where it was.
+    assert down["position"] == pytest.approx(hover["position"], abs=1e-12)
+    assert down["quaternion"] == pytest.approx(hover["quaternion"], abs=1e-12)
+
+    on_screen = viewer_page.evaluate(_PROJECT_WORLD_TO_PIXELS, pivot)
+    viewer_page.mouse.move(cx + 6, cy)
+    frames(viewer_page, 3)
+    moved = viewer_page.evaluate(_PIVOT_STATE_JS)
+    viewer_page.mouse.up()
+    assert math.dist(moved["position"], hover["position"]) > 1e-4, "no orbit"
+    assert moved["target"] == pytest.approx(pivot, abs=1e-9)
+    # The orbit turns about the pivot, so the pivot keeps its pixel.
+    assert viewer_page.evaluate(_PROJECT_WORLD_TO_PIXELS, pivot) == pytest.approx(
+        on_screen, abs=0.5
+    )
+
+
+@pytest.mark.browser
+def test_set_orbit_pivot(viewer_client, viewer_page):
+    """setOrbitPivot moves the pivot as a click does: the camera holds still,
+    camera-change listeners fire and the next orbit turns about the point.
+    Non-finite input and pan-only navigation leave the pivot alone."""
+    viewer_client.add_box("b")
+    viewer_client.set_camera(
+        position=[6.0, -8.0, 5.0], target=[0.0, 0.0, 0.0], up=[0, 0, 1]
+    )
+    settle(viewer_client)
+    frames(viewer_page)
+    assert viewer_page.evaluate("() => window.threejsViewer.hasFeature('orbit_pivot')")
+    viewer_page.evaluate(
+        "() => { window.__cam = [];"
+        " window.threejsViewer.onCameraChange(c => window.__cam.push(c.target)); }"
+    )
+    frames(viewer_page)
+    before = viewer_page.evaluate(_PIVOT_STATE_JS)
+    assert viewer_page.evaluate("() => window.threejsViewer.setOrbitPivot([1, 2, 0.5])")
+    frames(viewer_page)
+    after = viewer_page.evaluate(_PIVOT_STATE_JS)
+    assert after["target"] == pytest.approx([1.0, 2.0, 0.5])
+    assert after["position"] == pytest.approx(before["position"], abs=1e-12)
+    assert after["quaternion"] == pytest.approx(before["quaternion"], abs=1e-12)
+    last = viewer_page.evaluate("() => window.__cam.at(-1)")
+    assert last == {"x": 1, "y": 2, "z": 0.5}
+    assert viewer_page.evaluate("() => window.threejsViewer._pivotMarker.visible")
+
+    # An {x, y, z} object, a THREE.Vector3 included, works too.
+    assert viewer_page.evaluate(
+        "() => window.threejsViewer.setOrbitPivot({x: -1, y: 0, z: 0})"
+    )
+    assert viewer_page.evaluate(
+        "() => { const v = window.threejsViewer;"
+        " return v.setOrbitPivot(v._camera.position.clone().set(0.5, 0.25, 0)); }"
+    )
+    pivot = viewer_page.evaluate(_PIVOT_STATE_JS)["target"]
+    assert pivot == pytest.approx([0.5, 0.25, 0.0])
+
+    for bad in ("[NaN, 0, 0]", "[1, 2]", "{x: 1, y: Infinity, z: 0}", "null"):
+        js = f"() => window.threejsViewer.setOrbitPivot({bad})"
+        assert viewer_page.evaluate(js) is False, bad
+        assert viewer_page.evaluate(_PIVOT_STATE_JS)["target"] == pivot, bad
+
+    # The press itself moves the pivot to the box centre, so set it again before dragging.
+    on_screen = viewer_page.evaluate(_PROJECT_WORLD_TO_PIXELS, pivot)
+    box = viewer_page.locator("canvas").first.bounding_box()
+    x, y = box["x"] + box["width"] * 0.1, box["y"] + box["height"] * 0.1
+    viewer_page.mouse.move(x, y)
+    viewer_page.mouse.down()
+    viewer_page.evaluate("() => window.threejsViewer.setOrbitPivot([0.5, 0.25, 0])")
+    viewer_page.mouse.move(x + 30, y + 10, steps=3)
+    viewer_page.mouse.up()
+    frames(viewer_page, 5)
+    state = viewer_page.evaluate(_PIVOT_STATE_JS)
+    assert math.dist(state["position"], before["position"]) > 1e-3
+    assert viewer_page.evaluate(_PROJECT_WORLD_TO_PIXELS, pivot) == pytest.approx(
+        on_screen, abs=0.5
+    )
+
+    # Pan-only navigation keeps the pivot, as a click does there.
+    viewer_client.set_navigation(rotate=False, left_button="pan")
+    settle(viewer_client)
+    held = viewer_page.evaluate(_PIVOT_STATE_JS)["target"]
+    assert not viewer_page.evaluate(
+        "() => window.threejsViewer.setOrbitPivot([3, 3, 3])"
+    )
+    assert viewer_page.evaluate(_PIVOT_STATE_JS)["target"] == held
+
+
 # Sweeps a pixel column through PolylinePickController._pickAt with occlusion on
 # and off, next to viewer.pick() (a mesh raycast) as the ground truth for which
 # wall is visible at each pixel.

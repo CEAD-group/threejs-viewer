@@ -113,6 +113,8 @@ class ViewerControls extends THREE.EventDispatcher {
         // to this getter's point (scene bounding-box center) instead of the old
         // z=0 floor-plane intersection. () => THREE.Vector3 | null.
         this._fallbackPivotGetter = null;
+        // Consulted before the component raycast (setPivotProvider); null = raycast only.
+        this._pivotProvider = null;
 
         // Reusable scratch
         this._raycaster = new THREE.Raycaster();
@@ -234,6 +236,18 @@ class ViewerControls extends THREE.EventDispatcher {
      */
     setFallbackPivot(getter) {
         this._fallbackPivotGetter = getter;
+    }
+
+    /**
+     * Register a pivot source consulted at click-to-pivot before the component
+     * raycast, for points the raycast cannot see (such as the interpolated
+     * hover point on a polyline spine). It receives the pointer event and the
+     * click ray (world space) and returns a world-space THREE.Vector3 to pivot
+     * on, or null to fall through to the raycast. Pass null to remove it.
+     * @param {((e: PointerEvent, ray: THREE.Ray) => (THREE.Vector3 | null)) | null} provider
+     */
+    setPivotProvider(provider) {
+        this._pivotProvider = typeof provider === 'function' ? provider : null;
     }
 
     dispose() {
@@ -453,7 +467,13 @@ class ViewerControls extends THREE.EventDispatcher {
         this._ndc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
         this._raycaster.setFromCamera(this._ndc, this.camera);
 
-        // First try registered pickables.
+        const provided = this._pivotProvider && this._pivotProvider(e, this._raycaster.ray);
+        if (provided) {
+            this.setPivot(provided, true);
+            return;
+        }
+
+        // Then try registered pickables.
         const getter = this._raycastObjectsGetter;
         if (getter) {
             const candidates = getter();
@@ -467,9 +487,7 @@ class ViewerControls extends THREE.EventDispatcher {
                     // with pickable=false is a passthrough for the pivot.
                     const hit = hits.find((h) => isPickTarget(h.object));
                     if (hit) {
-                        this.target.copy(hit.point);
-                        this.dispatchEvent({ type: 'pivot', point: hit.point.clone(), hit: true });
-                        this.dispatchEvent(_changeEvent);
+                        this.setPivot(hit.point, true);
                         return;
                     }
                 }
@@ -483,8 +501,18 @@ class ViewerControls extends THREE.EventDispatcher {
         // center. If neither is available, leave the pivot where it is.
         const fallback = this._fallbackPivotGetter && this._fallbackPivotGetter(this._raycaster.ray);
         if (!fallback) return;
-        this.target.copy(fallback);
-        this.dispatchEvent({ type: 'pivot', point: fallback.clone(), hit: false });
+        this.setPivot(fallback, false);
+    }
+
+    /**
+     * Move the orbit pivot to a world point without moving the camera, so the
+     * image stays put and the next orbit turns about the point. Fires `pivot`
+     * (with `hit`: whether the point lies on picked content) and `change`.
+     * @param {THREE.Vector3} point @param {boolean} [hit]
+     */
+    setPivot(point, hit = true) {
+        this.target.copy(point);
+        this.dispatchEvent({ type: 'pivot', point: point.clone(), hit });
         this.dispatchEvent(_changeEvent);
     }
 
