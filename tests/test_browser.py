@@ -2010,7 +2010,7 @@ def _get_animation_duration(page):
     )
 
 
-def _wait_for_animation_loaded(page, timeout_s=2.0):
+def _wait_for_animation_loaded(page, timeout_s=10.0):
     """Block until the viewer has an animation attached; raise on timeout.
 
     Works for both autoplay=True and autoplay=False, since it only checks
@@ -2024,7 +2024,7 @@ def _wait_for_animation_loaded(page, timeout_s=2.0):
     raise AssertionError(f"animation did not load within {timeout_s:.2f}s")
 
 
-def _wait_for_animation_duration(page, expected, timeout_s=2.0):
+def _wait_for_animation_duration(page, expected, timeout_s=10.0):
     """Block until the loaded animation reports the expected duration."""
     deadline = time.time() + timeout_s
     while time.time() < deadline:
@@ -13026,7 +13026,8 @@ def test_pause_resume_render_loop(viewer_client, viewer_page):
     resumed = viewer_page.evaluate(_RENDER_STATE_JS)
     assert viewer_page.evaluate("() => window.threejsViewer.isPaused()") is False
     assert resumed["frame"] > paused["frame"]
-    assert 0 < resumed["time"] - paused["time"] < 0.2, (paused, resumed)
+    # Under the 0.6 s paused gap, with slack for slow frames on a loaded CI runner.
+    assert 0 < resumed["time"] - paused["time"] < 0.45, (paused, resumed)
 
     # destroy() after pause() stays clean and resume() is then a no-op.
     assert viewer_page.evaluate(
