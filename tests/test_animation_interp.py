@@ -1,7 +1,5 @@
 """Tests for per-channel interpolation (linear vs hold)."""
 
-import time
-
 import numpy as np
 import pytest
 
@@ -77,31 +75,29 @@ def test_set_clip_time_data_hold_override():
     assert anim._channels[0].interpolation == "hold"
 
 
-# --- Browser integration: linear draw_range interpolates at midpoint ---
+# --- Browser integration: each channel kind at the midpoint ---
 
 
-def _pause_and_seek_to_midpoint(page):
-    """Pause playback and seek to exactly half the animation duration, then
-    apply that frame. Returns the t value used (should be ~0.5 for uniform dt).
-    """
-    return page.evaluate(
+def _load_and_seek_to_midpoint(client, page, anim):
+    """Load *anim* paused, then apply the frame at half its duration."""
+    client.load_animation(anim, autoplay=False)
+    settle(client)
+    page.evaluate(
         """() => {
             const v = window.threejsViewer;
-            if (!v || !v._animation) return null;
-            v._animationPlaying = false;
             v._animationTime = 0.5 * v._animation.duration;
             const { index, t } = v._getFrameAtTime(v._animationTime);
             v._applyFrame(index, t);
-            return { index, t };
         }"""
     )
+    frames(page)
 
 
 def _make_grid_mesh():
     """Return (positions, indices) for a 100-triangle flat grid.
 
     Used so that draw_range midpoint (0.5) snaps cleanly to a valid integer
-    index count (50 out of 100 triangles → 150/300 indices = 0.5 exactly).
+    index count (50 out of 100 triangles, 150/300 indices = 0.5 exactly).
     """
     n_tris = 100
     positions = np.zeros((n_tris * 3, 3), dtype=np.float32)
@@ -113,131 +109,9 @@ def _make_grid_mesh():
     return positions, indices
 
 
-@pytest.mark.browser
-def test_linear_interp_draw_range_midpoint(viewer_client, viewer_page):
-    """draw_range lerps at the midpoint with its default (linear) interpolation."""
-    positions, indices = _make_grid_mesh()
-    viewer_client.add_mesh("m1", positions, indices)
-    time.sleep(0.3)
-
-    anim = Animation(
-        frames=[
-            Frame(time=0.0, transforms={}, draw_ranges={"m1": 0.0}),
-            Frame(time=1.0, transforms={}, draw_ranges={"m1": 1.0}),
-        ],
-        loop=False,
-    )
-    viewer_client.load_animation(anim)
-
-    for _ in range(20):
-        settle(viewer_client)
-        if viewer_client.query_scene()["meta"]["animation"]["playing"]:
-            break
-    assert viewer_client.query_scene()["meta"]["animation"]["playing"], (
-        "animation did not start playing within timeout"
-    )
-
-    seek = _pause_and_seek_to_midpoint(viewer_page)
-    assert seek is not None
-    settle(viewer_client)
-
-    result = viewer_client.query_scene()
-    dr = result["objects"]["m1"]["drawRange"]
-    # 100 triangles × 0.5 → 50 tris → 150 indices → 150/300 = 0.5 exactly
-    assert abs(dr - 0.5) < 0.02, f"expected ~0.5, got {dr}"
-
-
-@pytest.mark.browser
-def test_hold_interp_draw_range_midpoint(viewer_client, viewer_page):
-    """draw_range holds the floor keyframe when the channel is hold (explicit)."""
-    positions, indices = _make_grid_mesh()
-    viewer_client.add_mesh("m2", positions, indices)
-    time.sleep(0.3)
-
-    anim = Animation(loop=False)
-    anim.set_frame_times(np.array([0.0, 1.0]))
-    anim.add_channel(
-        "draw_ranges",
-        ["m2"],
-        np.array([[0.0], [1.0]], dtype=np.float32),
-        dtype="float32",
-        stride=1,
-        interpolation="hold",
-    )
-    viewer_client.load_animation(anim)
-
-    for _ in range(20):
-        settle(viewer_client)
-        if viewer_client.query_scene()["meta"]["animation"]["playing"]:
-            break
-    assert viewer_client.query_scene()["meta"]["animation"]["playing"], (
-        "animation did not start playing within timeout"
-    )
-
-    _pause_and_seek_to_midpoint(viewer_page)
-    settle(viewer_client)
-
-    result = viewer_client.query_scene()
-    dr = result["objects"]["m2"]["drawRange"]
-    # hold at floor → draw_range equals frame[0] value = 0.0
-    assert dr < 0.05, f"expected ~0.0 under hold mode, got {dr}"
-
-
-@pytest.mark.browser
-def test_linear_interp_transforms_midpoint(viewer_client, viewer_page):
-    """Transforms are slerped/lerped at midpoint by default (linear).
-
-    This exercises the JSON Frame fallback path (not the binary channel
-    path): the Animation carries plain Frame objects, so the viewer's
-    JSON applier is responsible for the midpoint lerp.
-    """
-    viewer_client.add_box("b1")
-    settle(viewer_client)
-
-    identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
-    translated = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 0, 0, 1]
-    anim = Animation(
-        frames=[
-            Frame(time=0.0, transforms={"b1": identity}),
-            Frame(time=1.0, transforms={"b1": translated}),
-        ],
-        loop=False,
-    )
-    viewer_client.load_animation(anim)
-
-    for _ in range(20):
-        settle(viewer_client)
-        if viewer_client.query_scene()["meta"]["animation"]["playing"]:
-            break
-    assert viewer_client.query_scene()["meta"]["animation"]["playing"], (
-        "animation did not start playing within timeout"
-    )
-
-    _pause_and_seek_to_midpoint(viewer_page)
-    frames(viewer_page)
-
-    x = viewer_page.evaluate(
-        """() => {
-            const v = window.threejsViewer;
-            const obj = v._objects.get('b1');
-            obj.updateMatrixWorld(true);
-            return obj.matrixWorld.elements[12];
-        }"""
-    )
-    assert abs(x - 5.0) < 0.1, f"expected ~5.0 at midpoint, got {x}"
-
-
-def _wait_for_playing(viewer_client):
-    for _ in range(20):
-        settle(viewer_client)
-        if viewer_client.query_scene()["meta"]["animation"]["playing"]:
-            return
-    raise AssertionError("animation did not start playing within timeout")
-
-
-def _object_hex(page, object_id):
-    """Return the first material's hex color for an object in the scene."""
-    return page.evaluate(
+def _object_rgb(page, object_id):
+    """Return the first material's colour of an object as (r, g, b) bytes."""
+    hex_ = page.evaluate(
         """(id) => {
             const v = window.threejsViewer;
             const obj = v._objects.get(id);
@@ -252,137 +126,115 @@ def _object_hex(page, object_id):
         }""",
         object_id,
     )
+    return (hex_ >> 16) & 0xFF, (hex_ >> 8) & 0xFF, hex_ & 0xFF
 
 
-@pytest.mark.browser
-def test_colors_channel_lerps_rgb_midpoint(viewer_client, viewer_page):
-    """uint32 'colors' binary channel lerps hex values in 8-bit RGB."""
-    viewer_client.add_box("cb1")
-    settle(viewer_client)
-
-    anim = Animation(loop=False)
-    anim.set_frame_times(np.array([0.0, 1.0]))
-    # Red (0xFF0000) → Blue (0x0000FF). Midpoint component-wise:
-    # R: 255→0 = 127/128, B: 0→255 = 127/128, G stays 0.
-    anim.add_channel(
-        "colors",
-        ["cb1"],
-        np.array([[0xFF0000], [0x0000FF]], dtype=np.uint32),
-        dtype="uint32",
-        stride=1,
-    )
-    # Pin a static identity transform — load_animation needs at least one
-    # driving channel to progress.
-    identity = np.tile(np.eye(4, dtype=np.float32).flatten(), (2, 1, 1)).reshape(
-        2, 1, 16
-    )
-    anim.set_transform_data(["cb1"], identity)
-    viewer_client.load_animation(anim)
-    _wait_for_playing(viewer_client)
-
-    _pause_and_seek_to_midpoint(viewer_page)
-    frames(viewer_page)
-
-    hex_mid = _object_hex(viewer_page, "cb1")
-    r = (hex_mid >> 16) & 0xFF
-    g = (hex_mid >> 8) & 0xFF
-    b = hex_mid & 0xFF
-    assert abs(r - 127) <= 1, f"R expected ~127, got {r}"
-    assert g == 0, f"G expected 0, got {g}"
-    assert abs(b - 127) <= 1, f"B expected ~127, got {b}"
-
-
-@pytest.mark.browser
-def test_colors_channel_colormap_lerps_midpoint(viewer_client, viewer_page):
-    """uint8 'colors' channel with a colormap lerps palette entries in RGB."""
-    viewer_client.add_box("cb2")
-    settle(viewer_client)
-
-    anim = Animation(loop=False)
-    anim.set_frame_times(np.array([0.0, 1.0]))
-    # Palette: index 0 = pure red, index 1 = pure green. Midpoint R≈127, G≈127.
-    anim.add_channel(
-        "colors",
-        ["cb2"],
-        np.array([[0], [1]], dtype=np.uint8),
-        dtype="uint8",
-        stride=1,
-        metadata={"colormap": [0xFF0000, 0x00FF00]},
-    )
-    identity = np.tile(np.eye(4, dtype=np.float32).flatten(), (2, 1, 1)).reshape(
-        2, 1, 16
-    )
-    anim.set_transform_data(["cb2"], identity)
-    viewer_client.load_animation(anim)
-    _wait_for_playing(viewer_client)
-
-    _pause_and_seek_to_midpoint(viewer_page)
-    frames(viewer_page)
-
-    hex_mid = _object_hex(viewer_page, "cb2")
-    r = (hex_mid >> 16) & 0xFF
-    g = (hex_mid >> 8) & 0xFF
-    b = hex_mid & 0xFF
-    assert abs(r - 127) <= 1, f"R expected ~127, got {r}"
-    assert abs(g - 127) <= 1, f"G expected ~127, got {g}"
-    assert b == 0, f"B expected 0, got {b}"
-
-
-@pytest.mark.browser
-def test_visibility_channel_always_holds_even_when_linear(viewer_client, viewer_page):
-    """visibility is boolean — requesting interpolation='linear' must still hold."""
-    viewer_client.add_box("vb1")
-    settle(viewer_client)
-
+def _binary_anim(name, ids, values, dtype, transform_ids=(), **kwargs):
+    """Two frames, one binary channel, plus identity transforms that drive playback."""
     anim = Animation(loop=False)
     anim.set_frame_times(np.array([0.0, 1.0]))
     anim.add_channel(
-        "visibility",
-        ["vb1"],
-        np.array([[1], [0]], dtype=np.uint8),
-        dtype="uint8",
-        stride=1,
-        interpolation="linear",  # deliberately wrong — should be ignored
+        name, ids, np.array(values, dtype=dtype), dtype=dtype, stride=1, **kwargs
     )
-    identity = np.tile(np.eye(4, dtype=np.float32).flatten(), (2, 1, 1)).reshape(
-        2, 1, 16
-    )
-    anim.set_transform_data(["vb1"], identity)
-    viewer_client.load_animation(anim)
-    _wait_for_playing(viewer_client)
-
-    _pause_and_seek_to_midpoint(viewer_page)
-    frames(viewer_page)
-
-    # Midpoint hold on floor keyframe → object is still visible.
-    visible = viewer_page.evaluate(
-        """() => window.threejsViewer._objects.get('vb1').visible"""
-    )
-    assert visible is True, "visibility should left-hold the floor keyframe"
+    if transform_ids:
+        identity = np.tile(
+            np.eye(4, dtype=np.float32).flatten(), (2, len(transform_ids), 1)
+        )
+        anim.set_transform_data(list(transform_ids), identity)
+    return anim
 
 
 @pytest.mark.browser
-def test_json_frame_colors_lerp_midpoint(viewer_client, viewer_page):
-    """JSON Frame.colors field lerps in 8-bit RGB via the fallback path."""
+def test_json_frames_lerp_at_the_midpoint(viewer_client, viewer_page):
+    """The JSON Frame path lerps draw ranges, transforms and colours."""
+    positions, indices = _make_grid_mesh()
+    viewer_client.add_mesh("m1", positions, indices)
+    viewer_client.add_box("b1")
     viewer_client.add_box("jc1")
     settle(viewer_client)
-
     identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+    translated = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 10, 0, 0, 1]
     anim = Animation(
         frames=[
-            Frame(time=0.0, transforms={"jc1": identity}, colors={"jc1": 0xFF0000}),
-            Frame(time=1.0, transforms={"jc1": identity}, colors={"jc1": 0x0000FF}),
+            Frame(
+                time=0.0,
+                transforms={"b1": identity},
+                draw_ranges={"m1": 0.0},
+                colors={"jc1": 0xFF0000},
+            ),
+            Frame(
+                time=1.0,
+                transforms={"b1": translated},
+                draw_ranges={"m1": 1.0},
+                colors={"jc1": 0x0000FF},
+            ),
         ],
         loop=False,
     )
-    viewer_client.load_animation(anim)
-    _wait_for_playing(viewer_client)
+    _load_and_seek_to_midpoint(viewer_client, viewer_page, anim)
 
-    _pause_and_seek_to_midpoint(viewer_page)
-    frames(viewer_page)
+    # 100 triangles x 0.5 = 50 tris = 150/300 indices = 0.5 exactly.
+    dr = viewer_client.query_scene()["objects"]["m1"]["drawRange"]
+    assert abs(dr - 0.5) < 0.02, f"expected ~0.5, got {dr}"
+    x = viewer_page.evaluate(
+        """() => {
+            const obj = window.threejsViewer._objects.get('b1');
+            obj.updateMatrixWorld(true);
+            return obj.matrixWorld.elements[12];
+        }"""
+    )
+    assert abs(x - 5.0) < 0.1, f"expected ~5.0 at midpoint, got {x}"
+    r, _, b = _object_rgb(viewer_page, "jc1")
+    assert abs(r - 127) <= 1 and abs(b - 127) <= 1, (r, b)
 
-    hex_mid = _object_hex(viewer_page, "jc1")
-    r = (hex_mid >> 16) & 0xFF
-    b = hex_mid & 0xFF
-    assert abs(r - 127) <= 1, f"R expected ~127, got {r}"
-    assert abs(b - 127) <= 1, f"B expected ~127, got {b}"
+
+@pytest.mark.browser
+def test_binary_channels_at_the_midpoint(viewer_client, viewer_page):
+    """Binary channels: hold draw range, RGB and colormap colour lerps, and
+    visibility that holds even when asked to interpolate linearly."""
+    positions, indices = _make_grid_mesh()
+    viewer_client.add_mesh("m2", positions, indices)
+    for id_ in ("cb1", "cb2", "vb1"):
+        viewer_client.add_box(id_)
+    settle(viewer_client)
+
+    hold = _binary_anim(
+        "draw_ranges", ["m2"], [[0.0], [1.0]], "float32", interpolation="hold"
+    )
+    _load_and_seek_to_midpoint(viewer_client, viewer_page, hold)
+    dr = viewer_client.query_scene()["objects"]["m2"]["drawRange"]
+    assert dr < 0.05, f"expected ~0.0 under hold mode, got {dr}"
+
+    # Red to blue lerps component-wise in 8-bit RGB.
+    rgb = _binary_anim(
+        "colors", ["cb1"], [[0xFF0000], [0x0000FF]], "uint32", transform_ids=["cb1"]
+    )
+    _load_and_seek_to_midpoint(viewer_client, viewer_page, rgb)
+    r, g, b = _object_rgb(viewer_page, "cb1")
+    assert abs(r - 127) <= 1 and g == 0 and abs(b - 127) <= 1, (r, g, b)
+
+    # Palette indices lerp between palette entries, red to green.
+    palette = _binary_anim(
+        "colors",
+        ["cb2"],
+        [[0], [1]],
+        "uint8",
+        transform_ids=["cb2"],
+        metadata={"colormap": [0xFF0000, 0x00FF00]},
+    )
+    _load_and_seek_to_midpoint(viewer_client, viewer_page, palette)
+    r, g, b = _object_rgb(viewer_page, "cb2")
+    assert abs(r - 127) <= 1 and abs(g - 127) <= 1 and b == 0, (r, g, b)
+
+    visibility = _binary_anim(
+        "visibility",
+        ["vb1"],
+        [[1], [0]],
+        "uint8",
+        transform_ids=["vb1"],
+        interpolation="linear",
+    )
+    _load_and_seek_to_midpoint(viewer_client, viewer_page, visibility)
+    assert viewer_page.evaluate(
+        "() => window.threejsViewer._objects.get('vb1').visible"
+    ), "visibility should left-hold the floor keyframe"

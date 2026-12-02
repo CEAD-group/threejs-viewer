@@ -20,8 +20,8 @@ def _vec(p):
 
 
 def test_set_projection_message_switches_and_reports(viewer_client, viewer_page):
-    """set_projection switches the camera and keeps the view; getCameraPose,
-    get_camera and the feature probe report it."""
+    """set_projection and a set_camera `projection` switch the camera and keep the
+    view; getCameraPose, get_camera and the feature probe report it."""
     viewer_client.add_box("b")
     viewer_client.set_camera(position=[4, -4, 3], target=[0, 0, 0])
     settle(viewer_client)
@@ -57,12 +57,8 @@ def test_set_projection_message_switches_and_reports(viewer_client, viewer_page)
     )
     assert viewer_page.evaluate(_POSE_JS)["projection"] == "perspective"
 
-
-def test_set_camera_projection_lands_with_the_pose(viewer_client, viewer_page):
-    """A pose with `projection` switches before the pose applies, so the given
-    zoom and orientation hold on the new camera in the same frame."""
-    viewer_client.add_box("b")
-    settle(viewer_client)
+    # A pose with `projection` switches before the pose applies, so the given
+    # zoom and orientation hold on the new camera in the same frame.
     viewer_page.evaluate(
         "() => window.threejsViewer.setCameraPose({position: [0, 0, 50], target: [0, 0, 0],"
         " up: [0, 1, 0], zoom: 3, projection: 'orthographic'})"
@@ -79,6 +75,19 @@ def test_set_camera_projection_lands_with_the_pose(viewer_client, viewer_page):
     pose = viewer_page.evaluate(_POSE_JS)
     assert pose["projection"] == "perspective"
     assert _vec(pose["position"]) == pytest.approx([5, -5, 5], abs=1e-9)
+
+    # The orthographic camera fits near and far around the content.
+    viewer_client.set_camera(
+        position=[0, 0, 20], target=[0, 0, 0], up=[0, 1, 0], projection="orthographic"
+    )
+    settle(viewer_client)
+    frames(viewer_page, 3)
+    near, far = viewer_page.evaluate(
+        "() => [window.threejsViewer._camera.near, window.threejsViewer._camera.far]"
+    )
+    r = math.sqrt(3) / 2
+    assert 20 - 1.2 * r < near < 20 - r, near
+    assert 20 + r < far < 20 + 1.2 * r, far
 
 
 _PROJECT_JS = """([x, y, z]) => {
@@ -112,29 +121,15 @@ def _dir(pose):
     return [x / n for x in d]
 
 
-def test_navigation_left_drag_pans_without_rotating(viewer_client, viewer_page):
+def test_navigation_plan_view(viewer_client, viewer_page):
+    """With rotation off and the left button panning: a click picks without moving
+    the pivot, a drag pans without rotating, zoom off ignores the wheel, and the
+    projection key, gimbal bubbles, projection button and F keep the view."""
     _plan_view(viewer_client, viewer_page)
     nav = viewer_page.evaluate("() => window.threejsViewer.getNavigation()")
     assert nav == {"rotate": False, "pan": True, "zoom": True, "leftButton": "pan"}
-    before = viewer_page.evaluate(_POSE_JS)
-    box = viewer_page.locator("canvas").first.bounding_box()
-    x, y = box["x"] + box["width"] * 0.3, box["y"] + box["height"] * 0.7
-    viewer_page.mouse.move(x, y)
-    viewer_page.mouse.down()
-    viewer_page.mouse.move(x + 120, y - 60, steps=10)
-    viewer_page.mouse.up()
-    frames(viewer_page, 30)
-    after = viewer_page.evaluate(_POSE_JS)
-    assert _dir(after) == pytest.approx(_dir(before), abs=1e-9)
-    assert _vec(after["up"]) == pytest.approx(_vec(before["up"]), abs=1e-9)
-    moved = [after["target"][k] - before["target"][k] for k in "xyz"]
-    assert abs(moved[0]) > 0.1 and abs(moved[2]) < 1e-9, moved
 
-
-def test_navigation_click_picks_without_moving_the_pivot(viewer_client, viewer_page):
-    """A plain click on a line picks it while the left button pans, and does not
-    move the orbit target (click-to-pivot is off with rotation)."""
-    _plan_view(viewer_client, viewer_page)
+    # A plain click on the line picks it; click-to-pivot is off with rotation.
     viewer_page.evaluate(
         "() => { window.__picks = [];"
         " window.threejsViewer.onPolylinePick(p => window.__picks.push(p)); }"
@@ -153,13 +148,33 @@ def test_navigation_click_picks_without_moving_the_pivot(viewer_client, viewer_p
     assert _vec(after["target"]) == pytest.approx(_vec(before["target"]), abs=1e-12)
     assert _vec(after["position"]) == pytest.approx(_vec(before["position"]), abs=1e-12)
 
+    # A left drag pans without rotating.
+    box = viewer_page.locator("canvas").first.bounding_box()
+    x, y = box["x"] + box["width"] * 0.3, box["y"] + box["height"] * 0.7
+    viewer_page.mouse.move(x, y)
+    viewer_page.mouse.down()
+    viewer_page.mouse.move(x + 120, y - 60, steps=10)
+    viewer_page.mouse.up()
+    frames(viewer_page, 30)
+    after = viewer_page.evaluate(_POSE_JS)
+    assert _dir(after) == pytest.approx(_dir(before), abs=1e-9)
+    assert _vec(after["up"]) == pytest.approx(_vec(before["up"]), abs=1e-9)
+    moved = [after["target"][k] - before["target"][k] for k in "xyz"]
+    assert abs(moved[0]) > 0.1 and abs(moved[2]) < 1e-9, moved
 
-def test_navigation_without_rotation_keeps_the_view(viewer_client, viewer_page):
-    """With rotation off the projection key, the gimbal's axis bubbles and the
-    projection button keep the view; F frames without reorienting; set_projection
-    still switches."""
-    _plan_view(viewer_client, viewer_page)
-    before = viewer_page.evaluate(_POSE_JS)
+    # Zoom off ignores the wheel.
+    viewer_client.set_navigation(zoom=False)
+    settle(viewer_client)
+    zoom = viewer_page.evaluate(_POSE_JS)["zoom"]
+    viewer_page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    viewer_page.mouse.wheel(0, -400)
+    frames(viewer_page, 5)
+    assert viewer_page.evaluate(_POSE_JS)["zoom"] == pytest.approx(zoom)
+    viewer_client.set_navigation(zoom=True)
+    settle(viewer_client)
+
+    # The projection key, an axis bubble and the projection button keep the view;
+    # F frames without reorienting; set_projection still switches.
     viewer_page.locator("canvas").first.focus()
     viewer_page.keyboard.press("o")
     viewer_page.evaluate("() => window.threejsViewer._gizmoAxisClick('front')")
@@ -177,17 +192,6 @@ def test_navigation_without_rotation_keeps_the_view(viewer_client, viewer_page):
     settle(viewer_client)
     assert viewer_page.evaluate(_POSE_JS)["projection"] == "perspective"
 
-
-def test_navigation_zoom_off_ignores_the_wheel(viewer_client, viewer_page):
-    _plan_view(viewer_client, viewer_page)
-    viewer_client.set_navigation(zoom=False)
-    settle(viewer_client)
-    before = viewer_page.evaluate(_POSE_JS)
-    box = viewer_page.locator("canvas").first.bounding_box()
-    viewer_page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-    viewer_page.mouse.wheel(0, -400)
-    frames(viewer_page, 5)
-    assert viewer_page.evaluate(_POSE_JS)["zoom"] == pytest.approx(before["zoom"])
     # Defaults restore orbiting.
     viewer_client.set_navigation(rotate=True, zoom=True, left_button="rotate")
     settle(viewer_client)
@@ -387,23 +391,6 @@ def test_render_order_and_tube_depth_offset(viewer_client, viewer_page):
     assert px[2] > px[0], px
 
 
-def test_orthographic_near_far_fit_the_scene(viewer_client, viewer_page):
-    """The orthographic camera fits near and far around the content along the view
-    instead of the fixed 0.1 to 1000 m."""
-    viewer_client.add_box("b")
-    viewer_client.set_camera(
-        position=[0, 0, 20], target=[0, 0, 0], up=[0, 1, 0], projection="orthographic"
-    )
-    settle(viewer_client)
-    frames(viewer_page, 3)
-    near, far = viewer_page.evaluate(
-        "() => [window.threejsViewer._camera.near, window.threejsViewer._camera.far]"
-    )
-    r = math.sqrt(3) / 2
-    assert 20 - 1.2 * r < near < 20 - r, near
-    assert 20 + r < far < 20 + 1.2 * r, far
-
-
 def test_tube_hover_payload(viewer_client, viewer_page):
     """Hover over a parametric tube reports the polyline payload with kind 'tube':
     id, segment, t, point, on the bead body as well as on its spine."""
@@ -428,10 +415,10 @@ def test_tube_hover_payload(viewer_client, viewer_page):
         assert pick["point"]["y"] == pytest.approx(0.0, abs=1e-6)
 
 
-@pytest.mark.parametrize("projection", ["orthographic", "perspective"])
-def test_pick_index_matches_the_full_scan(viewer_client, viewer_page, projection):
+def test_pick_index_matches_the_full_scan(viewer_client, viewer_page):
     """On a long spine the box index finds the same segment and t as scanning
-    every segment, including where the path doubles back on itself."""
+    every segment, including where the path doubles back on itself, in both
+    projections."""
     n = 20_000
     s = np.linspace(0, 1, n)
     spine = np.stack(
@@ -444,30 +431,29 @@ def test_pick_index_matches_the_full_scan(viewer_client, viewer_page, projection
     viewer_client.add_polyline(
         "line", (spine * [1, 1, 0] + [0, 0, 0.2]).astype(np.float32)
     )
-    if projection == "orthographic":
-        _top_view(viewer_client)
-    else:
-        viewer_client.set_camera(
-            position=[1.5, -2, 2.5],
-            target=[0, 0, 0],
-            up=[0, 0, 1],
-            projection="perspective",
-        )
+    _top_view(viewer_client)
     settle(viewer_client)
-    frames(viewer_page, 3)
-    same, hits = viewer_page.evaluate(
-        """() => { const v = window.threejsViewer; v.enablePolylinePicking({});
-        const r = v.getCanvas().getBoundingClientRect(), pp = v._polylinePick;
-        const run = (idx) => { pp.useIndex = idx; const out = [];
-            for (let i = 0; i < 15; i++) for (let j = 0; j < 15; j++) {
-                const h = pp._pickAt(r.left + r.width * (0.2 + 0.04 * i), r.top + r.height * (0.2 + 0.04 * j));
-                out.push(h && [h.id, h.segment, Math.round(h.t * 1e6)]); }
-            return out; };
-        const full = run(false), indexed = run(true);
-        return [JSON.stringify(full) === JSON.stringify(indexed), indexed.filter(Boolean).length]; }"""
-    )
-    assert same
-    assert hits > 20
+    for projection in ("orthographic", "perspective"):
+        if projection == "perspective":
+            # Set through the page: a settle() here exceeded its 5 s reply timeout.
+            viewer_page.evaluate(
+                "() => window.threejsViewer.setCameraPose({position: [1.5, -2, 2.5],"
+                " target: [0, 0, 0], up: [0, 0, 1], projection: 'perspective'})"
+            )
+        frames(viewer_page, 3)
+        same, hits = viewer_page.evaluate(
+            """() => { const v = window.threejsViewer; v.enablePolylinePicking({});
+            const r = v.getCanvas().getBoundingClientRect(), pp = v._polylinePick;
+            const run = (idx) => { pp.useIndex = idx; const out = [];
+                for (let i = 0; i < 15; i++) for (let j = 0; j < 15; j++) {
+                    const h = pp._pickAt(r.left + r.width * (0.2 + 0.04 * i), r.top + r.height * (0.2 + 0.04 * j));
+                    out.push(h && [h.id, h.segment, Math.round(h.t * 1e6)]); }
+                return out; };
+            const full = run(false), indexed = run(true);
+            return [JSON.stringify(full) === JSON.stringify(indexed), indexed.filter(Boolean).length]; }"""
+        )
+        assert same, projection
+        assert hits > 20, projection
 
 
 _FRONTIER_JS = """(id) => { const o = window.threejsViewer.getObject(id);
@@ -520,32 +506,6 @@ def test_fat_line_draw_range_cuts_inside_a_segment(viewer_client, viewer_page):
     again = viewer_page.evaluate(_FRONTIER_JS, "p")
     assert again["count"] == 2 and again["frontier"] is None
     assert again["pos"] == full["pos"] and again["col"] == full["col"]
-
-
-def test_fat_line_recolour_keeps_the_cut(viewer_client, viewer_page):
-    """New colours on a line cut inside a segment keep the cut, with the cut
-    point's colour taken from the new colours."""
-    pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]], dtype=np.float32)
-    viewer_client.add_polyline(
-        "p", pts, colors=np.array([[255, 0, 0]] * 3, dtype=np.uint8)
-    )
-    viewer_client.set_draw_range("p", 0.25)  # half of the first segment
-    viewer_client.update_polyline_colors(
-        "p", np.array([[0, 0, 1.0], [0, 1.0, 0], [0, 1.0, 0]])
-    )
-    settle(viewer_client)
-    cut = viewer_page.evaluate(_FRONTIER_JS, "p")
-    assert cut["count"] == 1 and cut["frontier"][1] == pytest.approx(0.5)
-    assert cut["pos"][3:6] == pytest.approx([0.5, 0, 0], abs=1e-6)
-    start, end = cut["col"][0:3], cut["col"][3:6]
-    assert end[1] > 0 and end[2] > 0 and end[1] < 1 and end[2] < start[2]
-    viewer_client.set_draw_range("p", 1.0)
-    settle(viewer_client)
-    whole = viewer_page.evaluate(_FRONTIER_JS, "p")
-    assert whole["count"] == 2 and whole["pos"][3:6] == pytest.approx([1, 0, 0])
-    assert whole["col"][3:6] == pytest.approx(
-        whole["col"][6:9]
-    )  # vertex 1 colour restored
 
 
 _NATIVE_FRONTIER_JS = """(id) => { const o = window.threejsViewer.getObject(id);
@@ -639,64 +599,68 @@ def test_native_line_reveal_channel_moves_the_frontier_every_step(
     assert viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")["pos"][3:6] == [3, 0, 0]
 
 
-def test_native_line_recolour_keeps_the_cut(viewer_client, viewer_page):
-    """New colours on a native line cut inside a segment keep the cut, with the
-    cut point's colour taken from the new colours."""
+def test_line_recolour_keeps_the_cut(viewer_client, viewer_page):
+    """New colours on a fat or native line cut inside a segment keep the cut, with
+    the cut point's colour taken from the new colours."""
     pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]], dtype=np.float32)
-    viewer_client.add_polyline(
-        "p", pts, colors=np.array([[255, 0, 0]] * 3, dtype=np.uint8), fat=False
-    )
-    viewer_client.set_draw_range("p", 0.25)  # half of the first segment
-    viewer_client.update_polyline_colors(
-        "p", np.array([[0, 0, 1.0], [0, 1.0, 0], [0, 1.0, 0]])
-    )
+    js = {True: _FRONTIER_JS, False: _NATIVE_FRONTIER_JS}
+    for fat in (True, False):
+        id = f"p{int(fat)}"
+        viewer_client.add_polyline(
+            id, pts, colors=np.array([[255, 0, 0]] * 3, dtype=np.uint8), fat=fat
+        )
+        viewer_client.set_draw_range(id, 0.25)  # half of the first segment
+        viewer_client.update_polyline_colors(
+            id, np.array([[0, 0, 1.0], [0, 1.0, 0], [0, 1.0, 0]])
+        )
     settle(viewer_client)
-    cut = viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")
-    assert cut["count"] == 2 and cut["frontier"][1] == pytest.approx(0.5)
-    assert cut["pos"][3:6] == pytest.approx([0.5, 0, 0], abs=1e-6)
-    start, end = cut["col"][0:3], cut["col"][3:6]
-    assert end[1] > 0 and end[2] > 0 and end[1] < 1 and end[2] < start[2]
-    viewer_client.set_draw_range("p", 1.0)
-    settle(viewer_client)
-    whole = viewer_page.evaluate(_NATIVE_FRONTIER_JS, "p")
-    assert whole["count"] == 3 and whole["pos"][3:6] == pytest.approx([1, 0, 0])
-    assert whole["col"][3:6] == pytest.approx(whole["col"][6:9])
+    for fat in (True, False):
+        id, n = f"p{int(fat)}", 1 if fat else 2  # instances vs drawn vertices
+        cut = viewer_page.evaluate(js[fat], id)
+        assert cut["count"] == n and cut["frontier"][1] == pytest.approx(0.5), fat
+        assert cut["pos"][3:6] == pytest.approx([0.5, 0, 0], abs=1e-6)
+        start, end = cut["col"][0:3], cut["col"][3:6]
+        assert end[1] > 0 and end[2] > 0 and end[1] < 1 and end[2] < start[2], fat
+        viewer_client.set_draw_range(id, 1.0)
+        settle(viewer_client)
+        whole = viewer_page.evaluate(js[fat], id)
+        assert whole["count"] == n + 1 and whole["pos"][3:6] == pytest.approx([1, 0, 0])
+        # Vertex 1 colour restored.
+        assert whole["col"][3:6] == pytest.approx(whole["col"][6:9]), fat
 
 
-@pytest.mark.parametrize("fat", [False, True])
-def test_line_cut_before_first_render_keeps_whole_bounds(
-    viewer_client, viewer_page, fat
+def test_line_draw_range_keeps_bounds_and_reports_the_fraction(
+    viewer_client, viewer_page
 ):
-    """A hidden line first shown cut short keeps the bounds of the whole line,
-    so the rest is not culled once it is revealed."""
-    pts = np.array([[0, 0, 0], [100, 0, 0]], dtype=np.float32)
-    viewer_client.add_polyline("p", pts, fat=fat, visible=False)
-    viewer_client.set_draw_range("p", 0.1)
-    viewer_client.set_visible("p", True)
-    settle(viewer_client)
-    frames(viewer_page, 2)
-    viewer_client.set_draw_range("p", 1.0)
-    settle(viewer_client)
-    frames(viewer_page, 2)
-    bounds = viewer_page.evaluate(
-        """(id) => { const g = window.threejsViewer.getObject(id).geometry;
-            return [g.boundingSphere.center.x, g.boundingSphere.radius, g.boundingBox.max.x]; }""",
-        "p",
-    )
-    assert bounds == pytest.approx([50, 50, 100], abs=1e-3)
+    """A hidden line first shown cut short keeps the bounds of the whole line, so
+    the rest is not culled once it is revealed; query_scene reports the fraction
+    that was set, at a station and between stations alike. Fat and native."""
+    for fat in (False, True):
+        id = f"p{int(fat)}"
+        pts = np.array([[0, 0, 0], [100, 0, 0]], dtype=np.float32)
+        viewer_client.add_polyline(id, pts, fat=fat, visible=False)
+        viewer_client.set_draw_range(id, 0.1)
+        viewer_client.set_visible(id, True)
+        settle(viewer_client)
+        frames(viewer_page, 2)
+        viewer_client.set_draw_range(id, 1.0)
+        settle(viewer_client)
+        frames(viewer_page, 2)
+        bounds = viewer_page.evaluate(
+            """(id) => { const g = window.threejsViewer.getObject(id).geometry;
+                return [g.boundingSphere.center.x, g.boundingSphere.radius, g.boundingBox.max.x]; }""",
+            id,
+        )
+        assert bounds == pytest.approx([50, 50, 100], abs=1e-3), fat
 
-
-@pytest.mark.parametrize("fat", [False, True])
-def test_line_reports_the_requested_draw_range(viewer_client, viewer_page, fat):
-    """query_scene reports the fraction that was set, at a station and between
-    stations alike."""
-    pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], dtype=np.float32)
-    viewer_client.add_polyline("p", pts, fat=fat)
-    settle(viewer_client)
-    for f in (0.0, 1 / 3, 0.5, 2 / 3, 1.0):
-        viewer_client.set_draw_range("p", f)
-        got = viewer_client.query_scene()["objects"]["p"]["drawRange"]
-        assert got == pytest.approx(f), f
+        id = f"q{int(fat)}"
+        pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]], dtype=np.float32)
+        viewer_client.add_polyline(id, pts, fat=fat)
+        settle(viewer_client)
+        for f in (0.0, 1 / 3, 0.5, 2 / 3, 1.0):
+            viewer_client.set_draw_range(id, f)
+            got = viewer_client.query_scene()["objects"][id]["drawRange"]
+            assert got == pytest.approx(f), (fat, f)
 
 
 def test_hidden_line_bounds_its_pending_uploads(viewer_client, viewer_page):

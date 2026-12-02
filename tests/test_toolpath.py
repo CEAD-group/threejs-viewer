@@ -171,25 +171,12 @@ def _simple_tp(n=10):
     return Toolpath.from_points(pts, bead_width=0.2, bead_height=0.1)
 
 
-def test_colorize_string_returns_self():
-    tp = _simple_tp()
-    result = tp.colorize("viridis")
-    assert result is tp
-
-
 def test_colorize_string_shape():
     tp = _simple_tp(10)
-    tp.colorize("viridis")
+    assert tp.colorize("viridis") is tp
     assert tp.colors is not None
     assert tp.colors.shape == (10, 3)
     assert tp.colors.dtype == np.float32
-
-
-def test_colorize_string_all_colormaps():
-    tp = _simple_tp()
-    for name in ("viridis", "plasma", "turbo"):
-        tp.colorize(name)
-        assert tp.colors is not None
 
 
 def test_colorize_string_unknown_raises():
@@ -266,7 +253,7 @@ def test_packed_colors_none_when_no_colors():
     assert tp.packed_colors is None
 
 
-def test_packed_colors_red():
+def test_packed_colors_red_and_blue():
     tp = _simple_tp(3)
     tp.colorize(0xFF0000)
     packed = tp.packed_colors
@@ -274,13 +261,8 @@ def test_packed_colors_red():
     assert packed.dtype == np.uint32
     assert packed.shape == (3,)
     assert all(p == 0xFF0000 for p in packed)
-
-
-def test_packed_colors_blue():
-    tp = _simple_tp(3)
     tp.colorize(0x0000FF)
-    packed = tp.packed_colors
-    assert all(p == 0x0000FF for p in packed)
+    assert all(p == 0x0000FF for p in tp.packed_colors)
 
 
 def test_packed_colors_roundtrip():

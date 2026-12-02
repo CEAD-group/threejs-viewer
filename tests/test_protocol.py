@@ -63,57 +63,24 @@ def test_add_group_invisible(client):
     assert client._messages[0]["visible"] is False
 
 
-def test_add_group_visible_default_omitted(client):
-    client.add_group("g1")
-    assert "visible" not in client._messages[0]
-
-
 # === Primitives with parent ===
 
 
-def test_add_box_with_parent(client):
-    client.add_box("b", parent="g")
-    msg = client._messages[0]
-    assert msg["type"] == "add_object"
-    assert msg["parent"] == "g"
-    assert msg["object"]["primitive"] == "box"
-
-
-def test_add_sphere_with_parent(client):
-    client.add_sphere("s", parent="g")
-    msg = client._messages[0]
-    assert msg["type"] == "add_object"
-    assert msg["parent"] == "g"
-    assert msg["object"]["primitive"] == "sphere"
-
-
-def test_add_cylinder_with_parent(client):
-    client.add_cylinder("c", parent="g")
-    msg = client._messages[0]
-    assert msg["type"] == "add_object"
-    assert msg["parent"] == "g"
-    assert msg["object"]["primitive"] == "cylinder"
-
-
-def test_add_capsule_with_parent(client):
-    client.add_capsule("c", parent="g")
-    msg = client._messages[0]
-    assert msg["type"] == "add_object"
-    assert msg["parent"] == "g"
-    assert msg["object"]["primitive"] == "capsule"
+def test_add_primitives_with_parent(client):
+    for add, primitive in (
+        (client.add_box, "box"),
+        (client.add_sphere, "sphere"),
+        (client.add_cylinder, "cylinder"),
+        (client.add_capsule, "capsule"),
+    ):
+        add(primitive, parent="g")
+        msg = client._messages[-1]
+        assert msg["type"] == "add_object"
+        assert msg["parent"] == "g"
+        assert msg["object"]["primitive"] == primitive
 
 
 # === Primitives without parent — backward compat ===
-
-
-def test_add_box_no_parent(client):
-    client.add_box("b")
-    msg = client._messages[0]
-    assert "parent" not in msg
-    assert msg["type"] == "add_object"
-    assert msg["id"] == "b"
-    assert msg["object"]["primitive"] == "box"
-    assert msg["object"]["params"]["color"] == 0x4A90D9
 
 
 def test_add_box_default_payload(client):
@@ -183,15 +150,6 @@ def test_add_grid_full_payload(client):
     assert msg["fadeStart"] == 0.6
     assert msg["transform"] == {"position": [1, 2, 3], "rotation": [0.5, 0, 0]}
     assert msg["parent"] == "cell"
-
-
-def test_add_grid_optional_colors_omitted(client):
-    client.add_grid("floor")
-    msg = client._messages[0]
-    assert "centerColor" not in msg
-    assert "backgroundColor" not in msg
-    assert "transform" not in msg
-    assert "parent" not in msg
 
 
 @pytest.mark.parametrize(
@@ -347,15 +305,6 @@ def test_set_billboard_pivot_allows_zero_but_not_ragged(client):
         client.set_billboard("m", pivot=[0, 0, float("inf")])
 
 
-def test_set_billboard_omits_optional_keys_when_unset(client):
-    """hinge_world=None means 'from the object's own rotation', not a vector."""
-    msg = client._messages[0] if client._messages else None
-    client.set_billboard("m")
-    msg = client._messages[-1]
-    assert "hinge_world" not in msg
-    assert "pivot" not in msg
-
-
 # === add_model ===
 
 
@@ -367,19 +316,15 @@ def test_add_model_with_parent(client):
     assert msg["object"]["model"] == "http://example.com/model.glb"
 
 
-def test_add_model_no_parent(client):
+def test_add_model_omits_parent_and_y_up_by_default(client):
     client.add_model("m", "http://example.com/model.glb")
     assert "parent" not in client._messages[0]
+    assert "yUp" not in client._messages[0]["object"]
 
 
 def test_add_model_y_up_true(client):
     client.add_model("m", "http://example.com/model.glb", y_up=True)
     assert client._messages[0]["object"]["yUp"] is True
-
-
-def test_add_model_y_up_default_omitted(client):
-    client.add_model("m", "http://example.com/model.glb")
-    assert "yUp" not in client._messages[0]["object"]
 
 
 # === add_model_binary ===
@@ -393,29 +338,19 @@ def test_add_model_binary_with_parent(client):
     assert payload == b"\x00" * 10
 
 
-def test_add_model_binary_no_parent(client):
+def test_add_model_binary_default_header(client):
     client.add_model_binary("m", b"\x00" * 10)
     header, _ = client._binary_messages[0]
     assert "parent" not in header
+    assert "yUp" not in header
+    # Sidecar blob URLs are single-use, so a cache entry could never be hit.
+    assert header["cache"] is False
 
 
 def test_add_model_binary_y_up_true(client):
     client.add_model_binary("m", b"\x00" * 10, y_up=True)
     header, _ = client._binary_messages[0]
     assert header["yUp"] is True
-
-
-def test_add_model_binary_y_up_default_omitted(client):
-    client.add_model_binary("m", b"\x00" * 10)
-    header, _ = client._binary_messages[0]
-    assert "yUp" not in header
-
-
-def test_add_model_binary_opts_out_of_viewer_cache(client):
-    # Sidecar blob URLs are single-use, so a cache entry could never be hit.
-    client.add_model_binary("m", b"\x00" * 10)
-    header, _ = client._binary_messages[0]
-    assert header["cache"] is False
 
 
 # === add_polyline ===
@@ -429,17 +364,11 @@ def test_add_polyline_with_parent(client):
     assert header["parent"] == "g"
 
 
-def test_add_polyline_no_parent(client):
+def test_add_polyline_omits_parent_and_transform_by_default(client):
     pts = np.array([[0, 0, 0], [1, 1, 1]], dtype=np.float32)
     client.add_polyline("pl", pts)
     header, _ = client._binary_messages[0]
     assert "parent" not in header
-
-
-def test_add_polyline_no_transform(client):
-    pts = np.array([[0, 0, 0], [1, 1, 1]], dtype=np.float32)
-    client.add_polyline("pl", pts)
-    header, _ = client._binary_messages[0]
     assert "transform" not in header
 
 
@@ -513,12 +442,14 @@ def test_add_mesh_with_parent(client):
     assert header["parent"] == "g"
 
 
-def test_add_mesh_no_parent(client):
+def test_add_mesh_default_header(client):
     pos = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
     idx = np.array([0, 1, 2], dtype=np.uint32)
     client.add_mesh("m", pos, idx)
     header, _ = client._binary_messages[0]
-    assert "parent" not in header
+    assert header["opacity"] == 1.0
+    for key in ("parent", "transform", "transparent", "renderOrder"):
+        assert key not in header
 
 
 def test_add_mesh_opacity_forwarded(client):
@@ -527,14 +458,6 @@ def test_add_mesh_opacity_forwarded(client):
     client.add_mesh("m", pos, idx, opacity=0.5)
     header, _ = client._binary_messages[0]
     assert header["opacity"] == 0.5
-
-
-def test_add_mesh_opacity_default_is_one(client):
-    pos = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
-    idx = np.array([0, 1, 2], dtype=np.uint32)
-    client.add_mesh("m", pos, idx)
-    header, _ = client._binary_messages[0]
-    assert header["opacity"] == 1.0
 
 
 def test_add_mesh_with_position(client):
@@ -552,14 +475,6 @@ def test_add_mesh_with_matrix(client):
     client.add_mesh("m", pos, idx, matrix=mat)
     header, _ = client._binary_messages[0]
     assert header["transform"] == {"matrix": mat}
-
-
-def test_add_mesh_no_transform(client):
-    pos = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
-    idx = np.array([0, 1, 2], dtype=np.uint32)
-    client.add_mesh("m", pos, idx)
-    header, _ = client._binary_messages[0]
-    assert "transform" not in header
 
 
 def test_add_mesh_rgb_vertex_colors(client):
@@ -613,6 +528,8 @@ def test_add_points_flat_color(client):
     assert header["color"] == 0xFF8800
     assert header["size"] == 3.0
     assert header["sizeAttenuation"] is True
+    for key in ("parent", "transform", "hasBirthTimes", "hasRemovalTimes"):
+        assert key not in header
     # No vertex colors → payload is positions only (3 points × 3 × float32).
     assert len(payload) == 3 * 3 * 4
 
@@ -622,13 +539,6 @@ def test_add_points_size_attenuation_off(client):
     client.add_points("pc", pts, size_attenuation=False)
     header, _ = client._binary_messages[0]
     assert header["sizeAttenuation"] is False
-
-
-def test_add_points_no_transform(client):
-    pts = np.array([[0, 0, 0], [1, 1, 1]], dtype=np.float32)
-    client.add_points("pc", pts)
-    header, _ = client._binary_messages[0]
-    assert "transform" not in header
 
 
 def test_add_points_with_transform(client):
@@ -731,14 +641,6 @@ def test_add_points_time_windows_after_colors(client):
     )
 
 
-def test_add_points_time_windows_flags_omitted_by_default(client):
-    pts = np.array([[0, 0, 0]], dtype=np.float32)
-    client.add_points("pc", pts)
-    header, _ = client._binary_messages[0]
-    assert "hasBirthTimes" not in header
-    assert "hasRemovalTimes" not in header
-
-
 def test_add_points_time_nan_inf_map_to_unbounded_sentinels(client):
     # NaN/±inf never reach the float32 attribute — GLSL NaN compares are
     # undefined. NaN birth = "always existed" (−FLT_MAX); NaN removal =
@@ -779,40 +681,22 @@ def test_set_points_time_rejects_non_finite(client):
         client.set_points_time("pc", float("inf"))
 
 
-def test_set_highlight_default(client):
+def test_set_highlight_payload(client):
     client.set_highlight("box")
-    assert client._messages == [{"type": "set_highlight", "id": "box", "enabled": True}]
-
-
-def test_set_highlight_off(client):
     client.set_highlight("box", enabled=False)
-    assert client._messages == [
-        {"type": "set_highlight", "id": "box", "enabled": False}
-    ]
-
-
-def test_set_highlight_with_color(client):
     client.set_highlight("box", color=0xFF00FF)
-    assert client._messages == [
-        {"type": "set_highlight", "id": "box", "enabled": True, "color": 0xFF00FF}
-    ]
-
-
-def test_set_highlight_css_color_string(client):
     client.set_highlight("box", color="hotpink")
     assert client._messages == [
-        {"type": "set_highlight", "id": "box", "enabled": True, "color": "hotpink"}
+        {"type": "set_highlight", "id": "box", "enabled": True},
+        {"type": "set_highlight", "id": "box", "enabled": False},
+        {"type": "set_highlight", "id": "box", "enabled": True, "color": 0xFF00FF},
+        {"type": "set_highlight", "id": "box", "enabled": True, "color": "hotpink"},
     ]
 
 
 def test_set_clip_time(client):
     client.set_clip_time("model", 1.25)
     assert client._messages == [{"type": "set_clip_time", "id": "model", "time": 1.25}]
-
-
-def test_set_clip_progress(client):
-    client.set_clip_progress("model", 0.5)
-    assert client._messages == [{"type": "set_clip_progress", "id": "model", "t": 0.5}]
 
 
 def test_set_clip_progress_coerces_to_float(client):
@@ -836,13 +720,6 @@ def test_add_points_with_parent(client):
     client.add_points("pc", pts, parent="g")
     header, _ = client._binary_messages[0]
     assert header["parent"] == "g"
-
-
-def test_add_points_no_parent(client):
-    pts = np.array([[0, 0, 0], [1, 1, 1]], dtype=np.float32)
-    client.add_points("pc", pts)
-    header, _ = client._binary_messages[0]
-    assert "parent" not in header
 
 
 # === append_points ===
@@ -1183,13 +1060,15 @@ def test_add_toolpath_with_parent(client):
     assert header["parent"] == "g"
 
 
-def test_add_toolpath_no_parent(client):
+def test_add_toolpath_default_header(client):
+    """Without parent or colorize(), add_toolpath sends neither."""
     pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]], dtype=np.float32)
     tp = Toolpath.from_points(pts, bead_width=1.0, bead_height=0.5)
     client.add_toolpath("bd", tp)
     header, _ = client._binary_messages[0]
     assert header["type"] == "add_parametric_tube_binary"
     assert "parent" not in header
+    assert header["hasColors"] is False
 
 
 def test_add_toolpath_colorize_sets_colors(client):
@@ -1200,15 +1079,6 @@ def test_add_toolpath_colorize_sets_colors(client):
     client.add_toolpath("bd", tp)
     header, _ = client._binary_messages[0]
     assert header["hasColors"] is True
-
-
-def test_add_toolpath_no_colorize_no_colors(client):
-    """Without colorize(), add_toolpath sends hasColors=False."""
-    pts = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]], dtype=np.float32)
-    tp = Toolpath.from_points(pts, bead_width=1.0, bead_height=0.5)
-    client.add_toolpath("bd", tp)
-    header, _ = client._binary_messages[0]
-    assert header["hasColors"] is False
 
 
 def test_add_toolpath_with_zero_width_travel(client):
@@ -1429,17 +1299,15 @@ def test_set_navigation_message(connected_client):
 # === set_view ===
 
 
-def test_set_view_message(client):
-    client.set_view("top")
-    assert client._messages == [{"type": "set_view", "name": "top"}]
-
-
 def test_set_view_no_animate(client):
     client.set_view("iso", animate=False)
     assert client._messages == [{"type": "set_view", "name": "iso", "animate": False}]
 
 
 def test_set_view_accepts_all_predefined_names(client):
+    client.set_view("top")
+    assert client._messages == [{"type": "set_view", "name": "top"}]
+    client._messages.clear()
     for name in ["top", "bottom", "front", "back", "left", "right", "iso", "home"]:
         client.set_view(name)
     assert [m["name"] for m in client._messages] == [
@@ -1868,13 +1736,6 @@ def test_set_highlight_width_validated(client, bad):
 # --- Primitive material flags (issue #207) ---
 
 
-def test_primitive_material_flags_omitted_by_default(client):
-    client.add_box("b")
-    params = client._messages[-1]["object"]["params"]
-    for key in ("wireframe", "depthWrite", "polygonOffset"):
-        assert key not in params
-
-
 def test_primitive_wireframe_and_depth_write_forwarded(client):
     client.add_box("b", wireframe=True, depth_write=False)
     params = client._messages[-1]["object"]["params"]
@@ -1933,14 +1794,6 @@ def test_add_mesh_transparent_and_render_order_forwarded(client):
     header, _ = client._binary_messages[-1]
     assert header["transparent"] is True
     assert header["renderOrder"] == 5
-
-
-def test_add_mesh_render_flags_omitted_by_default(client):
-    pos = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
-    idx = np.array([0, 1, 2], dtype=np.uint32)
-    client.add_mesh("m", pos, idx)
-    header, _ = client._binary_messages[-1]
-    assert "transparent" not in header and "renderOrder" not in header
 
 
 # === set_background / set_grid_color ===

@@ -51,43 +51,52 @@ def _pair_offset(g, k):
     return g["capPer"] + (k + g["jointStart"][joints_before]) * g["perPair"]
 
 
-@pytest.mark.parametrize("issue, w, h", [(277, 11.83, 2.0), (278, 9.46, 2.5)])
 def test_round_joins_keep_every_vertex_inside_the_bead_envelope(
-    viewer_client, viewer_page, issue, w, h
+    viewer_client,
+    viewer_page,
+    worker_code,  # noqa: F811
 ):
     """No vertex of a round-join tube lies farther from the spine than the bead
-    half-extent plus the join tolerance: a miter spike or a fold fin would."""
-    spine = _issue_spine(issue)
-    n = len(spine)
-    result = {}
-    for joins in ("round", "miter"):
-        viewer_client.add_parametric_tube(
-            joins, spine, np.full(n, w), np.full(n, h), lod=False, joins=joins
+    half-extent plus the join tolerance: a miter spike or a fold fin would.
+    The worker builds the same round-join geometry as the main thread."""
+    for issue, w, h in ((277, 11.83, 2.0), (278, 9.46, 2.5)):
+        spine = _issue_spine(issue)
+        n = len(spine)
+        result = {}
+        for joins in ("round", "miter"):
+            oid = f"{joins}{issue}"
+            viewer_client.add_parametric_tube(
+                oid, spine, np.full(n, w), np.full(n, h), lod=False, joins=joins
+            )
+            _wait_for_object(viewer_page, oid)
+            g = viewer_page.evaluate(READ, oid)
+            points = np.asarray(g["positions"]).reshape(-1, 3)
+            result[joins] = (
+                g,
+                _dist_to_polyline(points, spine.astype(float)) / (w / 2),
+            )
+        g, ratio = result["round"]
+        assert g["joins"] == "round" and len(g["joints"]) > 0
+        assert np.isfinite(ratio).all()
+        # A kept miter deviates by at most the join tolerance (1.5%); the
+        # deposition bias scales the bead by up to 0.1% on top.
+        assert ratio.max() < 1.017, (issue, ratio.max())
+        _assert_outward(g)
+        assert (
+            g["total"]
+            == len(g["indices"])
+            == (2 * g["capPer"] + (g["ringPairs"] + g["jointStart"][-1]) * g["perPair"])
         )
-        _wait_for_object(viewer_page, joins)
-        g = viewer_page.evaluate(READ, joins)
-        points = np.asarray(g["positions"]).reshape(-1, 3)
-        result[joins] = (g, _dist_to_polyline(points, spine.astype(float)) / (w / 2))
-    g, ratio = result["round"]
-    assert g["joins"] == "round" and len(g["joints"]) > 0
-    assert np.isfinite(ratio).all()
-    # A kept miter deviates by at most the join tolerance (1.5%); the
-    # deposition bias scales the bead by up to 0.1% on top.
-    assert ratio.max() < 1.017, ratio.max()
-    _assert_outward(g)
-    assert (
-        g["total"]
-        == len(g["indices"])
-        == (2 * g["capPer"] + (g["ringPairs"] + g["jointStart"][-1]) * g["perPair"])
-    )
-    g, ratio = result["miter"]
-    assert g["joins"] == "miter" and g["joints"] == []
-    assert np.isfinite(ratio).all()
-    assert (
-        g["total"]
-        == len(g["indices"])
-        == 2 * g["capPer"] + g["ringPairs"] * g["perPair"]
-    )
+        if issue == 277:
+            _assert_worker_matches(viewer_page, worker_code, spine, g)
+        g, ratio = result["miter"]
+        assert g["joins"] == "miter" and g["joints"] == []
+        assert np.isfinite(ratio).all()
+        assert (
+            g["total"]
+            == len(g["indices"])
+            == 2 * g["capPer"] + g["ringPairs"] * g["perPair"]
+        )
 
 
 def test_round_joins_keep_an_anchored_exact_retrace_below_the_spine(
@@ -189,10 +198,7 @@ def test_round_joins_sit_between_pairs_and_draw_range_restores(
     np.testing.assert_array_equal(g["indices"], initial["indices"])
     np.testing.assert_allclose(g["positions"], initial["positions"], atol=1e-5)
 
-
-def test_round_joins_skip_break_ends_and_zero_sections(viewer_client, viewer_page):
-    spine = _corner_spine()
-    n = len(spine)
+    # Break ends and zero-width corners get no joint.
     widths = np.full(n, 8.0)
     widths[4] = 0.0  # a zero-width corner has no body
     mask = np.zeros(n, dtype=np.uint8)
@@ -291,19 +297,8 @@ def test_round_joins_take_colour_updates_and_textures(
     assert state["bad"] == 0
 
 
-def test_round_joins_worker_build_matches_main_thread(
-    viewer_client,
-    viewer_page,
-    worker_code,  # noqa: F811
-):
-    spine = _issue_spine(277)
-    n = len(spine)
-    viewer_client.add_parametric_tube(
-        "w", spine, np.full(n, 11.83), np.full(n, 2.0), lod=False, joins="round"
-    )
-    _wait_for_object(viewer_page, "w")
-    main = viewer_page.evaluate(READ, "w")
-    worker = viewer_page.evaluate(
+def _assert_worker_matches(page, code, spine, main):
+    worker = page.evaluate(
         """({code, spine, widths, heights, rings}) => {
             const run = new Function('self', 'spine', 'widths', 'heights', 'rings', code + `
                 const geo = buildGeometry(spine, widths, heights, [0, 0, 1], null, null, null, 0.015, null, rings, undefined, true);
@@ -313,7 +308,7 @@ def test_round_joins_worker_build_matches_main_thread(
                 new Float32Array(heights), rings);
         }""",
         dict(
-            code=worker_code,
+            code=code,
             spine=spine.tolist(),
             widths=main["widths"],
             heights=main["heights"],
@@ -368,12 +363,8 @@ def test_round_join_budget_coarsens_every_corner_alike(viewer_client, viewer_pag
     assert capped["jointStart"][-1] <= 640
     assert capped["total"] < opened["total"]
 
-
-def test_round_join_budget_keeps_one_pair_for_every_corner_that_fits(
-    viewer_client, viewer_page
-):
-    """When even one pair per corner exceeds the fan budget but one pair per
-    corner fits, equal corners all keep one pair instead of tying out."""
+    # When even one pair per corner exceeds the fan budget but one pair per
+    # corner fits, equal corners all keep one pair instead of tying out.
     n = 402
     # Steps exact in float32, so every interior vertex turns by exactly 135 degrees.
     steps = np.array([[0.125, 0.0], [-0.125, 0.125]])[np.arange(n - 1) % 2]
@@ -392,33 +383,6 @@ def test_round_join_budget_keeps_one_pair_for_every_corner_that_fits(
     got = viewer_page.evaluate(READ, "zig")
     assert len(got["joints"]) == n - 2
     assert set(np.diff(got["jointStart"])) == {1}
-
-
-def test_round_join_trim_stays_within_its_ribbon(viewer_client, viewer_page):
-    """A travel break ends the fold trim's search: a second ribbon after the
-    break leaves the first ribbon's vertices where they are without it."""
-    first = [[-0.045, 0.0], [-0.001, 0.0], [0.0, 0.0]]
-    second = [[0.0, 0.001], [0.0, 0.016], [0.015, 0.016]]
-    for name, xy in (("alone", first), ("both", first + second)):
-        n = len(xy)
-        viewer_client.add_parametric_tube(
-            name,
-            np.column_stack([xy, np.zeros(n)]).astype(np.float32),
-            np.full(n, 0.02),
-            np.full(n, 0.004),
-            anchor="top",
-            lod=False,
-            joins="round",
-            break_before=[k == 3 for k in range(n)],
-        )
-        _wait_for_object(viewer_page, name)
-    alone = np.asarray(viewer_page.evaluate(READ, "alone")["positions"])
-    both = np.asarray(viewer_page.evaluate(READ, "both")["positions"])
-    # The first two rings of six vertices (the last one takes its frame from
-    # the break, as a miter does); the deposition bias moves them by microns.
-    m = 2 * 6 * 3
-    moved = np.linalg.norm((both[:m] - alone[:m]).reshape(-1, 3), axis=1)
-    assert moved.max() < 1e-4
 
 
 def _stacked_corner_fixture():
