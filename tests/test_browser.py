@@ -11926,26 +11926,38 @@ _RENDER_STATE_JS = """() => {
 }"""
 
 
-# Captures the first playback tick after `%s` resumes the loop, in the browser,
-# before CDP round trips and further frames can inflate the measured advance.
-_FIRST_RESUMED_TICK_JS = """() => new Promise(resolve => {
-    const v = window.threejsViewer;
-    const original = v._resetFrameClocks;
-    const before = v.getAnimationState().time;
-    let resetTime = null;
-    v._resetFrameClocks = function () {
-        original.call(this);
-        resetTime = this._lastAnimationUpdate;
-    };
-    const off = v.onAnimationTime(state => {
-        off();
-        v._resetFrameClocks = original;
-        resolve({reset: resetTime !== null,
-                 jump: state.time - before,
-                 elapsed: (v._lastAnimationUpdate - resetTime) / 1000});
-    });
-    %s
-})"""
+def _check_first_resumed_tick(page, resume_js):
+    """Capture the first tick in the browser, even if several frames pass before Python polls."""
+    page.evaluate(
+        """() => {
+            const v = window.threejsViewer;
+            const original = v._resetFrameClocks;
+            const before = v.getAnimationState().time;
+            const started = performance.now();
+            let resetTime = null;
+            window.__firstResumedTick = null;
+            v._resetFrameClocks = function () {
+                original.call(this);
+                resetTime = this._lastAnimationUpdate;
+            };
+            const off = v.onAnimationTime(state => {
+                off();
+                v._resetFrameClocks = original;
+                window.__firstResumedTick = {
+                    reset: resetTime !== null && resetTime >= started,
+                    jump: state.time - before,
+                    elapsed: (v._lastAnimationUpdate - resetTime) / 1000,
+                };
+            });
+            %s
+        }"""
+        % resume_js
+    )
+    tick = page.wait_for_function(
+        "() => window.__firstResumedTick", timeout=10_000
+    ).json_value()
+    assert tick["reset"], f"stale playback clock after {resume_js}"
+    assert tick["jump"] == pytest.approx(min(tick["elapsed"], 0.25)), tick
 
 
 @pytest.mark.browser
@@ -11970,9 +11982,7 @@ def test_render_loop_skips_while_container_hidden(viewer_client, viewer_page):
     assert hidden["frame"] == before["frame"], "rendered while hidden"
     assert hidden["time"] == before["time"], "playback clock ran while hidden"
 
-    resumed = viewer_page.evaluate(
-        _FIRST_RESUMED_TICK_JS % "v.container.style.display = '';"
-    )
+    _check_first_resumed_tick(viewer_page, "v.container.style.display = '';")
     viewer_page.wait_for_function(
         "() => window.threejsViewer._containerHidden === false", timeout=2000
     )
@@ -11980,8 +11990,6 @@ def test_render_loop_skips_while_container_hidden(viewer_client, viewer_page):
     shown = viewer_page.evaluate(_RENDER_STATE_JS)
     assert shown["frame"] > hidden["frame"], "rendering did not resume"
     assert shown["playing"] is True
-    assert resumed["reset"], "showing the container did not reset its playback clock"
-    assert resumed["jump"] == pytest.approx(min(resumed["elapsed"], 0.25)), resumed
 
 
 @pytest.mark.browser
@@ -12007,13 +12015,12 @@ def test_pause_resume_render_loop(viewer_client, viewer_page):
     assert paused["playing"] is True, "pause() must not flip the play state"
     assert "added_while_paused" in viewer_client.query_scene()["objects"]
 
-    tick = viewer_page.evaluate(_FIRST_RESUMED_TICK_JS % "v.resume(); v.resume();")
+    _check_first_resumed_tick(viewer_page, "v.resume(); v.resume();")
     frames(viewer_page, 3)
     resumed = viewer_page.evaluate(_RENDER_STATE_JS)
     assert viewer_page.evaluate("() => window.threejsViewer.isPaused()") is False
     assert resumed["frame"] > paused["frame"]
-    assert tick["reset"], "resume() did not reset the playback clock"
-    assert tick["jump"] == pytest.approx(min(tick["elapsed"], 0.25)), tick
+    assert resumed["time"] > paused["time"]
 
     # destroy() after pause() stays clean and resume() is then a no-op.
     assert viewer_page.evaluate(
@@ -13635,28 +13642,7 @@ def test_playback_clock_holds_while_off_screen(viewer_client, viewer_page):
     assert held["frame"] == before["frame"], "rendered while off-screen"
     assert held["time"] == before["time"], "playback clock ran while off-screen"
     assert held["playing"] is True
-    resumed = viewer_page.evaluate(
-        """() => new Promise(resolve => {
-            const v = window.threejsViewer;
-            const original = v._resetFrameClocks;
-            const before = v.getAnimationState().time;
-            let resetTime = null;
-            v._resetFrameClocks = function () {
-                original.call(this);
-                resetTime = this._lastAnimationUpdate;
-            };
-            const off = v.onAnimationTime(state => {
-                off();
-                v._resetFrameClocks = original;
-                resolve({reset: resetTime !== null,
-                         jump: state.time - before,
-                         elapsed: (v._lastAnimationUpdate - resetTime) / 1000});
-            });
-            v.container.style.transform = '';
-        })"""
-    )
-    assert resumed["reset"], "coming back into view did not reset the playback clock"
-    assert resumed["jump"] == pytest.approx(min(resumed["elapsed"], 0.25)), resumed
+    _check_first_resumed_tick(viewer_page, "v.container.style.transform = '';")
     frames(viewer_page, 3)
     assert viewer_page.evaluate(_RENDER_STATE_JS)["frame"] > held["frame"]
 

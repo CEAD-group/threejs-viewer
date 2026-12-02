@@ -24,11 +24,13 @@ pytestmark = pytest.mark.browser
 
 
 def _clip(client, page, worker, id="m"):
+    # A previous iteration may have left clipping enabled. Wait for its cap to
+    # disappear so the next render must build one on the selected path.
+    client.set_clipping_caps(False)
+    settle(client)
+    _wait_caps(page, id, 0)
     _use_worker(page, worker)
     before = _worker_requests(page)
-    # Off then on rebuilds every cap on the selected path, including caps that a
-    # loop's earlier iteration had already enabled when this object was added.
-    client.set_clipping_caps(False)
     client.set_clipping_caps(True)
     client.set_clipping_plane(normal=[0, 0, 1], distance=0.123, show_helper=False)
     settle(client)
