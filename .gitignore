@@ -26,6 +26,8 @@ tmp/
 # Build
 dist/
 build/
+# Vendored three.js keeps the package layout (tools/vendor_three.py).
+!src/threejs_viewer/viewer/static/three/build/
 *.egg-info/
 
 # JS dev-only types (no runtime deps — build.py is the real build)

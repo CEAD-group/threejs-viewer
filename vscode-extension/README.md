@@ -77,9 +77,9 @@ The diff is `scene_diff.js`, tested with `node --test vscode-extension/test`.
 - **No Remote or WSL windows yet.** The extension would run remotely while
   the webview's `ws://localhost:5666` resolves on the local machine.
 - **Content-Security-Policy.** The webview allows only its inline scripts, the
-  three.js build pinned in `viewer.html` (so it needs network access to
-  unpkg), and WebSocket/HTTP connections to `localhost`. It reads no local
-  files.
+  Blob URLs of the three.js modules inlined in `viewer.html`, and
+  WebSocket/HTTP connections to `localhost`. It needs no network access and
+  reads no local files.
 - **Untrusted workspaces:** a workspace's `threejsViewer.viewerHtml` is ignored.
 - **Known costs, not fixed yet:**
   - The extension host keeps the last full copy of each scene, mesh payloads
