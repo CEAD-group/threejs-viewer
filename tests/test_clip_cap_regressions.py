@@ -15,6 +15,7 @@ from test_clip_caps import (
     _textured_box_glb,
     _use_worker,
     _wait_caps,
+    _worker_requests,
     _wait_object,
     _wait_settled,
 )
@@ -24,10 +25,15 @@ pytestmark = pytest.mark.browser
 
 def _clip(client, page, worker, id="m"):
     _use_worker(page, worker)
+    before = _worker_requests(page)
+    # Off then on rebuilds every cap on the selected path, including caps that a
+    # loop's earlier iteration had already enabled when this object was added.
+    client.set_clipping_caps(False)
     client.set_clipping_caps(True)
     client.set_clipping_plane(normal=[0, 0, 1], distance=0.123, show_helper=False)
     settle(client)
     _wait_caps(page, id, 1)
+    assert (_worker_requests(page) > before) is worker, (id, worker)
 
 
 def _drop(client, id):

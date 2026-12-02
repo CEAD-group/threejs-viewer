@@ -115,11 +115,19 @@ def test_gltf_draw_layer_inherits_and_survives_cached_instances(
 ):
     glb = _glb_with_draw_layers({"INHERIT": None, "OWN": 3, "RESET": 0}, group_layer=2)
     viewer_client.add_model_binary("plan", glb, format="glb")
-    # The same bytes twice: the second add comes from the model cache.
-    cached = _glb_with_draw_layers({"FLOOR": 0, "PATH": 1})
-    viewer_client.add_model_binary("a", cached, format="glb")
-    viewer_client.add_model_binary("b", cached, format="glb")
+    # The same URL twice: the second add is a clone from the model cache
+    # (add_model_binary bypasses the cache, so this goes through add_model).
+    key = "/draw_layers_cached.glb"
+    viewer_client._blob_store[key] = _glb_with_draw_layers({"FLOOR": 0, "PATH": 1})
+    url = f"http://localhost:{viewer_client._http_port}{key}"
+    viewer_client.add_model("a", url, format="glb")
     settle(viewer_client)
+    viewer_client.add_model("b", url, format="glb")
+    settle(viewer_client)
+    assert (
+        viewer_page.evaluate("() => window.threejsViewer.getModelCacheStats().hits")
+        >= 1
+    )
     r = viewer_page.evaluate(_DRAW_LAYERS_JS, "plan")
     assert r["INHERIT"]["units"] == 2 * r["OWN"]["units"] / 3 < 0
     assert (r["INHERIT"]["order"], r["OWN"]["order"]) == (2, 3)
