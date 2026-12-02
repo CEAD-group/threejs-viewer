@@ -13,14 +13,16 @@ const MODEL_FORMATS = { '.glb': 'glb', '.gltf': 'gltf' };
 // The exported API's version (README.md, "API for other extensions").
 const API_VERSION = 1;
 
-// type="module" so it runs after the viewer's own module script; re-applies on theme
-// change (VS Code rewrites the --vscode-* vars on <html> and the theme class on <body>).
+// Waits for window.threejsViewerReady (viewer.html inserts its module once the inlined
+// three.js is mapped); a viewer.html from before that already set window.threejsViewer.
+// Re-applies on theme change (VS Code rewrites the --vscode-* vars on <html> and the
+// theme class on <body>).
 // It also loads models the extension posts: the bytes become a Blob URL fed to the
 // viewer's public handleMessage, so no file:// or webview-resource access is needed.
 const THEME_SCRIPT = `
 <script type="module">
 {
-    const viewer = window.threejsViewer;
+    const viewer = window.threejsViewer ?? await window.threejsViewerReady;
     const vscodeApi = acquireVsCodeApi();
     const original = viewer.setBackground.bind(viewer);
     const themeBg = () => getComputedStyle(document.documentElement)
@@ -201,24 +203,25 @@ function yUp() {
 
 /**
  * The webview's Content-Security-Policy. Scripts: the page's own inline ones
- * and the three.js build its import map pins on unpkg, nothing else. Network:
- * the viewer's WebSocket and blob sidecar on this machine, and the Blob/data
- * URLs models arrive as. `html` names the pinned three.js version.
+ * and the Blob URLs its inlined three.js modules load from. Network: the
+ * viewer's WebSocket and blob sidecar on this machine, and the Blob/data URLs
+ * models arrive as. A viewer.html from before three.js was inlined pins it on
+ * unpkg; `html` names that URL, which is then allowed too.
  * @param {string} html
  */
 function contentSecurityPolicy(html) {
     const three = /https:\/\/unpkg\.com\/three@[^/"']+\//.exec(html);
-    const cdn = three ? three[0] : 'https://unpkg.com/three@0.0.0/';
+    const cdn = three ? ` ${three[0]}` : '';
     const local = 'ws://localhost:* ws://127.0.0.1:* http://localhost:* http://127.0.0.1:*';
     return [
         "default-src 'none'",
-        `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${cdn}`,
+        `script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:${cdn}`,
         "worker-src blob:",
         "style-src 'unsafe-inline'",
         "img-src data: blob:",
         "font-src data:",
         "media-src data: blob:",
-        `connect-src ${local} ${cdn} blob: data:`,
+        `connect-src ${local}${cdn} blob: data:`,
     ].join('; ');
 }
 

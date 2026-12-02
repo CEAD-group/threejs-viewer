@@ -50,6 +50,7 @@ def test_previous_blobs_finds_every_inlined_slot(build_mod):
     and one blob per cubemap face."""
     blobs = build_mod._previous_blobs()
     assert {"draco.wasm", "draco.wrapper"} <= set(blobs)
+    assert {"three:three", "three:three/addons/loaders/GLTFLoader.js"} <= set(blobs)
     for face in build_mod.CUBEMAP_FACES:
         assert f"cubemap.{build_mod.DEFAULT_CUBEMAP}.{face}" in blobs
     for value in blobs.values():
@@ -90,6 +91,7 @@ def test_build_is_idempotent(build_mod, tmp_path, monkeypatch):
     monkeypatch.setattr(build_mod, "OUTPUT_HTML", tmp_path / "viewer.html")
     monkeypatch.setattr(build_mod, "STATIC_DIR", viewer_dir / "static")
     monkeypatch.setattr(build_mod, "DRACO_DIR", viewer_dir / "static" / "draco")
+    monkeypatch.setattr(build_mod, "THREE_DIR", viewer_dir / "static" / "three")
     monkeypatch.setattr(build_mod, "CUBEMAPS_DIR", viewer_dir / "static" / "cubemaps")
     committed = build_mod._previous_blobs()
     build_mod.build()
@@ -101,3 +103,61 @@ def test_build_is_idempotent(build_mod, tmp_path, monkeypatch):
     assert (
         viewer_dir / "static" / "cubemaps" / "index.json"
     ).read_bytes() == first_index
+
+
+def _vendored(build_mod):
+    def read(path):
+        f = build_mod.THREE_DIR / path
+        return f.read_text(encoding="utf-8") if f.is_file() else None
+
+    return read
+
+
+def test_three_closure_is_vendored_and_bare(build_mod):
+    """Every three module the viewer imports is vendored, together with its own
+    imports, and each import in it is a bare specifier the inlined import map
+    defines: blob: module URLs cannot resolve relative imports."""
+    modules = build_mod.three_closure(_vendored(build_mod))
+    specs = {build_mod._three_specifier(p) for p in modules}
+    assert {"three", "three/addons/loaders/GLTFLoader.js"} <= specs
+    for path, source in modules.items():
+        found = [m.group(2) for m in build_mod._IMPORT_RE.finditer(source)]
+        assert set(found) <= specs, (path, found)
+    # Relative imports were found and rewritten, not just absent.
+    collada = modules["examples/jsm/loaders/ColladaLoader.js"]
+    assert "from 'three/addons/loaders/collada/ColladaParser.js'" in collada
+    assert 'from"three/build/three.core.min.js"' in modules[build_mod.THREE_ENTRY]
+
+
+def test_three_closure_refuses_what_it_cannot_inline(build_mod):
+    """A missing vendored file or an import the import map has no entry for
+    fails the build instead of producing a page that breaks offline."""
+    read = _vendored(build_mod)
+    with pytest.raises(SystemExit, match="vendor_three"):
+        build_mod.three_closure(
+            lambda p: None if p.endswith("GLTFLoader.js") else read(p)
+        )
+    with pytest.raises(SystemExit, match="three/webgpu"):
+        build_mod.three_closure(
+            lambda p: (
+                "import { X } from 'three/webgpu';\n"
+                if p.endswith("STLLoader.js")
+                else read(p)
+            )
+        )
+
+
+def test_viewer_html_loads_nothing_from_a_cdn(build_mod):
+    """The standalone page carries three.js inline: no CDN import map, and every
+    inlined module inflates to the vendored source with bare imports."""
+    html = build_mod.OUTPUT_HTML.read_text(encoding="utf-8")
+    assert "unpkg.com" not in html
+    assert 'type="importmap"' not in html
+    blobs = build_mod._previous_blobs()
+    modules = build_mod.three_closure(_vendored(build_mod))
+    assert {k for k in blobs if k.startswith("three:")} == {
+        f"three:{build_mod._three_specifier(p)}" for p in modules
+    }
+    for path, source in modules.items():
+        blob = blobs[f"three:{build_mod._three_specifier(path)}"]
+        assert gzip.decompress(base64.b64decode(blob)) == source.encode()

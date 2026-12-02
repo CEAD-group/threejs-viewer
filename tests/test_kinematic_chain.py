@@ -305,8 +305,8 @@ def _source_page(page, tmp_path):
     (tmp_path / "index.html").write_text(
         """<!doctype html><html><head>
 <script type="importmap">{"imports": {
-  "three": "https://unpkg.com/three@0.183.2/build/three.module.js",
-  "three/addons/": "https://unpkg.com/three@0.183.2/examples/jsm/"}}</script>
+  "three": "/viewer/static/three/build/three.module.min.js",
+  "three/addons/": "/viewer/static/three/examples/jsm/"}}</script>
 </head><body><script type="module">
 window.kc = await import('/viewer/viewer.js');
 </script></body></html>"""

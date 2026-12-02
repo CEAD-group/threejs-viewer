@@ -43,34 +43,6 @@ def viewer_client():
     client.disconnect()
 
 
-_CDN_ORIGIN = "https://unpkg.com"
-# One download per CDN module per test session: a few hundred page loads each
-# fetching three.js made intermittent unpkg errors fail release runs.
-_cdn_cache: dict[str, tuple[int, dict[str, str], bytes]] = {}
-
-
-def _serve_cdn_module(route):
-    url = route.request.url
-    if url not in _cdn_cache:
-        response = None
-        for attempt in range(4):
-            try:
-                response = route.fetch(timeout=30_000)
-            except Exception:
-                response = None
-            if response is not None and response.ok:
-                break
-            time.sleep(1 + 2 * attempt)
-        if response is None or not response.ok:
-            route.continue_()
-            return
-        headers = dict(response.headers)
-        headers["access-control-allow-origin"] = "*"
-        _cdn_cache[url] = (response.status, headers, response.body())
-    status, headers, body = _cdn_cache[url]
-    route.fulfill(status=status, headers=headers, body=body)
-
-
 if _has_playwright:
 
     @pytest.fixture()
@@ -83,7 +55,7 @@ if _has_playwright:
         """
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-        # Attach before navigation: module/CDN failures can prevent the viewer
+        # Attach before navigation: module failures can prevent the viewer
         # (and therefore the WebSocket) from ever being constructed.
         diagnostics = []
         page.on("pageerror", lambda error: diagnostics.append(f"pageerror: {error}"))
@@ -101,7 +73,6 @@ if _has_playwright:
                 else None
             ),
         )
-        page.route(f"{_CDN_ORIGIN}/**", _serve_cdn_module)
         viewer_path = viewer_client.viewer_path.resolve()
         # A local server answers at once, so keep #272's short handshake cutoff
         # here instead of the 65 s default meant for Firefox behind a proxy.

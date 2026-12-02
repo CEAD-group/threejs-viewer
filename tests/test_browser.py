@@ -5,6 +5,7 @@ import json
 import math
 import struct
 import time
+import urllib.parse
 
 import numpy as np
 import pytest
@@ -3527,8 +3528,8 @@ def test_environment_map_falls_back_to_module_static_dir(page, tmp_path):
     (tmp_path / "index.html").write_text(
         """<!doctype html><html><head>
 <script type="importmap">{"imports": {
-  "three": "https://unpkg.com/three@0.183.2/build/three.module.js",
-  "three/addons/": "https://unpkg.com/three@0.183.2/examples/jsm/"}}</script>
+  "three": "/viewer/static/three/build/three.module.min.js",
+  "three/addons/": "/viewer/static/three/examples/jsm/"}}</script>
 </head><body style="margin:0"><div id="c" style="width:400px;height:300px"></div>
 <script type="module">
 const { ThreeJSViewer } = await import('/viewer/viewer.js');
@@ -10937,6 +10938,65 @@ def test_ws_host_param_routes_websocket_and_blobs_to_one_host(page):
         client.disconnect()
 
 
+def _block_external_hosts(page):
+    """Abort every request to a host other than this machine; returns their URLs.
+
+    The predicate runs in Python, so every request waits while the test thread
+    blocks (settle, Event.wait); pump with page calls or unroute before that.
+    """
+    blocked = []
+
+    def external(url):
+        host = urllib.parse.urlsplit(url).hostname
+        return url.startswith(("http:", "https:")) and host not in (
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        )
+
+    def abort(route):
+        blocked.append(route.request.url)
+        route.abort()
+
+    page.route(external, abort)
+    return blocked
+
+
+@pytest.mark.browser
+def test_standalone_viewer_renders_without_network(viewer_client, page):
+    """viewer.html inlines three.js, so it initialises and renders with every
+    request off this machine refused, and makes none (#375: production runs
+    offline, so there is no CDN fallback)."""
+    blocked = _block_external_hosts(page)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(
+        f"{viewer_client.viewer_path.resolve().as_uri()}?ws_port={viewer_client.port}",
+        timeout=90_000,
+    )
+    assert page.evaluate(
+        "async () => (await window.threejsViewerReady) === window.threejsViewer"
+    )
+    assert viewer_client._connected_event.wait(timeout=120), errors
+    viewer_client.add_sphere("offline", radius=1.0, color=0xFF0000)
+    settle(viewer_client)
+    frames(page)
+    redness = page.evaluate(
+        "() => { const v = window.threejsViewer;"
+        " v._renderer.render(v._scene, v._camera);"
+        " const gl = v._renderer.getContext();"
+        " const p = v._camera.position.clone().set(0, 0, 0).project(v._camera);"
+        " const px = new Uint8Array(4);"
+        " gl.readPixels(Math.round((p.x + 1) / 2 * gl.drawingBufferWidth),"
+        "               Math.round((p.y + 1) / 2 * gl.drawingBufferHeight),"
+        "               1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);"
+        " return px[0] - (px[1] + px[2]) / 2; }"
+    )
+    assert redness > 60, redness
+    assert not blocked, blocked
+    assert not errors, errors
+
+
 # --- Firefox smoke test: sidecar fetch from a file:// page (issue #187) ---
 
 
@@ -10980,10 +11040,16 @@ def test_firefox_file_page_loads_binary_asset(viewer_client, playwright):
         page.on(
             "requestfailed", lambda r: log.append(f"requestfailed: {r.url} {r.failure}")
         )
+        # Offline as in production: the inlined three.js must load from blob: URLs.
+        blocked = _block_external_hosts(page)
         viewer_path = viewer_client.viewer_path.resolve()
         page.goto(
             f"{viewer_path.as_uri()}?ws_port={viewer_client.port}", timeout=90_000
         )
+        page.evaluate("async () => { await window.threejsViewerReady; }")
+        # Routed requests wait on this thread, which blocks below; the sidecar is local.
+        page.unroute_all()
+        assert not blocked, blocked
         assert viewer_client._connected_event.wait(timeout=120), (
             "Firefox did not connect to the WebSocket server; page log:\n"
             + "\n".join(log[-40:])

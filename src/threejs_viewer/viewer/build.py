@@ -7,6 +7,8 @@ Source files (edit these):
   - template.html  — HTML template for UI controls
   - static/cubemaps/<name>/ — cubemap face sets (px..nz as .hdr, .png or .jpg)
   - static/draco/  — vendored Draco glTF decoder (wasm + emscripten wrapper)
+  - static/three/  — vendored three.js modules the viewer imports
+                     (refresh with tools/vendor_three.py)
 
 Generated file (do not edit):
   - ../viewer.html — standalone file for file:// usage with everything inlined
@@ -20,6 +22,7 @@ import base64
 import gzip
 import io
 import json
+import posixpath
 import re
 from pathlib import Path
 
@@ -27,8 +30,11 @@ VIEWER_DIR = Path(__file__).parent
 OUTPUT_HTML = VIEWER_DIR.parent / "viewer.html"
 STATIC_DIR = VIEWER_DIR / "static"
 DRACO_DIR = STATIC_DIR / "draco"
+THREE_DIR = STATIC_DIR / "three"
 
 THREE_VERSION = "0.183.2"
+# The minified build keeps viewer.html ~300 KB smaller; addons ship unminified.
+THREE_ENTRY = "build/three.module.min.js"
 CUBEMAP_FACES = ["px", "nx", "py", "ny", "pz", "nz"]
 
 
@@ -56,7 +62,8 @@ def _gzip_b64(raw: bytes, previous: str | None = None) -> str:
 
 def _previous_blobs() -> dict:
     """The gzip+base64 blobs inlined in the committed viewer.html, keyed by
-    slot: ``draco.wasm``, ``draco.wrapper`` and ``cubemap.<name>.<face>``."""
+    slot: ``draco.wasm``, ``draco.wrapper``, ``cubemap.<name>.<face>`` and
+    ``three:<specifier>``."""
     try:
         html = OUTPUT_HTML.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -71,6 +78,8 @@ def _previous_blobs() -> dict:
     ):
         for face in re.finditer(r"(\w+): '([^']*)'", m.group(2)):
             blobs[f"cubemap.{m.group(1)}.{face.group(1)}"] = face.group(2)
+    for m in re.finditer(r"^    '(three(?:/[^']*)?)': '([^']*)',?$", html, re.M):
+        blobs[f"three:{m.group(1)}"] = m.group(2)
     return blobs
 
 
@@ -124,6 +133,99 @@ def _read_draco_b64(previous: dict) -> dict:
     }
 
 
+# Import/export-from statements start a line or follow `;`, unlike doc-comment examples.
+_IMPORT_RE = re.compile(
+    r"""(?:^|;)[ \t]*(?:import\s*|(?:import|export)\b[^;'"]*?\bfrom\s*)(["'])([^"']+)\1""",
+    re.M,
+)
+
+
+def _three_specifier(path: str) -> str:
+    """Import-map key for a path in the three package."""
+    if path == THREE_ENTRY:
+        return "three"
+    if path.startswith("examples/jsm/"):
+        return "three/addons/" + path[len("examples/jsm/") :]
+    return "three/" + path
+
+
+def _three_path(specifier: str) -> str | None:
+    """Path in the three package for a bare specifier the viewer may import."""
+    if specifier == "three":
+        return THREE_ENTRY
+    if specifier.startswith("three/addons/"):
+        return "examples/jsm/" + specifier[len("three/addons/") :]
+    return None
+
+
+def three_closure(read) -> dict[str, str]:
+    """The three.js modules viewer.js and controls.js import, transitively.
+
+    ``read(path)`` returns the text of a path in the three package, or None.
+    Returns {package path: source} with every import rewritten to its bare
+    import-map specifier, since a module loaded from a blob: URL cannot
+    resolve a relative import.
+    """
+    todo = []
+    for name in ("viewer.js", "controls.js"):
+        source = (VIEWER_DIR / name).read_text(encoding="utf-8")
+        todo += [
+            p
+            for m in _IMPORT_RE.finditer(source)
+            if (p := _three_path(m.group(2))) is not None
+        ]
+    modules = {}
+    while todo:
+        path = todo.pop()
+        if path in modules:
+            continue
+        source = read(path)
+        if source is None:
+            raise SystemExit(
+                f"three/{path} is not vendored in {THREE_DIR}; "
+                "run tools/vendor_three.py"
+            )
+
+        def rewrite(m, path=path):
+            target = m.group(2)
+            if target.startswith("."):
+                dep = posixpath.normpath(
+                    posixpath.join(posixpath.dirname(path), target)
+                )
+            else:
+                dep = _three_path(target)
+                if dep is None:
+                    raise SystemExit(f"three/{path} imports unsupported {target!r}")
+            todo.append(dep)
+            start, end = m.span(2)
+            return (
+                m.group(0)[: start - m.start()]
+                + _three_specifier(dep)
+                + m.group(0)[end - m.start() :]
+            )
+
+        modules[path] = _IMPORT_RE.sub(rewrite, source)
+    return dict(sorted(modules.items()))
+
+
+def _read_three_b64(previous: dict) -> dict:
+    """gzip+base64 each vendored three.js module, keyed by import-map specifier.
+
+    The page inflates them into blob: URLs and an import map before it
+    inserts the viewer module, so viewer.html needs no network (#375).
+    """
+
+    def read(path):
+        f = THREE_DIR / path
+        return f.read_text(encoding="utf-8") if f.is_file() else None
+
+    out = {}
+    for path, source in three_closure(read).items():
+        spec = _three_specifier(path)
+        out[spec] = _gzip_b64(source.encode("utf-8"), previous.get(f"three:{spec}"))
+    return out
+
+
 def build():
     js_content = (VIEWER_DIR / "viewer.js").read_text(encoding="utf-8")
     controls_content = (VIEWER_DIR / "controls.js").read_text(encoding="utf-8")
@@ -132,6 +234,7 @@ def build():
     previous = _previous_blobs()
     cubemaps = _read_cubemaps_b64(previous)
     draco_data = _read_draco_b64(previous)
+    three_data = _read_three_b64(previous)
 
     # Strip the local controls.js import from viewer.js (we inline it instead).
     js_content = re.sub(
@@ -183,6 +286,13 @@ def build():
         "};"
     )
 
+    # three.js modules, gzip+base64, keyed by import-map specifier.
+    three_js = (
+        "const THREE_MODULES = {\n"
+        + ",\n".join(f"    '{spec}': '{b64}'" for spec, b64 in three_data.items())
+        + "\n};"
+    )
+
     # Escape backticks and ${} in template for JS template literal
     html_escaped = (
         html_template.replace("\\", "\\\\").replace("`", "\\`").replace("${", "\\${")
@@ -208,18 +318,11 @@ def build():
         #viewer-container {{ width: 100%; height: 100%; }}
 {css_indented}
     </style>
-    <script type="importmap">
-    {{
-        "imports": {{
-            "three": "https://unpkg.com/three@{THREE_VERSION}/build/three.module.js",
-            "three/addons/": "https://unpkg.com/three@{THREE_VERSION}/examples/jsm/"
-        }}
-    }}
-    </script>
 </head>
 <body>
     <div id="viewer-container"></div>
-    <script type="module">
+    <!-- The viewer module, inserted by the loader below once three.js is mapped. -->
+    <script type="text/x-threejs-viewer-module" id="threejs-viewer-module">
 {cubemap_js}
 
 {draco_js}
@@ -240,6 +343,34 @@ window.threejsViewer = new ThreeJSViewer(container, {{
     // A host page can set options before this script runs, e.g. the VS Code
     // extension's previews: window.threejsViewerOptions = {{ autoConnect: false }}.
     ...(window.threejsViewerOptions || {{}})
+}});
+dispatchEvent(new Event('threejs-viewer-ready'));
+    </script>
+    <script>
+// three.js {THREE_VERSION}, inlined so the page works offline (#375).
+{three_js}
+
+// The import map must precede every module script and inflating is async, so the
+// viewer module is inserted last; hosts await window.threejsViewerReady for it.
+window.threejsViewerReady = new Promise((resolve, reject) => {{
+    addEventListener('threejs-viewer-ready', () => resolve(window.threejsViewer), {{ once: true }});
+    const inflate = async (b64) => {{
+        const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+        return new Blob([await new Response(stream).arrayBuffer()], {{ type: 'text/javascript' }});
+    }};
+    Promise.all(Object.entries(THREE_MODULES).map(async ([spec, b64]) =>
+        [spec, URL.createObjectURL(await inflate(b64))]
+    )).then((entries) => {{
+        const map = document.createElement('script');
+        map.type = 'importmap';
+        map.textContent = JSON.stringify({{ imports: Object.fromEntries(entries) }});
+        document.head.append(map);
+        const main = document.createElement('script');
+        main.type = 'module';
+        main.textContent = document.getElementById('threejs-viewer-module').textContent;
+        document.body.append(main);
+    }}).catch(reject);
 }});
     </script>
 </body>

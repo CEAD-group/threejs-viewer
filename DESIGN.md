@@ -32,7 +32,7 @@ The idea is that a user opens a single persistent viewer instance, and that whil
 **2. No Build Step Required**
 
 The viewer source files live in `src/threejs_viewer/viewer/` (JS module, CSS, HTML template, cubemap images). A build script (`viewer/build.py`) inlines everything into a self-contained `viewer.html`:
-- Uses ES modules with import maps pointing to CDN
+- Uses ES modules; three.js is vendored and inlined, so the file works offline
 - No npm, webpack, or bundler needed
 - Just open the HTML file in any modern browser, or in a VS Code window with the built in simple webserver
 - The `ThreeJSViewer` class can also be embedded into any page as an ES module
