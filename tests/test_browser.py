@@ -4475,6 +4475,8 @@ def test_depth_cue_fog_rescopes_on_display_quality(
         viewer_client.set_depth_cue(fog=True)
         _wait_fog_state(viewer_page, {"worn": False, "line": True})
         viewer_client.set_display_quality("low")
+        # The fog state below already holds before the swap, so order on the swap.
+        settle(viewer_client)
     else:
         viewer_client.set_display_quality("low")
         settle(viewer_client)
@@ -4484,6 +4486,7 @@ def test_depth_cue_fog_rescopes_on_display_quality(
     state = _wait_fog_state(viewer_page, {"worn": False, "own": False, "line": True})
     assert state["isClay"] is True and state["clay"] is False
     viewer_client.set_display_quality("high")
+    settle(viewer_client)
     state = _wait_fog_state(viewer_page, {"worn": False, "own": False, "line": True})
     assert state["isClay"] is False
     viewer_client.set_depth_cue(fog=False)
