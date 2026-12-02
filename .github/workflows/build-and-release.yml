@@ -82,14 +82,14 @@ jobs:
         run: node --test vscode-extension/test
 
   test-browser:
-    name: test-browser (${{ matrix.shard }}/6)
+    name: test-browser (${{ matrix.shard }}/10)
     runs-on: ubuntu-24.04  # Playwright has no browser builds for 26.04 yet
     strategy:
       # Let every shard finish so one failure does not hide the others.
       fail-fast: false
       matrix:
         # Keep in sync with the N in --shard below.
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -119,17 +119,15 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
 
+      # No --with-deps: the runner image already has the browser libraries, and the
+      # extra apt fonts it adds took over 3 minutes to fetch on some runners.
       - name: Install Playwright browsers
         if: steps.playwright-cache.outputs.cache-hit != 'true'
-        run: uv run playwright install --with-deps chromium firefox
-
-      - name: Install Playwright system dependencies
-        if: steps.playwright-cache.outputs.cache-hit == 'true'
-        run: uv run playwright install-deps chromium firefox
+        run: uv run playwright install chromium firefox
 
       - name: Run browser tests
         # The shard is a deterministic hash split, so every test runs in exactly one job.
-        run: uv run pytest -m browser -v --shard ${{ matrix.shard }}/6 -n 4 --dist worksteal --durations=15
+        run: uv run pytest -m browser -v --shard ${{ matrix.shard }}/10 -n 2 --dist worksteal --durations=15
 
   build-and-publish:
     needs: [test, test-browser]
