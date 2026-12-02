@@ -4183,7 +4183,15 @@ def test_set_orbit_pivot(viewer_client, viewer_page):
     pivot = viewer_page.evaluate(_PIVOT_STATE_JS)["target"]
     assert pivot == pytest.approx([0.5, 0.25, 0.0])
 
-    for bad in ("[NaN, 0, 0]", "[1, 2]", "{x: 1, y: Infinity, z: 0}", "null"):
+    bad_points = (
+        "[NaN, 0, 0]",
+        "[1, 2]",
+        "Array(3)",
+        "[1, 2, undefined]",
+        "{x: 1, y: Infinity, z: 0}",
+        "null",
+    )
+    for bad in bad_points:
         js = f"() => window.threejsViewer.setOrbitPivot({bad})"
         assert viewer_page.evaluate(js) is False, bad
         assert viewer_page.evaluate(_PIVOT_STATE_JS)["target"] == pivot, bad

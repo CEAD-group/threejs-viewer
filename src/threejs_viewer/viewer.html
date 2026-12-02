@@ -3432,7 +3432,8 @@ function lodNodeSize(lod, i) {
  * @returns {[number, number, number] | null}
  */
 function vec3Tuple(v) {
-    if (Array.isArray(v) && v.length === 3 && v.every(Number.isFinite)) {
+    // Index explicitly: every() skips the holes of a sparse array such as Array(3).
+    if (Array.isArray(v) && v.length === 3 && [0, 1, 2].every((i) => Number.isFinite(v[i]))) {
         return [v[0], v[1], v[2]];
     }
     if (v && Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z)) {
@@ -28618,9 +28619,12 @@ class ThreeJSViewer {
     /**
      * Move the orbit pivot to a world point, as a click-to-pivot does: the
      * camera keeps its position and orientation (the image does not move),
-     * the pivot marker flashes, camera-change listeners fire, and the next
-     * orbit turns about the point. Unlike `setCameraPose({target})`, the view
-     * is not re-aimed at the point.
+     * the pivot marker flashes and camera-change listeners fire. Unlike
+     * `setCameraPose({target})`, the view is not re-aimed at the point.
+     *
+     * The next left press without Shift, Ctrl or Cmd (a touch included) picks
+     * its own pivot as usual and replaces this one; to override that pick,
+     * call this from a `pointerdown` listener that runs after the viewer's.
      *
      * Returns false and changes nothing when the point is not three finite
      * numbers, or when rotation is off (`setNavigation({rotate: false})`, the
