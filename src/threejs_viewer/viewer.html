@@ -30185,7 +30185,6 @@ class ThreeJSViewer {
 
 // Standalone instantiation
 const container = document.getElementById('viewer-container');
-try {
 window.threejsViewer = new ThreeJSViewer(container, {
     htmlTemplate: HTML_TEMPLATE,
     cubemapData: CUBEMAPS['paul-lobe-haus'].faces,
@@ -30197,12 +30196,7 @@ window.threejsViewer = new ThreeJSViewer(container, {
     // extension's previews: window.threejsViewerOptions = { autoConnect: false }.
     ...(window.threejsViewerOptions || {})
 });
-} catch (err) {
-    // Rejects threejsViewerReady (no WebGL, for example) instead of leaving it pending.
-    dispatchEvent(new CustomEvent('threejs-viewer-error', { detail: err }));
-    throw err;
-}
-dispatchEvent(new Event('threejs-viewer-ready'));
+//# sourceURL=threejs-viewer.js
     </script>
     <script>
 // three.js 0.183.2, inlined so the page works offline (#375).
@@ -30247,41 +30241,26 @@ const THREE_MODULES = {
 };
 
 // The import map must precede every module script and inflating is async, so the
-// viewer module is inserted last; hosts await window.threejsViewerReady for it.
-// It rejects when the viewer cannot start: a constructor error, a module that fails
-// to fetch, or a parse or import-resolution error, which only reaches window.onerror.
-window.threejsViewerReady = new Promise((resolve, reject) => {
-    const onWindowError = (e) => {
-        if (e.filename === location.href) reject(e.error ?? new Error(e.message));
-    };
-    const settle = (fn) => (arg) => {
-        removeEventListener('error', onWindowError);
-        fn(arg);
-    };
-    resolve = settle(resolve);
-    reject = settle(reject);
-    addEventListener('error', onWindowError);
-    addEventListener('threejs-viewer-ready', () => resolve(window.threejsViewer), { once: true });
-    addEventListener('threejs-viewer-error', (e) => reject(e.detail), { once: true });
+// viewer module is imported last; hosts await window.threejsViewerReady for it.
+// import() rejects only on the viewer's own fetch, parse, resolution or constructor
+// errors, so a failing host script cannot reject it (#381).
+window.threejsViewerReady = (async () => {
     const inflate = async (b64) => {
         const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
         const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
         return new Blob([await new Response(stream).arrayBuffer()], { type: 'text/javascript' });
     };
-    Promise.all(Object.entries(THREE_MODULES).map(async ([spec, b64]) =>
+    const entries = await Promise.all(Object.entries(THREE_MODULES).map(async ([spec, b64]) =>
         [spec, URL.createObjectURL(await inflate(b64))]
-    )).then((entries) => {
-        const map = document.createElement('script');
-        map.type = 'importmap';
-        map.textContent = JSON.stringify({ imports: Object.fromEntries(entries) });
-        document.head.append(map);
-        const main = document.createElement('script');
-        main.type = 'module';
-        main.textContent = document.getElementById('threejs-viewer-module').textContent;
-        main.onerror = () => reject(new Error('threejs-viewer: the viewer module failed to load'));
-        document.body.append(main);
-    }).catch(reject);
-});
+    ));
+    const map = document.createElement('script');
+    map.type = 'importmap';
+    map.textContent = JSON.stringify({ imports: Object.fromEntries(entries) });
+    document.head.append(map);
+    const source = document.getElementById('threejs-viewer-module').textContent;
+    await import(URL.createObjectURL(new Blob([source], { type: 'text/javascript' })));
+    return window.threejsViewer;
+})();
     </script>
 </body>
 </html>
