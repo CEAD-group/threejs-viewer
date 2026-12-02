@@ -4475,6 +4475,8 @@ def test_depth_cue_fog_rescopes_on_display_quality(
         viewer_client.set_depth_cue(fog=True)
         _wait_fog_state(viewer_page, {"worn": False, "line": True})
         viewer_client.set_display_quality("low")
+        # The fog state below already holds before the swap, so order on the swap.
+        settle(viewer_client)
     else:
         viewer_client.set_display_quality("low")
         settle(viewer_client)
@@ -4484,6 +4486,7 @@ def test_depth_cue_fog_rescopes_on_display_quality(
     state = _wait_fog_state(viewer_page, {"worn": False, "own": False, "line": True})
     assert state["isClay"] is True and state["clay"] is False
     viewer_client.set_display_quality("high")
+    settle(viewer_client)
     state = _wait_fog_state(viewer_page, {"worn": False, "own": False, "line": True})
     assert state["isClay"] is False
     viewer_client.set_depth_cue(fog=False)
@@ -6225,17 +6228,15 @@ def test_follow_path_survives_mesh_add_that_lands_after_it(viewer_client, viewer
         "() => window.threejsViewer._followPaths.has('fp_late')"
     )
 
-    viewer_client.delete("fp_late")
-    settle(viewer_client)
-    assert not viewer_page.evaluate(
-        "() => window.threejsViewer._followPaths.has('fp_late')"
-    )
-
-    # clear() empties the track map too (issue #85).
+    # Deleting one object drops only its own track; clear() drops the rest (#85).
     viewer_client.add_box("fp_b")
     viewer_client.set_follow_path("fp_b", **path)
     settle(viewer_client)
-    assert viewer_page.evaluate("() => window.threejsViewer._followPaths.size") == 1
+    viewer_client.delete("fp_late")
+    settle(viewer_client)
+    assert viewer_page.evaluate(
+        "() => [...window.threejsViewer._followPaths.keys()]"
+    ) == ["fp_b"]
     viewer_client.clear()
     settle(viewer_client)
     assert viewer_page.evaluate("() => window.threejsViewer._followPaths.size") == 0
@@ -11925,6 +11926,40 @@ _RENDER_STATE_JS = """() => {
 }"""
 
 
+def _check_first_resumed_tick(page, resume_js):
+    """Capture the first tick in the browser, even if several frames pass before Python polls."""
+    page.evaluate(
+        """() => {
+            const v = window.threejsViewer;
+            const original = v._resetFrameClocks;
+            const before = v.getAnimationState().time;
+            const started = performance.now();
+            let resetTime = null;
+            window.__firstResumedTick = null;
+            v._resetFrameClocks = function () {
+                original.call(this);
+                resetTime = this._lastAnimationUpdate;
+            };
+            const off = v.onAnimationTime(state => {
+                off();
+                v._resetFrameClocks = original;
+                window.__firstResumedTick = {
+                    reset: resetTime !== null && resetTime >= started,
+                    jump: state.time - before,
+                    elapsed: (v._lastAnimationUpdate - resetTime) / 1000,
+                };
+            });
+            %s
+        }"""
+        % resume_js
+    )
+    tick = page.wait_for_function(
+        "() => window.__firstResumedTick", timeout=10_000
+    ).json_value()
+    assert tick["reset"], f"stale playback clock after {resume_js}"
+    assert tick["jump"] == pytest.approx(min(tick["elapsed"], 0.25)), tick
+
+
 @pytest.mark.browser
 def test_render_loop_skips_while_container_hidden(viewer_client, viewer_page):
     """A 0x0 (display:none) container renders nothing and holds the playback
@@ -11947,28 +11982,7 @@ def test_render_loop_skips_while_container_hidden(viewer_client, viewer_page):
     assert hidden["frame"] == before["frame"], "rendered while hidden"
     assert hidden["time"] == before["time"], "playback clock ran while hidden"
 
-    # Capture the first resumed tick in the browser, before CDP round trips
-    # and additional rendered frames can inflate the measured advance.
-    resumed = viewer_page.evaluate(
-        """() => new Promise(resolve => {
-            const v = window.threejsViewer;
-            const original = v._resetFrameClocks;
-            const before = v.getAnimationState().time;
-            let resetTime = null;
-            v._resetFrameClocks = function () {
-                original.call(this);
-                resetTime = this._lastAnimationUpdate;
-            };
-            const off = v.onAnimationTime(state => {
-                off();
-                v._resetFrameClocks = original;
-                resolve({reset: resetTime !== null,
-                         jump: state.time - before,
-                         elapsed: (v._lastAnimationUpdate - resetTime) / 1000});
-            });
-            v.container.style.display = '';
-        })"""
-    )
+    _check_first_resumed_tick(viewer_page, "v.container.style.display = '';")
     viewer_page.wait_for_function(
         "() => window.threejsViewer._containerHidden === false", timeout=2000
     )
@@ -11976,8 +11990,6 @@ def test_render_loop_skips_while_container_hidden(viewer_client, viewer_page):
     shown = viewer_page.evaluate(_RENDER_STATE_JS)
     assert shown["frame"] > hidden["frame"], "rendering did not resume"
     assert shown["playing"] is True
-    assert resumed["reset"], "showing the container did not reset its playback clock"
-    assert resumed["jump"] == pytest.approx(min(resumed["elapsed"], 0.25)), resumed
 
 
 @pytest.mark.browser
@@ -12003,15 +12015,12 @@ def test_pause_resume_render_loop(viewer_client, viewer_page):
     assert paused["playing"] is True, "pause() must not flip the play state"
     assert "added_while_paused" in viewer_client.query_scene()["objects"]
 
-    viewer_page.evaluate(
-        "() => { const v = window.threejsViewer; v.resume(); v.resume(); }"
-    )
+    _check_first_resumed_tick(viewer_page, "v.resume(); v.resume();")
     frames(viewer_page, 3)
     resumed = viewer_page.evaluate(_RENDER_STATE_JS)
     assert viewer_page.evaluate("() => window.threejsViewer.isPaused()") is False
     assert resumed["frame"] > paused["frame"]
-    # Under the 0.6 s paused gap, with slack for slow frames on a loaded CI runner.
-    assert 0 < resumed["time"] - paused["time"] < 0.45, (paused, resumed)
+    assert resumed["time"] > paused["time"]
 
     # destroy() after pause() stays clean and resume() is then a no-op.
     assert viewer_page.evaluate(
@@ -13633,28 +13642,7 @@ def test_playback_clock_holds_while_off_screen(viewer_client, viewer_page):
     assert held["frame"] == before["frame"], "rendered while off-screen"
     assert held["time"] == before["time"], "playback clock ran while off-screen"
     assert held["playing"] is True
-    resumed = viewer_page.evaluate(
-        """() => new Promise(resolve => {
-            const v = window.threejsViewer;
-            const original = v._resetFrameClocks;
-            const before = v.getAnimationState().time;
-            let resetTime = null;
-            v._resetFrameClocks = function () {
-                original.call(this);
-                resetTime = this._lastAnimationUpdate;
-            };
-            const off = v.onAnimationTime(state => {
-                off();
-                v._resetFrameClocks = original;
-                resolve({reset: resetTime !== null,
-                         jump: state.time - before,
-                         elapsed: (v._lastAnimationUpdate - resetTime) / 1000});
-            });
-            v.container.style.transform = '';
-        })"""
-    )
-    assert resumed["reset"], "coming back into view did not reset the playback clock"
-    assert resumed["jump"] == pytest.approx(min(resumed["elapsed"], 0.25)), resumed
+    _check_first_resumed_tick(viewer_page, "v.container.style.transform = '';")
     frames(viewer_page, 3)
     assert viewer_page.evaluate(_RENDER_STATE_JS)["frame"] > held["frame"]
 
