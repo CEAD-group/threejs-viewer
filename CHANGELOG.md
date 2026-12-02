@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.0.84
+
+### Orbit about the hovered polyline point (#377, #378)
+
+- A left press on a hovered line or tube now pivots on the interpolated spine point the hover marker shows, instead of the bead surface or floor behind it. The camera does not move at the press. Component, grid and bounds pivots are unchanged elsewhere, and pan-only navigation still never moves the pivot.
+- New `viewer.setOrbitPivot(point)` moves the pivot without moving the camera, as a click-to-pivot does. It takes `[x, y, z]` or any `{x, y, z}`, and returns `false` without changing anything for invalid input or while rotation is off. The next left press without Shift, Ctrl or Cmd picks its own pivot and replaces it. `hasFeature('orbit_pivot')` marks it.
+
+### Standalone viewer.html works offline (#375, #379)
+
+- `viewer.html` no longer loads three.js from unpkg. The three.js 0.183.2 modules the viewer uses are vendored under `viewer/static/three/` (refreshed with `tools/vendor_three.py`) and inlined into the page, so it opens from `file://` with no network. The file grows from 1.9 MB to 2.4 MB.
+- Pages that host `viewer.html` (an iframe, the VS Code preview) see the viewer created after `load`. `window.threejsViewerReady` resolves to it, and rejects when the viewer cannot start (no WebGL, a module that fails to load). The VS Code preview awaits it and reports a failed start.
+- Embedders that import `viewer/viewer.js` with their own import map are unaffected. They can point that map at the shipped `viewer/static/three/build/three.module.min.js` and `viewer/static/three/examples/jsm/`.
+
 ## 0.0.83
 
 ### Volume-preserving bead ends, now the default (#374)
