@@ -301,6 +301,7 @@ nothing. The clock stays absolute, and `getAnimationState().window` reports the 
 
 A second scrubber can call `viewer.previewAnimationJoints(seconds)` during a drag to pose
 articulated objects at that time. The playback clock, camera and path reveal stay in place.
+If playback is running, the next playback tick replaces the preview with the pose at the playhead.
 Call `viewer.seekAnimationTime(seconds)` on release to move the whole animation there.
 `hasFeature('preview_animation_joints')` detects support.
 
