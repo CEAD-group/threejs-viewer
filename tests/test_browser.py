@@ -8611,11 +8611,11 @@ def test_gizmo_projection_tweens_at_constant_target_scale(viewer_page):
 @pytest.mark.browser
 def test_frame_gizmo_bubble_positions_clicks_and_clear(viewer_client, viewer_page):
     page = viewer_page
+    page.emulate_media(reduced_motion="reduce")
     for rotation, camera, bubble, direction in (
         ([[0, -1, 0], [1, 0, 0], [0, 0, 1]], [3, 5, 4], "posX", [0, 1, 0]),
         ([1, 0, 0, 0], [4, 3, -5], "posZ", [0, 0, -1]),
         (np.diag([-1, 1, 1]), [-5, 3, 4], "posX", [-1, 0, 0]),
-        (None, [5, 3, 4], "posX", [1, 0, 0]),
     ):
         viewer_client.set_camera(
             position=camera, target=[0, 0, 0], up=[0, 0, 1], projection="perspective"
@@ -8624,9 +8624,7 @@ def test_frame_gizmo_bubble_positions_clicks_and_clear(viewer_client, viewer_pag
         settle(viewer_client)
         frames(page)
         label = page.locator(".tjsv-view-frame")
-        assert label.is_visible() == (rotation is not None)
-        if rotation is not None:
-            assert label.inner_text() == "G54"
+        assert label.is_visible() and label.inner_text() == "G54"
         # Click the screen position independently predicted from the work axis.
         xy = page.evaluate(
             """([axis, bubble]) => {
@@ -8641,12 +8639,52 @@ def test_frame_gizmo_bubble_positions_clicks_and_clear(viewer_client, viewer_pag
         )
         assert xy[2] == bubble
         page.mouse.click(*xy[:2])
-        _wait_view_tween_done(page)
         actual = page.evaluate("""() => {
             const v = window.threejsViewer;
             return v._camera.position.clone().sub(v._controls.target).normalize().toArray();
         }""")
         assert actual == pytest.approx(direction, abs=1e-6)
+
+    result = page.evaluate("""() => {
+        const v = window.threejsViewer;
+        v.setViewHelperFrame(null);
+        return [v.hasFeature('view_helper_frame'), v._viewFrameLabel.hidden, v._controls._orbitLevel];
+    }""")
+    assert result == [True, True, None]
+
+
+@pytest.mark.browser
+def test_work_frame_respects_free_orbit_tracking_and_explicit_view(viewer_page):
+    result = viewer_page.evaluate("""() => {
+        const v = window.threejsViewer;
+        v.setViewHelperFrame([1,0,0,0], 'G55');
+        v._setOrbitMode('free');
+        v._gizmoAxisClick('right');
+        const free = v._controls._orbitLevel;
+        v._setOrbitMode('turntable');
+        v.setCameraTracking('lookat', 'part');
+        v._gizmoAxisClick('top');
+        const tracked = v._controls._orbitLevel;
+        v.setView('front', {animate:false});
+        return [free, tracked, v._orthoAutoEntered, v.getProjection()];
+    }""")
+    assert result == [None, None, False, "orthographic"]
+
+
+@pytest.mark.browser
+def test_new_python_connection_clears_previous_protocol_frame(viewer_page):
+    viewer_page.evaluate("""async () => {
+        const v = window.threejsViewer;
+        await v.handleMessage({type:'set_view_helper_frame', rotation:[1,0,0,0], label:'G55'});
+        const ws = v._ws;
+        const closed = new Promise(resolve => ws.addEventListener('close', resolve, {once:true}));
+        ws.close();
+        await closed;
+        window.dispatchEvent(new Event('online'));
+    }""")
+    viewer_page.wait_for_function(
+        "window.threejsViewer.isConnected() && window.threejsViewer._viewFrameLabel.hidden"
+    )
 
 
 @pytest.mark.browser

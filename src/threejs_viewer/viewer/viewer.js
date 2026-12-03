@@ -46,6 +46,7 @@ const VIEWER_FEATURES = Object.freeze([
     'world_to_canvas',
     'clipping_state',
     'animation_window',
+    'view_helper_frame',
     'orbit_pivot',
 ]);
 
@@ -19680,6 +19681,7 @@ export class ThreeJSViewer {
         /** @type {{start: number, fromPos: THREE.Vector3, toPos: THREE.Vector3, fromTarget: THREE.Vector3, toTarget: THREE.Vector3, fromZoom: number, toZoom: number | null} | null} */
         this._frameTween = null;
         this._viewHelperFrame = new THREE.Matrix3();
+        this._protocolViewFrame = false;
         this._viewFrameLabel = /** @type {HTMLElement|null} */ (this.el.querySelector('.tjsv-view-frame'));
         this._viewHelper = new ViewHelper(this._camera, this._renderer.domElement);
         this._viewHelper.center = this._controls.target;
@@ -23341,6 +23343,7 @@ export class ThreeJSViewer {
             }
 
             ws.onopen = () => {
+                if (this._protocolViewFrame) this.setViewHelperFrame(null);
                 clearTimeout(this._handshakeTimeout);
                 opened = true;
                 this._lastConnectError = null;
@@ -25519,6 +25522,7 @@ export class ThreeJSViewer {
                 break;
             case 'set_view_helper_frame':
                 this.setViewHelperFrame(data.rotation, data.label);
+                this._protocolViewFrame = data.rotation != null;
                 break;
             case 'set_view':
                 this.setView(data.name, { animate: data.animate !== false });
@@ -25921,6 +25925,7 @@ export class ThreeJSViewer {
         // clip times from `frame.clip_times` instead).
         this._resolveClipBindings();
 
+        if (this._trackMode !== 'off') this._controls.cancelOrbitLevel();
         this._controls.update();
         this._updateViewTween(frameNow);
         this._camController.updateProjectionTween(frameNow);
@@ -26503,11 +26508,13 @@ export class ThreeJSViewer {
             }
         }
         if (typeof label !== 'string') throw new TypeError('label must be a string');
+        this._protocolViewFrame = false;
         if (this._viewFrameLabel) {
             this._viewFrameLabel.textContent = rotation === null ? '' : label;
             this._viewFrameLabel.hidden = !this._viewFrameLabel.textContent;
         }
         if (frame.equals(this._viewHelperFrame)) return;
+        this._controls.cancelOrbitLevel();
         this._viewHelperFrame.copy(frame);
         this._orientViewHelper(this._viewHelper);
         if (this._gizmoAxisView) this._viewTween = null;
@@ -26530,6 +26537,7 @@ export class ThreeJSViewer {
      */
     setView(name, opts) {
         if (this._projectionTween) this._switchCamera(this._projectionTween.toOrtho);
+        if (VIEW_PRESETS[name] || name === 'home') this._orthoAutoEntered = false;
         this._setPresetView(name, opts?.animate !== false, null);
     }
 
@@ -26681,7 +26689,7 @@ export class ThreeJSViewer {
         // not reset the viewing distance; the persp→ortho switch already
         // matches scale, and re-fitting on every click yanked the camera out).
         this._setPresetView(view, animate, this._viewHelperFrame, now);
-        if (!this._viewHelperFrame.equals(new THREE.Matrix3())) this._controls.levelOnNextOrbit();
+        if (this._trackMode === 'off' && !this._viewHelperFrame.equals(new THREE.Matrix3())) this._controls.levelOnNextOrbit();
         this._gizmoAxisView = view;
     }
 
