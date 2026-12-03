@@ -8609,6 +8609,76 @@ def test_gizmo_projection_tweens_at_constant_target_scale(viewer_page):
 
 
 @pytest.mark.browser
+@pytest.mark.parametrize("gesture", ["pan", "wheel"])
+def test_input_interrupts_gizmo_turn_before_controls_use_the_lens(viewer_page, gesture):
+    result = viewer_page.evaluate(
+        """gesture => {
+        const v = window.threejsViewer;
+        const canvas = v.getCanvas(), rect = canvas.getBoundingClientRect();
+        const center = {clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2};
+        v.setCameraPose({position:[40000,-50000,30000], target:[0,0,0], fov:40, zoom:1.4});
+        const distance = () => v._camera.position.distanceTo(v._controls.target);
+        const start = distance();
+        v._gizmoAxisClick('right');
+        const now = v._viewTween.start + 1150;
+        v._updateViewTween(now);
+        v._camController.updateProjectionTween(now);
+        const before = distance();
+        const changes = [];
+        v.onCameraChange(c => changes.push(c));
+        v._emitCameraChange();
+        if (gesture === 'wheel') {
+            canvas.dispatchEvent(new WheelEvent('wheel', {...center, deltaY:100, cancelable:true}));
+        } else {
+            canvas.dispatchEvent(new PointerEvent('pointerdown', {...center, button:2, pointerId:23}));
+            window.dispatchEvent(new PointerEvent('pointerup', {...center, button:2, pointerId:23}));
+        }
+        v._emitCameraChange();
+        const after = {pose:v.getCameraPose(), distance:distance(), snap:v._gizmoAxisView,
+            moving:!!(v._projectionTween || v._viewTween), auto:v._orthoAutoEntered};
+        v._gizmoAxisClick('right');
+        return {start, before, after, next:v._gizmoAxisView,
+            transitioning:changes.map(c => c.transitioning)};
+    }""",
+        gesture,
+    )
+    assert (
+        result["before"] > 1e6
+    )  # beyond the normal wheel clamp while the lens is narrow
+    after = result["after"]
+    assert after["pose"]["projection"] == "perspective"
+    assert after["pose"]["fov"] == pytest.approx(40)
+    assert after["distance"] == pytest.approx(
+        result["start"] / (0.95 if gesture == "wheel" else 1)
+    )
+    assert not after["moving"] and not after["auto"] and after["snap"] is None
+    assert result["next"] == "right"
+    assert result["transitioning"] == [True, False]
+
+
+@pytest.mark.browser
+def test_ortho_flip_uses_the_preset_duration_and_preserves_manual_ortho(viewer_page):
+    result = viewer_page.evaluate("""() => {
+        const v = window.threejsViewer;
+        v.setProjection('orthographic');
+        v.setView('front');
+        const presetMs = v._viewTween.duration;
+        v._gizmoAxisClick('right');
+        v._updateViewTween(v._viewTween.start + presetMs);
+        v._gizmoAxisClick('right');
+        const flipMs = v._viewTween.duration, flip = v._gizmoAxisView;
+        v._updateViewTween(v._viewTween.start + flipMs / 2);
+        v.getCanvas().dispatchEvent(new WheelEvent('wheel', {deltaY:10}));
+        const interrupted = [v.getProjection(), v._gizmoAxisView, !!v._viewTween];
+        v._gizmoAxisClick('left');
+        return {presetMs, flipMs, flip, interrupted, next:v._gizmoAxisView};
+    }""")
+    assert result["flip"] == result["next"] == "left"
+    assert result["flipMs"] == result["presetMs"] < 1200
+    assert result["interrupted"] == ["orthographic", None, False]
+
+
+@pytest.mark.browser
 def test_frame_gizmo_bubble_positions_clicks_and_clear(viewer_client, viewer_page):
     page = viewer_page
     page.emulate_media(reduced_motion="reduce")

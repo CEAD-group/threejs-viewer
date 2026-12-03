@@ -10454,6 +10454,8 @@ class CameraController {
      */
     setLens(fov) {
         const v = this.v, cam = v._perspCamera;
+        // Zoom is fixed during this dolly, so it cancels in the ratio of
+        // the two effective slopes (tan(fov / 2) / zoom).
         const slope = Math.tan(THREE.MathUtils.degToRad(cam.fov / 2));
         const nextSlope = Math.tan(THREE.MathUtils.degToRad(fov / 2));
         const back = _orthoForward.set(0, 0, 1).applyQuaternion(cam.quaternion);
@@ -10471,7 +10473,7 @@ class CameraController {
         if (!v._projectionTween && v._isOrtho === toOrtho) return;
         const orbitFov = v._projectionTween?.orbitFov ?? v._perspCamera.fov;
         const orbitLens = Math.tan(THREE.MathUtils.degToRad(orbitFov / 2));
-        const parallelLens = Math.min(PARALLEL_LENS, orbitLens);
+        const parallelLens = Math.min(PARALLEL_LENS * v._perspCamera.zoom, orbitLens);
         if (v._isOrtho) {
             this.switch(false);
             this.setLens(THREE.MathUtils.radToDeg(2 * Math.atan(parallelLens)));
@@ -21248,7 +21250,7 @@ class ThreeJSViewer {
         // onCameraChange hooks and the view they last saw (pose, zoom, projection, canvas size).
         /** @type {Array<(change: any) => void>} */
         this._cameraHooks = [];
-        this._cameraSig = new Float64Array(15).fill(NaN);
+        this._cameraSig = new Float64Array(16).fill(NaN);
         this.el.appendChild(this._renderer.domElement);
         // GPU reset or driver eviction (issue #342). three.js re-initialises its
         // own state on restore; the loop stops meanwhile and GPU-generated data is rebuilt.
@@ -21522,14 +21524,11 @@ class ThreeJSViewer {
             if (this._gizmoHitTest(e).insideRect) {
                 e.stopImmediatePropagation();
             } else {
-                this._viewTween = null;
-                this._frameTween = null;
+                this._interruptCameraTweens();
             }
         }, true);
-        this._renderer.domElement.addEventListener('wheel', () => {
-            this._viewTween = null;
-            this._frameTween = null;
-        }, { passive: true, capture: true });
+        this._renderer.domElement.addEventListener('wheel', () => this._interruptCameraTweens(),
+            { passive: true, capture: true });
 
         // Hover feedback: highlight the sprite under the cursor + pointer
         // cursor + a native tooltip explaining what a click will do (the
@@ -22624,8 +22623,10 @@ class ThreeJSViewer {
      * so an overlay drawn from it (a scale bar, HTML labels) stays in step.
      * The payload is `getCameraPose()` plus `worldPerPixel`: world units per
      * CSS pixel, at the target under perspective and anywhere under
-     * orthographic. The frame after subscribing reports the current view.
-     * @param {(change: {position:{x:number,y:number,z:number}, target:{x:number,y:number,z:number}, up:{x:number,y:number,z:number}, fov:number|null, zoom:number, projection:CameraProjection, worldPerPixel:number}) => void} cb
+     * orthographic. During a gizmo turn or projection ease, transitioning is
+     * true. Save a pose when it becomes false. The first frame after subscribing
+     * reports the current view.
+     * @param {(change: {position:{x:number,y:number,z:number}, target:{x:number,y:number,z:number}, up:{x:number,y:number,z:number}, fov:number|null, zoom:number, projection:CameraProjection, worldPerPixel:number, transitioning:boolean}) => void} cb
      * @returns {() => void} unsubscribe
      */
     onCameraChange(cb) {
@@ -22668,7 +22669,7 @@ class ThreeJSViewer {
         const h = Math.max(1, this._renderer.domElement.clientHeight);
         if (cam.isPerspectiveCamera) {
             const dist = cam.position.distanceTo(this._controls.target);
-            return (2 * dist * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2))) / h;
+            return (2 * dist * Math.tan(THREE.MathUtils.degToRad(cam.getEffectiveFOV() / 2))) / h;
         }
         return (cam.top - cam.bottom) / cam.zoom / h;
     }
@@ -22678,13 +22679,15 @@ class ThreeJSViewer {
         const cam = /** @type {any} */ (this._camera);
         const p = cam.position, q = cam.quaternion, t = this._controls.target;
         const dom = this._renderer.domElement;
+        const transitioning = !!(this._projectionTween || (this._gizmoAxisView && this._viewTween));
         const now = [p.x, p.y, p.z, q.x, q.y, q.z, q.w, t.x, t.y, t.z, cam.zoom,
-            cam.isPerspectiveCamera ? cam.fov : -1, this._isOrtho ? 1 : 0, dom.clientWidth, dom.clientHeight];
+            cam.isPerspectiveCamera ? cam.fov : -1, this._isOrtho ? 1 : 0, dom.clientWidth, dom.clientHeight,
+            Number(transitioning)];
         const sig = this._cameraSig;
         let same = true;
         for (let i = 0; i < now.length; i++) if (sig[i] !== now[i]) { same = false; sig[i] = now[i]; }
         if (same) return;
-        const change = { ...this.getCameraPose(), worldPerPixel: this._worldPerPixelAtTarget() };
+        const change = { ...this.getCameraPose(), worldPerPixel: this._worldPerPixelAtTarget(), transitioning };
         for (const cb of this._cameraHooks.slice()) {
             try { cb(change); } catch (err) { console.error('camera change hook error', err); }
         }
@@ -28344,7 +28347,7 @@ class ThreeJSViewer {
         this._controls.cancelOrbitLevel();
         this._viewHelperFrame.copy(frame);
         this._orientViewHelper(this._viewHelper);
-        if (this._gizmoAxisView) this._viewTween = null;
+        if (this._gizmoAxisView && this._viewTween) this._interruptCameraTweens();
         this._gizmoAxisView = null;
         this._setGizmoHoverSprite(null);
         this._needsDraw = true;
@@ -28417,8 +28420,20 @@ class ThreeJSViewer {
             to: new THREE.Quaternion().setFromRotationMatrix(basis.lookAt(endDir, origin, endUp)),
             endUp,
             start: now,
-            duration: frame ? GIZMO_TURN_MS : VIEW_TWEEN_MS,
+            duration: frame && this._projectionTween ? GIZMO_TURN_MS : VIEW_TWEEN_MS,
         };
+    }
+
+    // Capture input before controls calculate pan or wheel deltas. Only a
+    // completed snap can keep its axis and flip on the next bubble click.
+    _interruptCameraTweens() {
+        const turningToAxis = this._viewTween && this._gizmoAxisView;
+        if (this._projectionTween || (turningToAxis && this._orthoAutoEntered)) {
+            this._switchCamera(false);
+        }
+        if (turningToAxis) this._gizmoAxisView = null;
+        this._viewTween = null;
+        this._frameTween = null;
     }
 
     /**

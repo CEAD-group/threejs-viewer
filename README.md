@@ -281,7 +281,9 @@ and Home, F and a double click on empty space frame without reorienting. JS: `vi
 
 `viewer.onCameraChange(cb)` reports each rendered frame in which the view changed (controls,
 damping, `set_camera`, framing, tweens, projection, resize) with the pose and `worldPerPixel`,
-so an overlay such as a scale bar follows the camera without polling.
+so an overlay such as a scale bar follows the camera without polling. When saving a view,
+wait for a change with `transitioning` false. During a gizmo turn the live pose can have a
+temporary narrow lens. Python's `get_camera()` also samples the view at the time of the request.
 
 `await viewer.whenObjectReady(id)` resolves once a blob-backed add (`add_*_binary`, models)
 has fetched and registered its object (false when it failed or was deleted), so an embedder
