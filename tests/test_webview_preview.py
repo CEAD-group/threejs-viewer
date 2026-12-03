@@ -43,18 +43,16 @@ def test_preview_stays_offline_and_accepts_binary_scene(page, tmp_path, legacy_l
     page.goto(html.as_uri())
     page.locator('body[data-preview="ready"]').wait_for()
     assert page.evaluate("window.threejsViewer._connectStarted") is False
-    page.evaluate("""() => window.postMessage({
-        type:'applyScene', key:'cell', ids:['point'], frame:false, messages:[
+    ready = page.evaluate("""async () => {
+        const dispatched = new Promise(resolve => window.addEventListener('message', resolve, {once:true}));
+        window.postMessage({type:'applyScene', key:'cell', ids:['point'], frame:false, messages:[
             {type:'add_points_binary', id:'point', numPoints:1,
              bytes:new Uint8Array(new Float32Array([1,2,3]).buffer)}
-        ]}, '*')""")
-    page.evaluate("""() => new Promise(resolve => {
-        function loaded() {
-            if (window.threejsViewer.getObject('point')) resolve();
-            else requestAnimationFrame(loaded);
-        }
-        loaded();
-    })""")
+        ]}, '*');
+        await dispatched;
+        return window.threejsViewer.whenObjectReady('point');
+    }""")
+    assert ready
     assert page.evaluate(
         "Array.from(window.threejsViewer.getObject('point').geometry.attributes.position.array)"
     ) == [1, 2, 3]
