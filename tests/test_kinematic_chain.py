@@ -461,6 +461,49 @@ def test_joints_channel_lerps_in_joint_space(viewer_client, viewer_page):
     assert math.isclose(y, 2 * math.sin(math.radians(30)), abs_tol=1e-6)
 
 
+@pytest.mark.browser
+@pytest.mark.parametrize("interpolation", ["linear", "hold"])
+def test_joint_preview_only_poses_the_chain(viewer_client, viewer_page, interpolation):
+    viewer_client.add_box("tip")
+    viewer_client.set_kinematic_chain("arm", _arm(), object_ids={"tip": "tip"})
+    viewer_client.add_points("path", np.zeros((10, 3), dtype=np.float32))
+    anim = Animation()
+    anim.set_frame_times(np.array([0.0, 0.25, 1.0]))
+    anim.set_joint_data({"arm": [[0], [30], [90]]}, interpolation=interpolation)
+    anim.set_draw_range_data(["path"], np.array([0.0, 0.3, 1.0]))
+    anim.set_camera_position(np.array([[6, 4, 3], [4, 6, 3], [2, 8, 3]]))
+    viewer_client.load_animation(anim, autoplay=False)
+    settle(viewer_client)
+    viewer_page.wait_for_function("window.threejsViewer.getAnimationState() !== null")
+    state = """() => {
+        const v = window.threejsViewer;
+        return [v.getAnimationState(), v.getCameraPose(), v._objects.get('path').geometry.drawRange.count];
+    }"""
+    viewer_page.evaluate("""() => {
+        const v = window.threejsViewer;
+        v.setAnimationWindow(0, 0.25);
+        v.seekAnimationTime(0);
+        window.seeks = 0;
+        v.onAnimationTime(() => window.seeks++);
+    }""")
+    before = viewer_page.evaluate(state)
+    viewer_page.evaluate("""() => {
+        const v = window.threejsViewer;
+        v.previewAnimationJoints(2);
+        v.previewAnimationJoints(0.625);
+    }""")
+    frames(viewer_page)
+    preview = _object_world_rowmajor(viewer_page, ["tip"])
+    assert viewer_page.evaluate(state) == before
+    assert viewer_page.evaluate("window.seeks") == 0
+    viewer_page.evaluate("window.threejsViewer.seekAnimationTime(0.625)")
+    assert _object_world_rowmajor(viewer_page, ["tip"]) == preview
+    assert viewer_page.evaluate("window.seeks") == 1
+    assert viewer_page.evaluate(state)[2] > before[2]
+    viewer_page.evaluate("window.threejsViewer.seekAnimationTime(0)")
+    assert _object_world_rowmajor(viewer_page, ["tip"]) != preview
+
+
 def test_set_kinematic_chain_refuses_unknown_format_and_units():
     client = ViewerClient()
     with pytest.raises(ValueError, match="format"):

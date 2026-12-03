@@ -299,6 +299,11 @@ clears it, and so does loading an animation; before an animation is loaded the c
 nothing. The clock stays absolute, and `getAnimationState().window` reports the window.
 `hasFeature('animation_window')` marks it.
 
+A second scrubber can call `viewer.previewAnimationJoints(seconds)` during a drag to pose
+articulated objects at that time. The playback clock, camera and path reveal stay in place.
+Call `viewer.seekAnimationTime(seconds)` on release to move the whole animation there.
+`hasFeature('preview_animation_joints')` detects support.
+
 Coplanar paths, such as a planned and a measured one, are ordered with `depth_offset` on
 `add_polyline` / `add_parametric_tube` (`depthOffset` on the messages): a depth bias toward
 the camera in world units, applied in the shader, so nothing moves on screen and native lines
