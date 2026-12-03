@@ -190,9 +190,11 @@ class ViewerControls extends THREE.EventDispatcher {
         this.mode = mode;
     }
 
+    cancelOrbitLevel() { this._orbitLevel = null; }
+
     /** A frame-relative side view keeps its roll until the next orbit gesture. */
     levelOnNextOrbit() {
-        this._orbitLevel = 'waiting';
+        if (this._effectiveMode() === 'turntable') this._orbitLevel = 'waiting';
     }
 
     /**
@@ -544,6 +546,7 @@ class ViewerControls extends THREE.EventDispatcher {
         const dPhi = this._rotDeltaPhi * alpha;
         this._rotDeltaTheta -= dTheta;
         this._rotDeltaPhi -= dPhi;
+        if ((this._dragMode || this._effectiveMode()) === 'free') this.cancelOrbitLevel();
         if (Math.abs(dTheta) > 1e-9 || Math.abs(dPhi) > 1e-9) {
             this._applyRotation(dTheta, dPhi);
             if (this._orbitLevel === 'waiting') this._orbitLevel = 'rolling';
