@@ -7262,7 +7262,7 @@ def test_clip_panel_is_a_left_rail_tool_in_sync_with_key_menu_and_python(
     # C with the toolbar hidden: the panel is enabled, unfolded, the cut on.
     _press_viewer_key(page, "c", "KeyC")
     st = page.evaluate(_RAIL_PANEL_STATE)
-    assert st["clip"] and st["item"] and st["clipStored"] == "true"
+    assert st["clip"] and st["item"] and st["clipStored"] is None
     assert st["clipTab"] == {"hidden": False, "open": True, "left": True}
     # The panel's own switch turns the cut off and keeps the panel open.
     page.locator(".tjsv-clip-enabled").click()
@@ -7334,7 +7334,19 @@ def test_lighting_panel_is_a_left_rail_tool_toggled_by_e(viewer_client, viewer_p
     _press_viewer_key(page, "e", "KeyE")
     st = page.evaluate(_RAIL_PANEL_STATE)
     assert st["lightTab"] == {"hidden": False, "open": True, "left": True}
-    assert st["lightItem"] and st["lightStored"] == "true"
+    assert st["lightItem"] and st["lightStored"] is None
+    tab = page.locator("[data-menu=lighting] .tjsv-menu-btn")
+    tab.focus()
+    page.evaluate("""() => {
+        window.railKeyBubbled = false;
+        window.threejsViewer.container.addEventListener('keydown', e => {
+            if (e.key === ' ' || e.key === 'Enter') window.railKeyBubbled = true;
+        });
+    }""")
+    tab.press("Space")
+    tab.press("Enter")
+    assert not page.evaluate("window.railKeyBubbled")
+
     assert page.evaluate(
         "() => !!window.threejsViewer.getMenu('lighting').el"
         ".querySelector('.tjsv-menu .tjsv-lighting-panel .tjsv-lighting-exposure')"
@@ -8221,6 +8233,15 @@ def test_status_chip_neutral_default_and_set_status(viewer_client, viewer_page):
         "text": "Static demo",
     }
     assert result["fallback"] == "tjsv-status-dot neutral"
+    viewer_client.set_toolbar_visible(True)
+    settle(viewer_client)
+    assert viewer_page.get_by_role(
+        "button", name="View Connected", exact=True
+    ).is_visible()
+    viewer_page.evaluate("window.threejsViewer.setStatus('Static demo', 'neutral')")
+    assert viewer_page.get_by_role(
+        "button", name="View Static demo", exact=True
+    ).is_visible()
 
 
 @pytest.mark.browser

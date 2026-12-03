@@ -745,11 +745,10 @@ class ViewerClient:
                 CAD-like; wider values exaggerate perspective. Must be finite
                 and within the open interval ``(0, 180)``; other values raise
                 ``ValueError``.
-            toolbar: Show the viewer's own "View" menu tab, and the Clipping
-                and Lighting tabs under it, on the right-edge rail at launch
-                (default ``False``: the viewer opens with no chrome besides the
-                view gimbal; the Clipping and Lighting tabs then appear only
-                while ``C``/``E`` or the clipping calls open them). The menu lists the advanced options (clipping,
+            toolbar: Show the View menu on the right rail at launch (default
+                ``False``). Its Tools toggles remember the Clipping and Lighting
+                tabs on the left rail. Keyboard shortcuts and clipping calls
+                can also reveal those tabs for the current viewer. The menu lists the advanced options (clipping,
                 lighting, orbit mode, projection, wireframe, shading debug,
                 depth cues, framing) with their keyboard shortcuts, which
                 keep working either way. Toggle at runtime with
@@ -4941,9 +4940,9 @@ class ViewerClient:
     def set_toolbar_visible(self, visible: bool = True) -> None:
         """Show or hide the viewer's "View" menu tab on the right-edge rail.
 
-        The Clipping and Lighting tabs under it follow: always shown with the
-        toolbar, and otherwise only while clipping is on or their panel is
-        open, so ``C``, ``E`` and the clipping calls still reach them.
+        The Tools toggles remember which panels appear on the left rail.
+        Keyboard shortcuts and clipping calls can reveal a panel for this
+        viewer even when the View menu is hidden.
 
         The viewer opens without it unless ``ViewerClient(toolbar=True)`` was
         passed. The menu lists the advanced options with their keyboard

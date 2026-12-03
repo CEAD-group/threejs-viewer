@@ -91,7 +91,9 @@
     pointer-events: auto;
     flex: 0 0 auto;
     align-self: flex-start;
-    padding: 8px 3px;
+    box-sizing: border-box;
+    width: calc(1.25 * var(--tjsv-rem));
+    padding: 8px 1px;
     margin: 0;
     cursor: pointer;
     font: inherit;
@@ -117,8 +119,8 @@
 /* The ring repeats the tab background so the badge reads as cut out of the cog. */
 .threejs-viewer .tjsv-cog > .tjsv-status-dot {
     position: absolute;
-    right: -3px;
-    top: -3px;
+    right: 1px;
+    top: -2px;
     width: 7px;
     height: 7px;
     box-shadow: 0 0 0 2px var(--tjsv-tab-bg, var(--tjsv-menu-bg));

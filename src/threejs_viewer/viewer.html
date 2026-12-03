@@ -102,7 +102,9 @@
             pointer-events: auto;
             flex: 0 0 auto;
             align-self: flex-start;
-            padding: 8px 3px;
+            box-sizing: border-box;
+            width: calc(1.25 * var(--tjsv-rem));
+            padding: 8px 1px;
             margin: 0;
             cursor: pointer;
             font: inherit;
@@ -128,8 +130,8 @@
         /* The ring repeats the tab background so the badge reads as cut out of the cog. */
         .threejs-viewer .tjsv-cog > .tjsv-status-dot {
             position: absolute;
-            right: -3px;
-            top: -3px;
+            right: 1px;
+            top: -2px;
             width: 7px;
             height: 7px;
             box-shadow: 0 0 0 2px var(--tjsv-tab-bg, var(--tjsv-menu-bg));
@@ -1958,7 +1960,7 @@ const CLIP_AXIS_NORMALS = {
  * @property {number} [maxPixelRatio]                     Cap on the renderer pixel ratio, applied as min(devicePixelRatio, maxPixelRatio) (default Infinity = no cap, clamped to >= 0.5; issue #237). Overridable per page via the `max_pixel_ratio` URL query param, which wins over this option.
  * @property {boolean} [dblclickFrame]                    Double-click frames the hit object / resets the view on a miss (default true). Set false when the embedder uses dblclick itself (issue #177); `setDblclickFrame(bool)` flips it at runtime.
  * @property {false | {maxEntries?: number, maxBytes?: number}} [modelCache] Session cache of parsed models keyed by URL (issue #221). Default 64 entries / 256 MB; `false` disables it. `clearModelCache()` empties it.
- * @property {boolean} [toolbar]                          Show the View menu tab and the Clipping/Lighting tabs on the rail (default false: the viewer opens with no chrome besides the gimbal). Overridable per page via the `toolbar` URL query param, which wins over this option; `setToolbarVisible()` flips it at runtime.
+ * @property {boolean} [toolbar]                          Show the View menu tab on the right rail (default false). Its Tools toggles persist the Clipping and Lighting tabs on the left rail. Overridable per page via the `toolbar` URL query param, which wins over this option; `setToolbarVisible()` flips it at runtime.
  */
 
 /**
@@ -7123,7 +7125,7 @@ self.onmessage = function(e) {
         if (msg.kind === 'mesh') {
             // Mesh sources are shared by every target (model clone) that slices them.
             if (msg.positions && !_clipCapSources.has(msg.sourceKey)) {
-                _clipCapSources.set(msg.sourceKey, { pos: msg.positions, col: msg.colors, idx: msg.indices, uv: msg.uvs, mat: msg.mats, refs: new Set() });
+                _clipCapSources.set(msg.sourceKey, { pos: msg.positions, col: msg.colors, idx: msg.indices, uv: msg.uvs, uvOffsets: msg.uvOffsets, mat: msg.mats, refs: new Set() });
             }
             const prev = _clipCapMeshRefs.get(msg.capId);
             if (prev !== msg.sourceKey) {
@@ -11055,6 +11057,9 @@ class MenuController {
         tab.title = spec.title || spec.label || '';
         tab.setAttribute('aria-expanded', 'false');
         tab.setAttribute('aria-label', spec.label || spec.id);
+        tab.addEventListener('keydown', e => {
+            if (e.key === ' ' || e.key === 'Enter') e.stopPropagation();
+        });
         tab.innerHTML = spec.builtin
             ? `<span class="tjsv-cog">${MENU_COG_SVG}<span class="tjsv-status-dot disconnected"></span></span>`
             : `<span class="tjsv-menu-btn-label">${escapeHtml(spec.label || spec.id)}</span>`;
@@ -11064,6 +11069,9 @@ class MenuController {
         if (spec.builtin) {
             const status = document.createElement('div');
             status.className = 'tjsv-menu-status tjsv-status-text';
+            tab.id = 'tjsv-view-' + THREE.MathUtils.generateUUID();
+            status.id = tab.id + '-status';
+            tab.setAttribute('aria-labelledby', tab.id + ' ' + status.id);
             status.textContent = 'Disconnected';
             body.appendChild(status);
         }
@@ -13503,7 +13511,7 @@ THIS SOFTWARE.
  * winding number is positive, so interpenetrating bodies merged into one
  * mesh stay solid and do not overlap; otherwise even-odd by nesting
  * depth, where a loop that leaves its container is filled on its own.
- * @param {{pos: ArrayLike<number>, idx: ArrayLike<number> | null, col: ArrayLike<number> | null, chunks?: Float32Array, radius?: number, center?: number[], solid?: Uint8Array | null, oriented?: boolean, uv?: ArrayLike<number> | null, mat?: Uint16Array | null}} src
+ * @param {{pos: ArrayLike<number>, idx: ArrayLike<number> | null, col: ArrayLike<number> | null, chunks?: Float32Array, radius?: number, center?: number[], solid?: Uint8Array | null, oriented?: boolean, uv?: ArrayLike<number> | null, uvOffsets?: number[], mat?: Uint16Array | null}} src
  *   dense xyz positions, optional indices, optional dense rgb colours
  * @param {number} start @param {number} end  drawn index range
  * @param {number[][]} planes  [nx, ny, nz, c] per plane, local frame
@@ -13552,9 +13560,12 @@ function sliceMeshClipCap(src, start, end, planes) {
     const quant = radius * 1e-7;
     const tol = radius * 1e-4;
     if (src.solid === undefined) {
+        // Leave an empty result cached if the one-time analysis runs out of memory.
+        src.solid = null;
+        src.oriented = false;
         // Which connected parts read as solid: triangles joined across
         // manifold edges (two uses), each boundary loop small next to its part
-        // and little boundary in total. Half-edge keys (lo * nW + hi) * 2 + dir.
+        // and little boundary in total.
         const nV = pos.length / 3, wq = radius * 1e-5, span = 200003, off = 100001;
         const [cx, cy, cz] = /** @type {number[]} */ (src.center);
         const wid = new Int32Array(nV);
@@ -13569,8 +13580,8 @@ function sliceMeshClipCap(src, start, end, planes) {
         }
         const nW = ids.size;
         // Past this the packed keys exceed 2^53 and collide: leave the mesh open.
-        if (nW >= 6e7) { src.solid = null; src.oriented = false; }
-        else {
+        const stride = 2 * nTriAll;
+        if (Number.isSafeInteger(nW * stride) && 3 * nTriAll < 0xffffffff) {
             /** @param {Int32Array} p @param {number} x */
             const find = (p, x) => {
                 while (p[x] !== x) { p[x] = p[p[x]]; x = p[x]; }
@@ -13578,37 +13589,49 @@ function sliceMeshClipCap(src, start, end, planes) {
             };
             /** @param {Int32Array} p @param {number} x @param {number} y */
             const unite = (p, x, y) => { x = find(p, x); y = find(p, y); if (x !== y) p[x] = y; };
-            // Edge table (open addressing): first and second triangle, use count,
-            // first use's direction (bit 0) and a same-direction repeat (bit 1).
-            // Room for every half-edge distinct (a triangle soup) at a load under 0.75.
-            let cap = 16;
-            while (cap * 0.75 < nTriAll * 3) cap *= 2;
-            const mask = cap - 1;
-            const ekey = new Float64Array(cap).fill(-1);
-            const cnt = new Uint8Array(cap), own = new Int32Array(cap), sec = new Int32Array(cap);
-            const dirs = new Uint8Array(cap);
+            // Group half-edges by their lower vertex. The packed upper vertex,
+            // triangle and direction take eight bytes per half-edge. Sorting
+            // each row groups equal edges without sizing a hash table for soup.
+            const rows = new Uint32Array(nW + 1);
+            /** @param {(p:number,q:number,t:number)=>void} visit */
+            const halfEdges = (visit) => {
+                for (let t = 0; t < nTriAll; t++) {
+                    const a = wid[vtx(t, 0)], b = wid[vtx(t, 1)], c = wid[vtx(t, 2)];
+                    if (a === b || b === c || c === a) continue;
+                    visit(a, b, t); visit(b, c, t); visit(c, a, t);
+                }
+            };
+            halfEdges((a, b) => { rows[Math.min(a, b)]++; });
+            let total = 0;
+            for (let lo = 0; lo < nW; lo++) { total += rows[lo]; rows[lo] = total; }
+            rows[nW] = total;
+            const entries = new Float64Array(total);
+            halfEdges((a, b, t) => {
+                entries[--rows[Math.min(a, b)]] = Math.max(a, b) * stride + 2 * t + Number(a > b);
+            });
+            for (let lo = 0; lo < nW; lo++) {
+                if (rows[lo + 1] - rows[lo] > 1) entries.subarray(rows[lo], rows[lo + 1]).sort();
+            }
+            /** @param {(lo:number,hi:number,start:number,count:number)=>void} visit */
+            const edges = (visit) => {
+                for (let lo = 0; lo < nW; lo++) {
+                    let start = rows[lo];
+                    while (start < rows[lo + 1]) {
+                        const hi = Math.floor(entries[start] / stride);
+                        const limit = (hi + 1) * stride;
+                        let end = start + 1;
+                        while (end < rows[lo + 1] && entries[end] < limit) end++;
+                        visit(lo, hi, start, end - start);
+                        start = end;
+                    }
+                }
+            };
             const tpar = new Int32Array(nTriAll);
             for (let t = 0; t < nTriAll; t++) tpar[t] = t;
-            /** @param {number} p @param {number} q @param {number} t */
-            const addEdge = (p, q, t) => {
-                const d = p < q ? 0 : 1;
-                const lo = d ? q : p, hi = d ? p : q, k = lo * nW + hi;
-                let h = ((Math.imul(lo, 0x9E3779B1) ^ Math.imul(hi, 0x85EBCA77)) >>> 0) & mask;
-                while (ekey[h] !== -1 && ekey[h] !== k) h = (h + 1) & mask;
-                if (ekey[h] === -1) { ekey[h] = k; own[h] = t; dirs[h] = d; }
-                else {
-                    if (cnt[h] === 1) sec[h] = t;
-                    if ((dirs[h] & 1) === d) dirs[h] |= 2;
-                }
-                if (cnt[h] < 255) cnt[h]++;
-            };
-            for (let t = 0; t < nTriAll; t++) {
-                const a = wid[vtx(t, 0)], b = wid[vtx(t, 1)], c = wid[vtx(t, 2)];
-                if (a === b || b === c || c === a) continue;
-                addEdge(a, b, t); addEdge(b, c, t); addEdge(c, a, t);
-            }
-            // Only a manifold edge (exactly two uses) joins its triangles into one part.
-            for (let h = 0; h < cap; h++) if (cnt[h] === 2) unite(tpar, own[h], sec[h]);
+            edges((lo, hi, start, count) => {
+                if (count === 2) unite(tpar, Math.floor((entries[start] % stride) / 2),
+                    Math.floor((entries[start + 1] % stride) / 2));
+            });
             // Dense part ids, then per part: bbox, edge and boundary length, winding.
             const pid = new Int32Array(nTriAll).fill(-1);
             let nP = 0;
@@ -13617,8 +13640,8 @@ function sliceMeshClipCap(src, start, end, planes) {
                 if (pid[r] < 0) pid[r] = nP++;
                 pid[t] = pid[r];
             }
-            const pbox = new Float64Array(nP * 6);
-            for (let p = 0; p < nP; p++) pbox.set([Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity], p * 6);
+            const pbox = new Float64Array(nP * 6).fill(Infinity);
+            for (let p = 0; p < nP; p++) pbox.fill(-Infinity, p * 6 + 3, p * 6 + 6);
             const pedge = new Float64Array(nP), pbnd = new Float64Array(nP);
             const pbad = new Uint8Array(nP), pmixed = new Uint8Array(nP);
             /** @param {Float64Array} box @param {number} o @param {number} v */
@@ -13636,19 +13659,15 @@ function sliceMeshClipCap(src, start, end, planes) {
                 grow(pbox, o, vtx(t, 0) * 3); grow(pbox, o, vtx(t, 1) * 3); grow(pbox, o, vtx(t, 2) * 3);
             }
             /** @type {number[]} */ const bndEdges = [];
-            for (let h = 0; h < cap; h++) {
-                const n = cnt[h];
-                if (!n) continue;
-                const key = ekey[h];
-                const lo = Math.floor(key / nW), hi = key - lo * nW;
-                const p = pid[own[h]];
+            edges((lo, hi, start, n) => {
+                const p = pid[Math.floor((entries[start] % stride) / 2)];
                 const u = rep[lo] * 3, w = rep[hi] * 3;
                 const dx = pos[u] - pos[w], dy = pos[u + 1] - pos[w + 1], dz = pos[u + 2] - pos[w + 2];
                 const l = Math.sqrt(dx * dx + dy * dy + dz * dz);
                 pedge[p] += l;
                 if (n === 1) { pbnd[p] += l; bndEdges.push(lo, hi, p); }
-                else if (n !== 2 || dirs[h] & 2) pmixed[p] = 1;
-            }
+                else if (n !== 2 || entries[start] % 2 === entries[start + 1] % 2) pmixed[p] = 1;
+            });
             /** @param {Float64Array} bx @param {number} o */
             const diag = (bx, o) => Math.sqrt((bx[o + 3] - bx[o]) ** 2 + (bx[o + 4] - bx[o + 1]) ** 2 + (bx[o + 5] - bx[o + 2]) ** 2);
             for (let p = 0; p < nP; p++) if (pbnd[p] > MESH_CAP_BOUNDARY_RATIO * pedge[p]) pbad[p] = 1;
@@ -13724,9 +13743,10 @@ function sliceMeshClipCap(src, start, end, planes) {
                 cross[o + 5] = col[a3 + 2] + t * (col[b3 + 2] - col[a3 + 2]);
             }
             if (uv) {
-                const a2 = a3 / 3 * 2, b2 = b3 / 3 * 2;
-                cross[o + 6] = uv[a2] + t * (uv[b2] - uv[a2]);
-                cross[o + 7] = uv[a2 + 1] + t * (uv[b2 + 1] - uv[a2 + 1]);
+                const offset = src.uvOffsets ? src.uvOffsets[curMat] : 0;
+                const a2 = offset + a3 / 3 * 2, b2 = offset + b3 / 3 * 2;
+                cross[o + 6] = offset < 0 ? NaN : uv[a2] + t * (uv[b2] - uv[a2]);
+                cross[o + 7] = offset < 0 ? NaN : uv[a2 + 1] + t * (uv[b2 + 1] - uv[a2 + 1]);
             }
             nc++;
         };
@@ -13764,11 +13784,11 @@ function sliceMeshClipCap(src, start, end, planes) {
                 const pa = sa >= 0, pb = sb >= 0, pc = sc >= 0;
                 if (pa === pb && pb === pc) continue;
                 nc = 0;
+                if (tmat) curMat = tmat[t];
                 if (pa !== pb) crossing(a, bb, sa, sb);
                 if (pb !== pc) crossing(bb, cc, sb, sc);
                 if (pc !== pa) crossing(cc, a, sc, sa);
                 if (nc !== 2) continue;
-                if (tmat) curMat = tmat[t];
                 const i0 = weld(0), i1 = weld(8);
                 if (i0 === i1) continue;
                 // Along n x N with N the winding normal: a loop then runs
@@ -14055,25 +14075,27 @@ function attrVersion(a) {
  * groups) choice, so clones of a cached model share one and clones that
  * differ in those do not evict each other.
  * @param {THREE.BufferGeometry} geometry @param {boolean} withColor
- * @param {string} uvName  uv attribute to carry, '' for none
+ * @param {string[]} uvNames  uv attribute per material, empty string for none
  * @param {boolean} withGroups  carry geometry.groups as per-triangle material indices
- * @returns {{key: string, pos: ArrayLike<number>, idx: ArrayLike<number> | null, col: ArrayLike<number> | null, uv: ArrayLike<number> | null, mat: Uint16Array | null, chunks?: Float32Array, radius?: number}}
+ * @returns {{key: string, pos: ArrayLike<number>, idx: ArrayLike<number> | null, col: ArrayLike<number> | null, uv: ArrayLike<number> | null, uvOffsets: number[], mat: Uint16Array | null, chunks?: Float32Array, radius?: number}}
  */
-function meshClipCapSource(geometry, withColor, uvName, withGroups) {
+function meshClipCapSource(geometry, withColor, uvNames, withGroups) {
     const p = /** @type {any} */ (geometry.getAttribute('position'));
     const index = geometry.getIndex();
     const c = withColor ? /** @type {any} */ (geometry.getAttribute('color')) : null;
-    const u = uvName ? /** @type {any} */ (geometry.getAttribute(uvName)) : null;
+    const channels = [...new Set(uvNames.filter(Boolean))];
+    const attrs = channels.map(name => geometry.getAttribute(name));
     const groups = withGroups && geometry.groups.length ? geometry.groups : null;
     const groupSig = groups ? groups.map((g) => `${g.start},${g.count},${g.materialIndex}`).join(';') : '';
-    const flag = `${withColor ? 1 : 0}|${uvName}|${groupSig}`;
-    const version = attrVersion;
+    const signature = [p, index, c, ...attrs].map(a => `${clipCapAttributeId(a)}:${attrVersion(a)}`).join(',');
+    const flag = `${signature}|${uvNames.join(',')}|${groupSig}`;
     let byFlag = MESH_CLIP_CAP_SOURCES.get(p);
     if (!byFlag) { byFlag = new Map(); MESH_CLIP_CAP_SOURCES.set(p, byFlag); }
-    const hit = byFlag.get(flag);
-    const identity = [p, index, c, u].map(clipCapAttributeId).join(',');
-    if (hit && hit.identity === identity && hit.posV === version(p) && hit.index === index && hit.idxV === version(index)
-        && hit.col === c && hit.colV === version(c) && hit.uv === u && hit.uvV === version(u)) return hit.src;
+    const hit = byFlag.get(flag)?.deref();
+    if (hit) return hit;
+    // Targets retain their active source. A clone can share it, while retired
+    // attribute and group layouts can be reclaimed with their slice buffers.
+    for (const [k, ref] of byFlag) if (!ref.deref()) byFlag.delete(k);
     /** @param {any} a */
     const plain = (a) => !a.isInterleavedBufferAttribute && !a.normalized && a.itemSize === 3
         && a.array instanceof Float32Array;
@@ -14094,19 +14116,31 @@ function meshClipCapSource(geometry, withColor, uvName, withGroups) {
             for (let t = Math.ceil(g.start / 3); t < t1; t++) mat[t] = g.materialIndex || 0;
         }
     }
+    let uv = null;
+    const blockSize = p.count * 2;
+    if (channels.length) {
+        const first = attrs[0];
+        if (attrs.length === 1 && first instanceof THREE.BufferAttribute && !first.normalized
+            && first.itemSize === 2 && first.array instanceof Float32Array) uv = first.array;
+        else {
+            uv = new Float32Array(channels.length * blockSize);
+            attrs.forEach((attr, ch) => {
+                for (let i = 0; i < p.count; i++) {
+                    uv[ch * blockSize + 2 * i] = attr.getX(i);
+                    uv[ch * blockSize + 2 * i + 1] = attr.getY(i);
+                }
+            });
+        }
+    }
     const src = {
         // Worker copies are keyed on this, so clones of one model share one copy.
         key: `src${++meshClipCapSourceCount}`,
         pos: plain(p) ? p.array : unpack(p),
         idx: index ? index.array : null,
         col: c ? (plain(c) ? c.array : unpack(c)) : null,
-        uv: u ? (!u.isInterleavedBufferAttribute && !u.normalized && u.itemSize === 2 && u.array instanceof Float32Array
-            ? u.array : Float32Array.from({ length: u.count * 2 }, (_, k) => (k & 1 ? u.getY(k >> 1) : u.getX(k >> 1))))
-            : null,
-        mat,
+        uv, uvOffsets: uvNames.map(name => channels.indexOf(name) * blockSize), mat,
     };
-    byFlag.set(flag, { identity, posV: version(p), index, idxV: version(index), col: c, colV: version(c),
-        uv: u, uvV: version(u), src });
+    byFlag.set(flag, new WeakRef(src));
     return src;
 }
 
@@ -14437,10 +14471,12 @@ class ClipCapController {
         const withColor = !!(colAttr && own.vertexColors);
         // Mesh caps sample their colour maps along the cut, so they carry the maps' uv set.
         const mats = ownMaterials(mesh);
-        const mapped = mesh.userData.clipCapKind === 'mesh' ? mats.find((m) => m && m.map) : null;
-        const uvName = mapped ? (mapped.map.channel ? `uv${mapped.map.channel}` : 'uv') : '';
-        const withUV = !!(uvName && geom.getAttribute(uvName));
-        const withGroups = withUV && mats.length > 1 && geom.groups.length > 0;
+        const uvNames = mesh.userData.clipCapKind === 'mesh' ? mats.map(m => {
+            if (!m?.map) return '';
+            const name = m.map.channel ? `uv${m.map.channel}` : 'uv';
+            return geom.getAttribute(name) ? name : '';
+        }) : [];
+        const withGroups = uvNames.some(Boolean) && mats.length > 1 && geom.groups.length > 0;
         mesh.updateWorldMatrix(true, false);
         this._inv.copy(mesh.matrixWorld).invert();
         const planes = this.v._clipPlanes;
@@ -14448,11 +14484,13 @@ class ClipCapController {
         const tube = mesh.userData.clipCapKind === 'tube';
         const sig = [geom.id, tube ? tubeClipCapGeneration(mesh) : attrVersion(posAttr), tube ? 0 : attrVersion(index),
             tube ? -1 : geom.drawRange.start, tube ? -1 : geom.drawRange.count, withColor ? 1 : 0,
-            withColor ? attrVersion(colAttr) : -1, withUV ? attrVersion(geom.getAttribute(uvName)) : -2,
-            withUV ? uvName.length + (mapped.map.channel || 0) : -1, withGroups ? geom.groups.length : 0, planes.length,
+            withColor ? attrVersion(colAttr) : -1, planes.length,
             clipCapAttributeId(posAttr), clipCapAttributeId(index),
-            withColor ? clipCapAttributeId(colAttr) : -1,
-            withUV ? clipCapAttributeId(geom.getAttribute(uvName)) : -1];
+            withColor ? clipCapAttributeId(colAttr) : -1, uvNames.length];
+        for (const name of uvNames) {
+            const uv = name && geom.getAttribute(name);
+            sig.push(uv ? clipCapAttributeId(uv) : -1, uv ? attrVersion(uv) : -1);
+        }
         // Group assignments can change without changing the number of groups.
         if (withGroups) for (const g of geom.groups) sig.push(g.start, g.count, g.materialIndex ?? 0);
         /** @type {number[][]} */ const local = [];
@@ -14462,7 +14500,7 @@ class ClipCapController {
             local.push([n.x, n.y, n.z, this._plane.constant]);
             sig.push(n.x, n.y, n.z, this._plane.constant);
         }
-        return { own, sig, local, withColor, uvName: withUV ? uvName : '', withGroups };
+        return { own, sig, local, withColor, uvNames, withGroups };
     }
 
     /**
@@ -14620,7 +14658,7 @@ class ClipCapController {
     _updateTarget(mesh, now, budget) {
         const s = this._signature(mesh);
         if (!s) { this._remove(mesh); return false; }
-        const { own, sig, local, withColor, uvName, withGroups } = s;
+        const { own, sig, local, withColor, uvNames, withGroups } = s;
         let st = mesh.userData.__clipCapState;
         if (!st) {
             st = mesh.userData.__clipCapState = {
@@ -14645,7 +14683,7 @@ class ClipCapController {
                 ? /** @type {any} */ (window).__clipCapWorkerTriangles : CLIP_CAP_WORKER_TRIANGLES;
             const kind = mesh.userData.clipCapKind;
             if (((kind === 'tube' && index) || kind === 'mesh') && drawn > workerTris && this.v._lodWorker) {
-                this._request(mesh, st, sig, local, withColor, uvName, withGroups);
+                this._request(mesh, st, sig, local, withColor, uvNames, withGroups);
             } else {
                 const slow = drawn > CLIP_CAP_SYNC_TRIANGLES || st.cost > CLIP_CAP_SYNC_MS;
                 // The first build of a frame always runs, so a tiny budget still makes progress.
@@ -14654,7 +14692,7 @@ class ClipCapController {
                     const t0 = performance.now();
                     /** @type {ClipCapPiece[]} */ let caps;
                     try {
-                        caps = this._build(mesh, local, withColor, uvName, withGroups);
+                        caps = this._build(mesh, local, withColor, uvNames, withGroups);
                     } catch (e) {
                         // Bad input skips this cap; the signature is kept so it is not retried every frame.
                         this._warnFailed(mesh, e);
@@ -14680,10 +14718,10 @@ class ClipCapController {
     /**
      * Main-thread cap arrays per plane.
      * @param {any} mesh @param {number[][]} local @param {boolean} withColor
-     * @param {string} uvName @param {boolean} withGroups
+     * @param {string[]} uvNames @param {boolean} withGroups
      * @returns {ClipCapPiece[]}
      */
-    _build(mesh, local, withColor, uvName, withGroups) {
+    _build(mesh, local, withColor, uvNames, withGroups) {
         const kind = mesh.userData.clipCapKind;
         const geom = mesh.geometry;
         if (kind === 'tube') {
@@ -14691,7 +14729,7 @@ class ClipCapController {
             return sliceTubeClipCap(a.pos, a.col, a.idx, a.idx.length, local, mesh.userData.tubeIndicesPerRingPair);
         }
         if (kind === 'mesh') {
-            const src = meshClipCapSource(geom, withColor, uvName, withGroups);
+            const src = mesh.userData.__clipCapState.source = meshClipCapSource(geom, withColor, uvNames, withGroups);
             const [start, end] = meshDrawnRange(geom, src);
             return sliceMeshClipCap(src, start, end, local);
         }
@@ -14708,17 +14746,17 @@ class ClipCapController {
      * the renderer's own buffers) and only when it changed since the last
      * request, so a plane drag on a static tube posts planes alone.
      * @param {any} mesh @param {any} st @param {number[]} sig @param {number[][]} local
-     * @param {boolean} withColor @param {string} uvName @param {boolean} withGroups
+     * @param {boolean} withColor @param {string[]} uvNames @param {boolean} withGroups
      */
-    _request(mesh, st, sig, local, withColor, uvName, withGroups) {
+    _request(mesh, st, sig, local, withColor, uvNames, withGroups) {
         const t0 = performance.now();
         const geom = mesh.geometry;
         // Draw range is left out: a shorter reveal reuses the cached copy.
-        const geomKey = [sig[0], sig[1], sig[2], sig[5], sig[6], sig[11], sig[12], sig[13]].join(':');
+        const geomKey = [sig[0], sig[1], sig[2], sig[5], sig[6], sig[8], sig[9], sig[10]].join(':');
         /** @type {any} */ let msg;
         /** @type {ArrayBuffer[]} */ const transfer = [];
         if (mesh.userData.clipCapKind === 'mesh') {
-            const src = meshClipCapSource(geom, withColor, uvName, withGroups);
+            const src = mesh.userData.__clipCapState.source = meshClipCapSource(geom, withColor, uvNames, withGroups);
             const [start, end] = meshDrawnRange(geom, src);
             msg = { type: 'clipCap', kind: 'mesh', capId: mesh.uuid, reqId: ++this._reqId,
                 sourceKey: src.key, planes: local, start, end };
@@ -14729,6 +14767,7 @@ class ClipCapController {
                     msg.positions = new Float32Array(src.pos);
                     msg.indices = src.idx ? Uint32Array.from(src.idx) : null;
                     msg.colors = src.col ? new Float32Array(src.col) : null;
+                    msg.uvOffsets = src.uvOffsets;
                     msg.uvs = src.uv ? new Float32Array(src.uv) : null;
                     msg.mats = src.mat ? new Uint16Array(src.mat) : null;
                     transfer.push(msg.positions.buffer);
@@ -14872,6 +14911,7 @@ class ClipCapController {
             if (own.color) mat.color.copy(own.color);
             // glTF keeps the base colour in the map with a white factor: sample it along the cut.
             const baked = this._bakeRegionColors(cap, ownMaterials(mesh));
+            if (baked && cap.userData.__regions.rmat) mat.color.setHex(0xffffff);
             if (!baked) {
                 const avg = textureAverageColor(own.map);
                 if (avg) mat.color.multiply(avg);
@@ -14902,8 +14942,7 @@ class ClipCapController {
         const ud = cap.userData;
         const n = geom.getAttribute('position').count;
         /** @type {any[]} */ const maps = mats.map((m) => (m && m.map ? m.map : null));
-        const readable = R ? maps.map((t) => (t ? textureCpuCopy(t) : null)) : [];
-        if (!R || !readable.some(Boolean)) {
+        if (!R || !maps.some(Boolean)) {
             if (ud.__regionKey) {
                 // Back to the slice's own vertex colours; without them the attribute goes unused.
                 const attr = geom.getAttribute('color');
@@ -14912,7 +14951,7 @@ class ClipCapController {
             }
             return false;
         }
-        let key = '';
+        let key = R.rmat ? mats.map(m => m?.color?.toArray().join(',') || '').join(';') : '';
         for (const t of maps) {
             if (!t) { key += '-;'; continue; }
             if (t.matrixAutoUpdate) t.updateMatrix();
@@ -14922,6 +14961,13 @@ class ClipCapController {
         const now = performance.now();
         // An animated map changes every frame: keep the last bake until the interval passes.
         if (ud.__regionKey && now - (ud.__regionBakeAt || 0) < CLIP_CAP_BAKE_MS) return true;
+        const readable = maps.map(t => t ? textureCpuCopy(t) : null);
+        if (!readable.some(Boolean)) {
+            const attr = geom.getAttribute('color');
+            if (ud.__regionKey && attr && R.base) { attr.array.set(R.base); attr.needsUpdate = true; }
+            ud.__regionKey = '';
+            return false;
+        }
         let attr = /** @type {any} */ (geom.getAttribute('color'));
         if (!attr || attr.count !== n) {
             attr = new THREE.BufferAttribute(new Float32Array(n * 3), 3);
@@ -14929,25 +14975,40 @@ class ClipCapController {
         }
         const out = attr.array;
         const uv = this._uv || (this._uv = new THREE.Vector2());
-        const fallbackTex = maps.find((t, i) => t && readable[i]);
-        const fallback = fallbackTex ? fallbackTex.userData.__avgColor : null;
         let v0 = 0, u0 = 0;
         for (let k = 0; k < R.reg.length; k++) {
-            let r = 0, g = 0, b = 0, m = 0;
+            let r = 0, g = 0, b = 0, m = 0, fallbackR = 0, fallbackG = 0, fallbackB = 0;
             for (let j = u0; j < R.ruvEnd[k]; j++) {
                 const mi = R.rmat ? R.rmat[j] : 0;
-                const tex = maps[mi] || maps.find(Boolean);
-                const copy = tex ? readable[maps.indexOf(tex)] : null;
-                if (!copy) continue;
+                const tex = maps[mi], copy = readable[mi];
+                const factor = R.rmat ? mats[mi]?.color : null;
+                const fr = factor?.r ?? 1, fg = factor?.g ?? 1, fb = factor?.b ?? 1;
+                const avg = tex?.userData.__avgColor;
+                fallbackR += fr * (avg?.r ?? 1);
+                fallbackG += fg * (avg?.g ?? 1);
+                fallbackB += fb * (avg?.b ?? 1);
+                if (!copy) {
+                    r += fr * 255; g += fg * 255; b += fb * 255; m += 255;
+                    continue;
+                }
                 uv.set(R.ruv[j * 2], R.ruv[j * 2 + 1]);
                 tex.transformUv(uv);
                 if (!isFinite(uv.x) || !isFinite(uv.y)) continue;
                 const x = Math.min(copy.w - 1, Math.max(0, Math.floor(uv.x * copy.w)));
                 const y = Math.min(copy.h - 1, Math.max(0, Math.floor(uv.y * copy.h)));
                 const px = y * copy.w + x, a = copy.alpha[px];
-                r += copy.lin[px * 3] * a; g += copy.lin[px * 3 + 1] * a; b += copy.lin[px * 3 + 2] * a; m += a;
+                r += fr * copy.lin[px * 3] * a;
+                g += fg * copy.lin[px * 3 + 1] * a;
+                b += fb * copy.lin[px * 3 + 2] * a;
+                m += a;
             }
-            if (m) { r /= m; g /= m; b /= m; } else if (fallback) { r = fallback.r; g = fallback.g; b = fallback.b; } else { r = g = b = 1; }
+            if (m) { r /= m; g /= m; b /= m; }
+            else {
+                const count = R.ruvEnd[k] - u0;
+                r = count ? fallbackR / count : 1;
+                g = count ? fallbackG / count : 1;
+                b = count ? fallbackB / count : 1;
+            }
             for (let v = v0; v < R.reg[k]; v++) {
                 const o = v * 3;
                 out[o] = r; out[o + 1] = g; out[o + 2] = b;
@@ -20938,10 +20999,10 @@ class ThreeJSViewer {
             hidden: true, bodyWidth: '244px',
             items: [
                 { type: 'label', label: 'Tools', collapsible: true },
-                { type: 'toggle', id: 'clip', label: 'Clipping panel', shortcut: 'C',
+                { type: 'toggle', id: 'clip', label: 'Clipping panel',
                   hint: 'Show the Clipping tool panel on the left rail',
                   checked: () => !!v._toolPanels?.clip, onChange: (on) => v._setToolPanelEnabled('clip', on) },
-                { type: 'toggle', id: 'lighting', label: 'Lighting panel', shortcut: 'E',
+                { type: 'toggle', id: 'lighting', label: 'Lighting panel',
                   hint: 'Show the Lighting tool panel on the left rail',
                   checked: () => !!v._toolPanels?.lighting, onChange: (on) => v._setToolPanelEnabled('lighting', on) },
                 { type: 'label', label: 'Camera', collapsible: true },
@@ -21016,11 +21077,13 @@ class ThreeJSViewer {
      * Enable or disable a tool panel (its left-rail tab exists only while
      * enabled), persisted under `tjsv.toolPanel.<id>`. Enabling leaves the tab
      * folded; disabling folds and removes it and leaves the clip state alone.
-     * @param {'clip'|'lighting'} id @param {boolean} on
+     * @param {'clip'|'lighting'} id @param {boolean} on @param {boolean} [persist]
      */
-    _setToolPanelEnabled(id, on) {
+    _setToolPanelEnabled(id, on, persist = true) {
         this._toolPanels[id] = !!on;
-        try { localStorage.setItem(`tjsv.toolPanel.${id}`, String(!!on)); } catch (e) { /* ignore */ }
+        if (persist) {
+            try { localStorage.setItem(`tjsv.toolPanel.${id}`, String(!!on)); } catch (e) { /* ignore */ }
+        }
         this._syncRailPanels([id]);
         this._menus.refresh();
     }
@@ -22188,7 +22251,7 @@ class ThreeJSViewer {
 
     /** Enable a tool panel (so its tab exists) and unfold it. @param {'clip'|'lighting'} id */
     _openRailPanel(id) {
-        if (!this._toolPanels[id]) this._setToolPanelEnabled(id, true);
+        if (!this._toolPanels[id]) this._setToolPanelEnabled(id, true, false);
         else this._menus.get(id).setHidden(false);
         this._menus.get(id).open();
     }
