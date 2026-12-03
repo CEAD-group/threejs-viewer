@@ -1237,7 +1237,7 @@ class KinematicChainController {
         chain.posed = true;
         for (const t of chain.targets) this._write(chain, t);
         const v = this._viewer;
-        v._sceneBoundsDirty = true;
+        v._markSceneBoundsDirty();
         v._shadowDirty = true;
     }
 
@@ -16017,7 +16017,7 @@ class VectorEntityController {
             const layer = this.layers.get(b.layer);
             b.obj.visible = !(layer && layer.visible === false);
         }
-        this.v._sceneBoundsDirty = true;
+        this.v._markSceneBoundsDirty();
     }
 
     _restyleAll() {
@@ -16083,7 +16083,7 @@ class VectorEntityController {
         if (rebuilt) {
             st.segmentCount = 0;
             for (const b of st.buckets.values()) st.segmentCount += b.segments || 0;
-            if (force) this.v._sceneBoundsDirty = true;
+            if (force) this.v._markSceneBoundsDirty();
         }
     }
 
@@ -17756,6 +17756,7 @@ class TransformGizmoController {
     // parent is identity / translation-only (the usual case) that is the world grid.
     /** @param {Gizmo} g */
     _onObjectChange(g) {
+        this.v._markSceneBoundsDirty();
         this.v._shadowDirty = true;
         const s = this.translateSnap;
         if (s && this.translateSnapRelative && g.object
@@ -19847,6 +19848,7 @@ export class ThreeJSViewer {
         this._sceneSphere = new THREE.Sphere();
         this._nearFarSphere = new THREE.Sphere();
         this._sceneBoundsDirty = true;
+        this._clipRangeDirty = true;
         this._boundsFrameCounter = 0;
 
         // ResizeObserver — rAF-coalesced (issue #128): a fast splitter/window
@@ -20119,6 +20121,8 @@ export class ThreeJSViewer {
         this._clipMoveGizmo.showY = false;
 
         // Shared bbox objects for slider range calculation
+        this._clipRangeNormal = new THREE.Vector3();
+        this._clipMaterialGeneration = -1;
         this._bbox = new THREE.Box3();
         this._bboxCenter = new THREE.Vector3();
     }
@@ -20277,7 +20281,15 @@ export class ThreeJSViewer {
         return false;
     }
 
+    _markSceneBoundsDirty() {
+        this._sceneBoundsDirty = true;
+        // The camera and clipping panel consume bounds changes independently.
+        this._clipRangeDirty = true;
+    }
+
     _updateClipSliderRange() {
+        this._clipRangeDirty = false;
+        this._clipRangeNormal.copy(this._clipPlane.normal);
         this._bbox.makeEmpty();
         // Bound the clip range to the user's CONTENT (this._objects) only. Traversing
         // the whole scene graph pulled in gizmo geometry — TransformControls pickers
@@ -20318,6 +20330,7 @@ export class ThreeJSViewer {
     }
 
     _updateClipMaterials() {
+        this._clipMaterialGeneration = this._objGeneration;
         this._shadowDirty = true;
         this._scene.traverse(/** @param {any} child */ child => {
             if (!child.material || child.userData.__clipCap) return;
@@ -20356,6 +20369,41 @@ export class ThreeJSViewer {
     _setClipHelperVisible(visible) {
         this._clipHelperVisible = !!visible;
         this._syncClipHelperVisibility();
+    }
+
+    /** Apply a streamed plane or slab. Materials share the live plane objects.
+     * @param {any} data */
+    _setProtocolClip(data) {
+        const slab = data.type === 'set_clipping_slab';
+        const wasOn = this._clipEnabled;
+        const modeChanged = !wasOn || slab !== this._clipSlabMode;
+        if (modeChanged) {
+            this._clipEnabled = true;
+            this._clipSlabMode = slab;
+            this._clipPlanes = slab ? [this._clipPlane, this._clipPlane2] : [this._clipPlane];
+            setPressed(this._clipModeSingle, !slab);
+            setPressed(this._clipModeSlab, slab);
+            this._clipThicknessSection.style.display = slab ? '' : 'none';
+            this._syncClipEnabledUI();
+            if (!wasOn && data.panel !== false) this._openRailPanel('clip');
+            this._menus.refresh();
+        }
+        const normal = this._clipPlane.normal;
+        if (data.normal) normal.fromArray(data.normal).normalize();
+        const normalChanged = !normal.equals(this._clipRangeNormal);
+        if (modeChanged || normalChanged) {
+            this._syncNormalInputs();
+            this._clipAxis = Object.keys(CLIP_AXIS_NORMALS).find(
+                axis => CLIP_AXIS_NORMALS[/** @type {keyof typeof CLIP_AXIS_NORMALS} */ (axis)].equals(normal)) ?? null;
+            this._clipPanelEl.querySelectorAll('.clip-axis-buttons button').forEach(/** @param {any} btn */ btn => {
+                setPressed(btn, btn.dataset.axis === this._clipAxis);
+            });
+        }
+        if (this._clipRangeDirty || normalChanged) this._updateClipSliderRange();
+        if (slab && data.thickness != null) this._setClipThickness(data.thickness);
+        this._setClipDistance((slab ? data.center : data.distance) ?? this._clipPosition);
+        if (data.show_helper != null) this._setClipHelperVisible(data.show_helper);
+        if (modeChanged || this._clipMaterialGeneration !== this._objGeneration) this._updateClipMaterials();
     }
 
     _toggleClipPanel() { this._setClipEnabled(!this._clipEnabled); }
@@ -20889,7 +20937,7 @@ export class ThreeJSViewer {
         } else {
             this._scene.add(obj);
         }
-        this._sceneBoundsDirty = true;
+        this._markSceneBoundsDirty();
         if (this._shading.wireframeMode !== 0) this._shading.applyWireframe();
     }
 
@@ -20937,7 +20985,7 @@ export class ThreeJSViewer {
             // The moved subtree changes cached bounds; make framing/near-far
             // and generation-watchers notice.
             this._objGeneration++;
-            this._sceneBoundsDirty = true;
+            this._markSceneBoundsDirty();
         }
         this._mountWaitingOverlays(id, obj);
     }
@@ -20980,7 +21028,7 @@ export class ThreeJSViewer {
         // sphere is honest, so a stale sphere can front-clip a fast mover for
         // up to the 30-frame fallback cadence. Dirtying here bounds the
         // staleness to one frame whenever transforms stream in.
-        this._sceneBoundsDirty = true;
+        this._markSceneBoundsDirty();
     }
 
     /** Whether no Display eye that is off owns `id` (server and animation visibility AND the eyes). @param {string} id */
@@ -21428,7 +21476,7 @@ export class ThreeJSViewer {
         // be O(total) per append. The box is exact; the sphere is derived
         // from it, so it is a (safe) over-estimate for culling and framing.
         expandPointsBounds(obj, newPos, count);
-        this._sceneBoundsDirty = true;
+        this._markSceneBoundsDirty();
     }
 
     /**
@@ -21690,7 +21738,7 @@ export class ThreeJSViewer {
                 group.add(pts);
                 lod.objects[i] = pts;
                 lod.loadedPoints += count;
-                this._sceneBoundsDirty = true;
+                this._markSceneBoundsDirty();
             } catch (e) {
                 // The cloud going away mid-stream is expected, not a fault.
                 if ((e && e.name === 'AbortError')
@@ -22005,7 +22053,7 @@ export class ThreeJSViewer {
             if (obj.parent) obj.parent.remove(obj);
             this._objects.delete(id);
             this._objGeneration++;
-            this._sceneBoundsDirty = true;
+            this._markSceneBoundsDirty();
             this._shadowDirty = true;
             const mixer = this._mixers.get(id);
             if (mixer) { mixer.stopAllAction(); this._mixers.delete(id); this._mixerGeneration++; }
@@ -22344,7 +22392,7 @@ export class ThreeJSViewer {
         // _applyTransform; keep the scene sphere honest every frame so the
         // tightened perspective near fit can't front-clip an object that
         // animates out of the last bounds snapshot (see updateNearFar).
-        this._sceneBoundsDirty = true;
+        this._markSceneBoundsDirty();
         this._shadowDirty = true;
 
         const frames = this._animation.frames;
@@ -22742,7 +22790,7 @@ export class ThreeJSViewer {
             obj.matrixWorldNeedsUpdate = true;
             captureBillboardBase(obj);
         }
-        this._sceneBoundsDirty = true;
+        this._markSceneBoundsDirty();
         this._shadowDirty = true;
     }
 
@@ -25483,63 +25531,10 @@ export class ThreeJSViewer {
                 this._withObject(data.id, 'set_strand_collapse_enabled', () =>
                     this.setStrandCollapseEnabled(data.id, !!data.enabled));
                 break;
-            case 'set_clipping_plane': {
-                // Only the off-to-on transition unfolds the panel, so a streamed plane never reopens it.
-                const wasClipOn = this._clipEnabled;
-                this._clipEnabled = true;
-                this._clipSlabMode = false;
-                this._clipPlanes = [this._clipPlane];
-                setPressed(this._clipModeSingle, true);
-                setPressed(this._clipModeSlab, false);
-                this._clipThicknessSection.style.display = 'none';
-                if (data.normal) {
-                    this._clipPlane.normal.fromArray(data.normal).normalize();
-                    this._syncNormalInputs();
-                }
-                if (data.distance != null) this._setClipDistance(data.distance);
-                if (data.show_helper != null) this._clipHelperVisible = data.show_helper;
-                let matchedAxis = null;
-                for (const [axis, n] of Object.entries(CLIP_AXIS_NORMALS)) {
-                    if (n.equals(this._clipPlane.normal)) { matchedAxis = axis; break; }
-                }
-                if (matchedAxis) this._setClipAxis(matchedAxis);
-                this._updateClipSliderRange();
-                this._syncAnchorFromPlane();
-                this._syncClipEnabledUI();
-                // A page-owned plane (panel: false) cuts without unfolding or enabling the Clipping panel.
-                if (!wasClipOn && data.panel !== false) this._openRailPanel('clip');
-                this._menus.refresh();
-                this._updateClipMaterials();
+            case 'set_clipping_plane':
+            case 'set_clipping_slab':
+                this._setProtocolClip(data);
                 break;
-            }
-            case 'set_clipping_slab': {
-                const wasClipOn = this._clipEnabled;
-                this._clipEnabled = true;
-                this._clipSlabMode = true;
-                this._clipPlanes = [this._clipPlane, this._clipPlane2];
-                setPressed(this._clipModeSlab, true);
-                setPressed(this._clipModeSingle, false);
-                this._clipThicknessSection.style.display = '';
-                if (data.normal) {
-                    this._clipPlane.normal.fromArray(data.normal).normalize();
-                    this._syncNormalInputs();
-                }
-                if (data.thickness != null) this._setClipThickness(data.thickness);
-                if (data.center != null) this._setClipDistance(data.center);
-                if (data.show_helper != null) this._clipHelperVisible = data.show_helper;
-                let matchedAxis2 = null;
-                for (const [axis, n] of Object.entries(CLIP_AXIS_NORMALS)) {
-                    if (n.equals(this._clipPlane.normal)) { matchedAxis2 = axis; break; }
-                }
-                if (matchedAxis2) this._setClipAxis(matchedAxis2);
-                this._updateClipSliderRange();
-                this._syncAnchorFromPlane();
-                this._syncClipEnabledUI();
-                if (!wasClipOn && data.panel !== false) this._openRailPanel('clip');
-                this._menus.refresh();
-                this._updateClipMaterials();
-                break;
-            }
             case 'disable_clipping_plane':
                 this._setClipEnabled(false, { fold: false });
                 break;
@@ -27151,6 +27146,9 @@ export class ThreeJSViewer {
      * after mutating an Object3D obtained through getObject() or an overlay.
      */
     requestShadowUpdate() {
+        // An embedder may have moved geometry or replaced a material through getObject().
+        this._clipRangeDirty = true;
+        this._clipMaterialGeneration = -1;
         this._needsDraw = true;
         this._shadowDirty = true;
     }
@@ -27747,7 +27745,7 @@ export class ThreeJSViewer {
             this._applyClipToObject(obj);
         }
         this._objGeneration++;
-        this._sceneBoundsDirty = true;
+        this._markSceneBoundsDirty();
         this._shadowDirty = true;
     }
 
@@ -27767,7 +27765,7 @@ export class ThreeJSViewer {
         }
         if (obj.parent) obj.parent.remove(obj);
         this._objGeneration++;
-        this._sceneBoundsDirty = true;
+        this._markSceneBoundsDirty();
         this._shadowDirty = true;
     }
 
@@ -27789,7 +27787,7 @@ export class ThreeJSViewer {
             this._applyClipToObject(overlay);
         }
         this._objGeneration++;
-        this._sceneBoundsDirty = true;
+        this._markSceneBoundsDirty();
         this._shadowDirty = true;
     }
 
@@ -27818,7 +27816,7 @@ export class ThreeJSViewer {
             }
             waiting.add(meta.id);
         }
-        if (found.length) this._sceneBoundsDirty = true;
+        if (found.length) this._markSceneBoundsDirty();
     }
 
     /**
