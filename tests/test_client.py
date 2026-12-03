@@ -1196,6 +1196,22 @@ def test_reconnect_replays_navigation_mode(bound_client):
     assert msg == {"type": "set_navigation", "rotate": False, "leftButton": "pan"}
 
 
+def test_view_helper_frame_replays_last_valid_rotation(bound_client):
+    bound_client.set_view_helper_frame([0, 0, 2, 0], label="G54")
+    for bad in ([0] * 4, [1, 2], np.diag([2, 1, 1]), [np.nan, 0, 0, 1]):
+        with pytest.raises(ValueError):
+            bound_client.set_view_helper_frame(bad)
+    with ws_connect(f"ws://127.0.0.1:{bound_client.port}", open_timeout=5) as ws:
+        msg = json.loads(ws.recv(timeout=5))
+        assert msg == {
+            "type": "set_view_helper_frame",
+            "rotation": [0, 0, 1, 0],
+            "label": "G54",
+        }
+        bound_client.set_view_helper_frame()
+        assert json.loads(ws.recv(timeout=5)) == {**msg, "rotation": None, "label": ""}
+
+
 def test_dimension_specs_record_for_reconnect_and_survive_clear():
     """add_dimension normalises and records its spec without a connected
     viewer; clear() keeps dimensions, clear_dimensions() drops them."""

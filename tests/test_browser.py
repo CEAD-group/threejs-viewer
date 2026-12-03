@@ -8552,6 +8552,71 @@ def test_gizmo_axis_click_snaps_ortho_and_flips(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
+def test_frame_gizmo_bubble_positions_clicks_and_clear(viewer_client, viewer_page):
+    page = viewer_page
+    for rotation, camera, bubble, direction in (
+        ([[0, -1, 0], [1, 0, 0], [0, 0, 1]], [3, 5, 4], "posX", [0, 1, 0]),
+        ([1, 0, 0, 0], [4, 3, -5], "posZ", [0, 0, -1]),
+        (np.diag([-1, 1, 1]), [-5, 3, 4], "posX", [-1, 0, 0]),
+        (None, [5, 3, 4], "posX", [1, 0, 0]),
+    ):
+        viewer_client.set_camera(
+            position=camera, target=[0, 0, 0], up=[0, 0, 1], projection="perspective"
+        )
+        viewer_client.set_view_helper_frame(rotation, label="G54")
+        settle(viewer_client)
+        frames(page)
+        label = page.locator(".tjsv-view-frame")
+        assert label.is_visible() == (rotation is not None)
+        if rotation is not None:
+            assert label.inner_text() == "G54"
+        # Click the screen position independently predicted from the work axis.
+        xy = page.evaluate(
+            """([axis, bubble]) => {
+            const v = window.threejsViewer;
+            const p = v._camera.position.clone().fromArray(axis).applyQuaternion(v._camera.quaternion.clone().invert());
+            const dim = v.getViewHelperSize(), dom = v._renderer.domElement.getBoundingClientRect();
+            const clientX = dom.right - dim / 2 + p.x * dim / 4;
+            const clientY = dom.bottom - v._gizmoLiftCss() - dim / 2 - p.y * dim / 4;
+            return [clientX, clientY, v._gizmoHitTest({clientX, clientY}).hit?.userData.type];
+        }""",
+            [direction, bubble],
+        )
+        assert xy[2] == bubble
+        page.mouse.click(*xy[:2])
+        _wait_view_tween_done(page)
+        actual = page.evaluate("""() => {
+            const v = window.threejsViewer;
+            return v._camera.position.clone().sub(v._controls.target).normalize().toArray();
+        }""")
+        assert actual == pytest.approx(direction, abs=1e-6)
+
+
+@pytest.mark.browser
+def test_orbit_smoothly_levels_an_inverted_frame_view(viewer_client, viewer_page):
+    page = viewer_page
+    viewer_client.set_view_helper_frame([1, 0, 0, 0], label="G55")
+    settle(viewer_client)
+    page.evaluate("window.threejsViewer._gizmoAxisClick('right')")
+    _wait_view_tween_done(page)
+    page.evaluate("""() => {
+        const v = window.threejsViewer;
+        window.rollSamples = [];
+        function sample() {
+            const up = v._camera.up.clone().set(0, 1, 0).applyQuaternion(v._camera.quaternion);
+            window.rollSamples.push(up.z);
+            if (up.z < 0.999 && window.rollSamples.length < 500) requestAnimationFrame(sample);
+        }
+        sample();
+    }""")
+    _drag_canvas(page, 5, 0)
+    page.wait_for_function("window.rollSamples.at(-1) > 0.999")
+    samples = page.evaluate("window.rollSamples")
+    assert samples[0] == pytest.approx(-1)
+    assert any(-0.7 < z < 0.7 for z in samples)
+
+
+@pytest.mark.browser
 def test_projection_button_indicates_and_toggles(viewer_client, viewer_page):
     """The gimbal-corner P/O button shows the CURRENT projection (P/O label +
     .ortho accent), toggles it on click, and tracks auto-projection switches."""

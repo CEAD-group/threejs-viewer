@@ -846,6 +846,7 @@ class ViewerClient:
         self._toolbar_visible: Optional[dict] = None
         # Navigation mode set via set_navigation, merged; re-sent on reconnect.
         self._navigation: Optional[dict] = None
+        self._view_helper_frame: Optional[dict] = None
         # Accumulated set_sun fields, re-sent on reconnect.
         self._sun_state: Dict[str, Any] = {}
         # Runtime set_display_quality value, re-sent on reconnect.
@@ -1134,6 +1135,12 @@ class ViewerClient:
         if self._navigation is not None:
             try:
                 websocket.send(json.dumps(self._navigation))
+            except Exception:
+                pass
+
+        if self._view_helper_frame is not None:
+            try:
+                websocket.send(json.dumps(self._view_helper_frame))
             except Exception:
                 pass
 
@@ -4908,6 +4915,43 @@ class ViewerClient:
         if fill is not None:
             msg["fill"] = fill
         self._send(msg)
+
+    def set_view_helper_frame(self, rotation=None, label: str = "") -> None:
+        """Set the corner gizmo's axes and the side views its bubbles select.
+
+        Supply a local-to-world quaternion [x, y, z, w] or a row-major
+        orthonormal 3-by-3 matrix whose columns are the frame axes in world
+        coordinates. A matrix may represent a reflected frame. The optional
+        label names the frame beside the gizmo. Pass None to restore world
+        axes and hide the label. Replayed on reconnect.
+        """
+        if not isinstance(label, str):
+            raise ValueError("label must be a string")
+        if rotation is not None:
+            r = np.asarray(rotation, dtype=np.float64)
+            if not np.isfinite(r).all():
+                raise ValueError("rotation must be finite")
+            if r.shape == (4,):
+                scale = np.max(np.abs(r))
+                if scale == 0:
+                    raise ValueError("quaternion must have nonzero length")
+                r = r / scale
+                r /= np.linalg.norm(r)
+            elif r.shape != (3, 3) or not np.allclose(
+                r.T @ r, np.eye(3), rtol=0, atol=1e-6
+            ):
+                raise ValueError(
+                    "rotation must be a quaternion or orthonormal 3x3 matrix"
+                )
+            rotation = r.tolist()
+        msg = {
+            "type": "set_view_helper_frame",
+            "rotation": rotation,
+            "label": label if rotation is not None else "",
+        }
+        self._view_helper_frame = msg
+        if self._ws is not None:
+            self._send(msg)
 
     def set_view(self, name: str, animate: bool = True) -> None:
         """Snap the camera to a pre-defined view.
