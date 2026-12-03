@@ -13181,6 +13181,7 @@ class ClipCapController {
         attr.needsUpdate = true;
         ud.__regionKey = key;
         ud.__regionBakeAt = now;
+        this.v._needsDraw = true;  // A throttled rebake can finish after the requested frame.
         return true;
     }
 }

@@ -13750,7 +13750,8 @@ def test_overlay_can_request_frames_on_demand(viewer_page):
             ...live._options, autoConnect: false, continuousOverlayRendering: false
         });
     }""")
-    frames(viewer_page, 30)
+    viewer_page.wait_for_function("window.embed._envMap !== null")
+    frames(viewer_page)
     frame = "window.embed._renderer.info.render.frame"
     before = viewer_page.evaluate(frame)
     viewer_page.evaluate("""() => {
