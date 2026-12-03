@@ -1287,6 +1287,8 @@ class ViewerClient:
                     msg_type = data.get("type")
                     if msg_type == "hello":
                         self._handle_hello(websocket, data)
+                    elif msg_type == "ping":
+                        websocket.send('{"type":"pong"}')
                     elif msg_type == "assets_loaded":
                         self._assets_loaded_event.set()
                     elif msg_type == "polyline_pick":
@@ -1334,7 +1336,15 @@ class ViewerClient:
             )
         # Send our version back so the viewer can also check
         try:
-            websocket.send(json.dumps({"type": "hello", "client_version": __version__}))
+            websocket.send(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "client_version": __version__,
+                        "supports_ping": True,
+                    }
+                )
+            )
         except Exception:
             pass
 

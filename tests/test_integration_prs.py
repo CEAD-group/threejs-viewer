@@ -194,6 +194,7 @@ _CONNECT_HARNESS = """(options) => {
         v._destroyed = true;
         Object.assign(window, real);
         document.removeEventListener('visibilitychange', v._onVisibilityChange);
+        window.removeEventListener('online', v._onVisibilityChange);
     };
     window.__connectHarness = h;
     return true;
@@ -291,6 +292,88 @@ def test_accept_then_close_keeps_backing_off(viewer_page):
         "stableMs": 5000,
         "failures": 0,
     }
+
+
+@pytest.mark.browser
+def test_heartbeat_negotiation_and_idle_reset(viewer_page):
+    for options, before_hello, interval in (
+        (None, None, 15000),
+        ({"livenessTimeoutMs": 6000}, 6000, 6000),
+        ({"livenessTimeoutMs": 0}, None, None),
+    ):
+        viewer_page.evaluate(_CONNECT_HARNESS, options)
+        result = viewer_page.evaluate("""async () => {
+            const h = window.__connectHarness, v = h.v;
+            try {
+                v.connect(); await h.tick();
+                const ws = h.sockets[0];
+                ws.readyState = 1; ws.onopen();
+                const delay = () => h.timers.get(v._livenessTimer)?.ms ?? null;
+                const message = (type, extra = {}) => ws.onmessage({data: JSON.stringify({type, ...extra})});
+                message('hello', {client_version: '0.0.0-dev'});
+                const before = delay();
+                message('hello', {client_version: '0.0.0-dev', supports_ping: true});
+                const negotiated = delay();
+                if (negotiated !== null) {
+                    await h.fire(v._livenessTimer);
+                    const deadline = v._livenessTimer;
+                    message('app_update');
+                    if (h.timers.has(deadline)) throw Error('scene traffic must cancel the pong deadline');
+                    v._needsDraw = false;
+                    message('pong');
+                    if (v._needsDraw) throw Error('pong requested a redraw');
+                }
+                return [before, negotiated, delay()];
+            } finally { h.restore(); }
+        }""")
+        assert result == [before_hello, interval, interval]
+
+
+@pytest.mark.browser
+def test_half_open_socket_reconnects_and_replays(viewer_client, page):
+    """Hold both directions of the first real socket open and silently drop its traffic."""
+    connections = []
+    stall_first = False
+
+    def proxy(browser):
+        server = browser.connect_to_server()
+        connections.append(browser)
+
+        def drop():
+            return stall_first and browser is connections[0]
+
+        def from_server(raw):
+            if not drop():
+                browser.send(raw)
+
+        server.on_message(from_server)
+        browser.on_message(lambda raw: None if drop() else server.send(raw))
+
+    page.route_web_socket("**/*", proxy)
+    page.clock.install()
+    viewer_client.set_sun(azimuth=30)
+    page.goto(viewer_client.viewer_url)
+    page.wait_for_function(
+        "window.threejsViewer?._livenessTimer && window.threejsViewer.getSun().azimuth === 30"
+    )
+    page.evaluate("""() => window.threejsViewer._ws.addEventListener('message', e => {
+        if (JSON.parse(e.data).type === 'pong') window.pongReceived = true;
+    })""")
+    page.clock.fast_forward(15_001)
+    page.wait_for_function("window.pongReceived")
+    assert len(connections) == 1
+    stall_first = True
+    viewer_client.set_sun(azimuth=110)
+    page.evaluate("""() => {
+        window.transitions = [];
+        window.threejsViewer.onConnectionChange((on, error) => window.transitions.push(on || error.phase));
+        window.dispatchEvent(new Event('online'));
+    }""")
+    page.clock.fast_forward(15_001)
+    page.clock.fast_forward(501)
+    page.wait_for_function("window.threejsViewer.getSun().azimuth === 110")
+    assert len(connections) == 2
+    assert page.evaluate("window.transitions") == ["liveness", True]
 
 
 @pytest.mark.browser

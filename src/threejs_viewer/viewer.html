@@ -1938,6 +1938,7 @@ const CLIP_AXIS_NORMALS = {
  * @property {string} [wsUrl]                             Full WebSocket URL override. When omitted, falls back to `ws://${host}:${port}` where host comes from the `ws_host` query param (default `localhost`) and port from the `ws_port` query param, `wsPort`, or 5666
  * @property {number} [wsPort]                            WebSocket port used when `wsUrl` is not provided (default 5666)
  * @property {boolean} [autoConnect]                      Auto-connect on construction (default true)
+ * @property {number} [livenessTimeoutMs]                 After this much silence send {"type":"ping"}, then reconnect if another interval passes without a message. Defaults to 15000 ms when the server hello includes supports_ping: true. A positive override enables checks on any server that answers ping with pong. Zero disables checks.
  * @property {number|string} [handshakeTimeoutMs]         Close and retry a WebSocket still CONNECTING after this many ms (default 65000, raised to 5000 when lower, `Infinity` = no cutoff; issue #273). Keep it above 60000 for Firefox, which holds a socket in CONNECTING for up to 60 s after failed handshakes. The standalone viewer.html also reads the `handshake_timeout_ms` URL query param.
  * @property {Object<string, string>} [cubemapData]       Map of face name (px/nx/py/ny/pz/nz) -> gzip+base64 Radiance HDR (omit to load static/cubemaps/paul-lobe-haus/*.hdr next to the module)
  * @property {Object<string, {format: string, faces: Object<string, string>}>} [cubemaps]  Named cubemap sets (format hdr/png/jpg, faces gzip+base64) offered in the Lighting panel's picker; URL `cubemap` / localStorage pick one
@@ -1968,7 +1969,7 @@ const CLIP_AXIS_NORMALS = {
  * present only when the browser exposes it (a same-origin `wsUrl`).
  *
  * @typedef {Object} ConnectError
- * @property {'probe'|'timeout'|'handshake'|'closed'} phase  probe request failed / socket still CONNECTING at `handshakeTimeoutMs` / socket closed before opening / an open socket closed
+ * @property {'probe'|'timeout'|'handshake'|'closed'|'liveness'} phase  probe failed / stalled handshake / rejected handshake / open socket closed / open socket stopped answering
  * @property {number} at                                   `Date.now()` of the failure
  * @property {number} attempt                              consecutive failures so far, including this one
  * @property {number} retryInMs                            delay before the next attempt
@@ -20709,6 +20710,7 @@ class ThreeJSViewer {
         /** @type {ConnectError|null} */
         this._lastConnectError = null;
         this._stableOpenTimeout = null;
+        this._livenessTimer = null;
         /** @type {(() => void)|null} */
         this._onVisibilityChange = null;
         this._animationFrameId = null;
@@ -24989,6 +24991,12 @@ class ThreeJSViewer {
         // targets the same endpoint as the eventual WebSocket upgrade.
         const probeUrl = this._wsUrl.replace(/^ws/, 'http');
         const handshakeMs = resolveHandshakeTimeoutMs(this._options?.handshakeTimeoutMs);
+        const configuredInterval = this._options?.livenessTimeoutMs;
+        // A custom backend can share this viewer without implementing heartbeats.
+        // With no explicit option, wait for the server to advertise support.
+        const explicitInterval = Number.isFinite(configuredInterval)
+            ? Math.min(Math.max(0, configuredInterval), 2 ** 31 - 1) : null;
+        let probeLiveness = null;
         /** @type {number|undefined} this attempt's probe status, when the browser exposes it */
         let probeStatus;
 
@@ -25038,6 +25046,40 @@ class ThreeJSViewer {
 
             const ws = this._ws = new WebSocket(this._wsUrl);
             let opened = false, stable = false;
+            let interval = explicitInterval ?? 0;
+            const disconnected = (failure) => {
+                clearTimeout(this._handshakeTimeout);
+                clearTimeout(this._stableOpenTimeout);
+                clearTimeout(this._livenessTimer);
+                probeLiveness = null;
+                this._ws = null;
+                this._statusDot.className = 'tjsv-status-dot disconnected';
+                this._statusDot.title = 'Waiting for Python...';
+                this._statusText.textContent = 'Waiting...';
+                retry(failure);
+                if (this._connected) {
+                    this._connected = false;
+                    this._fireConnectionChange(false);
+                }
+            };
+            const ping = () => {
+                if (this._destroyed || this._ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+                clearTimeout(this._livenessTimer);
+                this.send({ type: 'ping' });
+                this._livenessTimer = setTimeout(() => {
+                    // A half-open transport may never deliver its own close event.
+                    // Retire it now so a late message or close cannot affect the replacement.
+                    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+                    ws.close();
+                    disconnected({ phase: 'liveness' });
+                }, interval);
+            };
+            const received = () => {
+                if (!interval) return;
+                probeLiveness = ping;
+                clearTimeout(this._livenessTimer);
+                this._livenessTimer = setTimeout(ping, interval);
+            };
             const markStable = () => {
                 if (stable) return;
                 stable = true;
@@ -25074,26 +25116,15 @@ class ThreeJSViewer {
                 this._assetsComplete = false;
                 this._connected = true;
                 this.send({ type: 'hello', viewer_version: VIEWER_VERSION });
+                received();
                 // Fired last, after the generation bumps and the hello, so a
                 // handleMessage() from the callback is not discarded as stale.
                 this._fireConnectionChange(true);
             };
 
             ws.onclose = (/** @type {CloseEvent} */ event) => {
-                clearTimeout(this._handshakeTimeout);
-                clearTimeout(this._stableOpenTimeout);
-                this._statusDot.className = 'tjsv-status-dot disconnected';
-                this._statusDot.title = 'Waiting for Python...';
-                this._statusText.textContent = 'Waiting...';
                 const close = { code: event?.code, reason: event?.reason ?? '' };
-                // Failures count from 0 after a stable open, so a server restart is retried after 500 ms.
-                retry(opened ? { phase: 'closed', ...close } : withProbeStatus({ phase: 'handshake', ...close }));
-                // A socket that never opened (failed handshake) closes too; only
-                // an open-to-closed transition is a change worth reporting.
-                if (this._connected) {
-                    this._connected = false;
-                    this._fireConnectionChange(false);
-                }
+                disconnected(opened ? { phase: 'closed', ...close } : withProbeStatus({ phase: 'handshake', ...close }));
             };
 
             ws.onerror = () => {};
@@ -25102,6 +25133,9 @@ class ThreeJSViewer {
                 markStable();
                 const tParse = performance.now();
                 const data = JSON.parse(event.data);
+                if (data.type === 'hello' && data.supports_ping === true && explicitInterval === null) interval = 15000;
+                received();
+                if (interval && data.type === 'pong') return; // Transport traffic leaves an idle scene idle.
                 const parseMs = performance.now() - tParse;
                 if (parseMs > 200) {
                     console.warn(
@@ -25117,13 +25151,18 @@ class ThreeJSViewer {
 
         // A hidden tab throttles timers, so a tab shown again retries now instead of after the backoff.
         this._onVisibilityChange = () => {
-            if (document.visibilityState !== 'visible' || this._destroyed || this._connected
-                || !this._reconnectTimeout) return;
+            if (document.visibilityState !== 'visible' || this._destroyed) return;
+            if (this._connected) {
+                probeLiveness?.();
+                return;
+            }
+            if (!this._reconnectTimeout) return;
             clearTimeout(this._reconnectTimeout);
             this._reconnectTimeout = null;
             doConnect();
         };
         document.addEventListener('visibilitychange', this._onVisibilityChange);
+        window.addEventListener('online', this._onVisibilityChange);
 
         doConnect();
     }
@@ -30134,7 +30173,7 @@ class ThreeJSViewer {
         }
         cancelAnimationFrame(this._animationFrameId);
         if (this._ws) {
-            this._ws.onclose = null;
+            this._ws.onopen = this._ws.onclose = this._ws.onmessage = this._ws.onerror = null;
             this._ws.close();
             this._ws = null;
         }
@@ -30148,7 +30187,9 @@ class ThreeJSViewer {
         clearTimeout(this._reconnectTimeout);
         clearTimeout(this._handshakeTimeout);
         clearTimeout(this._stableOpenTimeout);
+        clearTimeout(this._livenessTimer);
         if (this._onVisibilityChange) document.removeEventListener('visibilitychange', this._onVisibilityChange);
+        if (this._onVisibilityChange) window.removeEventListener('online', this._onVisibilityChange);
         cancelAnimationFrame(this._pendingResizeRaf);
         this._resizeObserver.disconnect();
         this._offscreenObserver?.disconnect();
