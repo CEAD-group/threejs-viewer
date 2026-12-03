@@ -1264,8 +1264,6 @@ def test_points_lod_streams_nodes_within_budget(viewer_client, viewer_page):
     # All births are > 0, so at the default scrub time t=0 every node is
     # time-culled and nothing streams (that per-node culling is itself part
     # of the design). Scrub into the live range to start streaming.
-    settle(viewer_client)
-    viewer_client.set_clipping_plane([1, 0, 0], distance=1, panel=False)
     viewer_client.set_points_time("cloud", 3.5)
     info = None
     for _ in range(100):
@@ -1302,19 +1300,6 @@ def test_points_lod_streams_nodes_within_budget(viewer_client, viewer_page):
     )
     assert info["time"] == 3.5  # set_points_time reached the shared uniform
 
-    # The hierarchy was already registered when clipping began. Its children
-    # arrive later and must share the live plane even before another move.
-    def node_planes_are_live():
-        return viewer_page.evaluate("""() => {
-            const v = window.threejsViewer, nodes = v._objects.get('cloud').children;
-            return nodes.length > 0 && nodes.every(n => n.material.clippingPlanes === v._clipPlanes);
-        }""")
-
-    assert node_planes_are_live()
-    viewer_client.set_clipping_plane([1, 0, 0], distance=2, panel=False)
-    settle(viewer_client)
-    assert node_planes_are_live()
-
     # Scrub past every removal time: all nodes must time-cull back out.
     viewer_client.set_points_time("cloud", 100.0)
     visible = None
@@ -1331,6 +1316,36 @@ def test_points_lod_streams_nodes_within_budget(viewer_client, viewer_page):
         if visible == 0:
             break
     assert visible == 0, f"{visible} nodes still visible after all removals"
+
+
+@pytest.mark.browser
+def test_streamed_clip_applies_to_late_points_nodes(viewer_client, viewer_page):
+    points = np.random.default_rng(42).random((512, 3)).astype(np.float32)
+    viewer_client.add_points(
+        "cloud",
+        points,
+        birth_times=np.ones(len(points)),
+        lod={"node_capacity": 64, "point_budget": 512, "refine_pixels": 1},
+    )
+    # Birth times keep all nodes unloaded until we advance the cloud clock.
+    viewer_page.wait_for_function("window.threejsViewer._objects.has('cloud')")
+    viewer_client.set_clipping_plane(
+        [1, 0, 0], distance=0.25, show_helper=False, panel=False
+    )
+    viewer_client.set_points_time("cloud", 2)
+    viewer_page.wait_for_function(
+        "window.threejsViewer._objects.get('cloud').userData.pointsLOD.loadedPoints === 512"
+    )
+    inspect_nodes = """() => {
+        const v = window.threejsViewer, nodes = v._objects.get('cloud').children;
+        return nodes.length > 1 && nodes.every(n => n.material.clippingPlanes === v._clipPlanes);
+    }"""
+    assert viewer_page.evaluate(inspect_nodes)
+    viewer_client.set_clipping_plane(
+        [1, 0, 0], distance=0.75, show_helper=False, panel=False
+    )
+    viewer_page.wait_for_function("window.threejsViewer._clipPlane.constant === -0.75")
+    assert viewer_page.evaluate(inspect_nodes)
 
 
 @pytest.mark.browser
