@@ -13703,12 +13703,27 @@ def test_visible_stationary_scene_stops_drawing(viewer_client, viewer_page):
     frames(viewer_page, 30)
     frame = "window.threejsViewer._renderer.info.render.frame"
     before = viewer_page.evaluate(frame)
+    viewer_page.evaluate(
+        "window.idleBox = window.threejsViewer.getObject('idle-box'); void 0"
+    )
     frames(viewer_page, 10)
     assert viewer_page.evaluate(frame) == before
+
+    viewer_page.evaluate("""() => {
+        window.idleBox.material.color.setHex(0x33CC33);
+        window.threejsViewer.requestRender();
+        window.threejsViewer.requestRender();
+    }""")
+    frames(viewer_page, 2)
+    after_edit = viewer_page.evaluate(frame)
+    assert after_edit > before
+    frames(viewer_page, 5)
+    assert viewer_page.evaluate(frame) == after_edit
+
     viewer_client.set_camera(position=[6, 6, 4], target=[0, 0, 0])
     settle(viewer_client)
     frames(viewer_page, 3)
-    assert viewer_page.evaluate(frame) > before
+    assert viewer_page.evaluate(frame) > after_edit
 
     after_camera = viewer_page.evaluate(frame)
     viewer_client.set_color("idle-box", 0xCC3333)
@@ -13722,3 +13737,32 @@ def test_visible_stationary_scene_stops_drawing(viewer_client, viewer_page):
     later = viewer_page.evaluate(_RENDER_STATE_JS)
     assert later["playing"] and later["time"] > playing["time"]
     assert later["frame"] > playing["frame"]
+
+
+@pytest.mark.browser
+def test_overlay_can_request_frames_on_demand(viewer_page):
+    viewer_page.evaluate("""() => {
+        const live = window.threejsViewer;
+        const host = document.createElement('div');
+        host.style.cssText = 'position:fixed;inset:0;width:300px;height:240px';
+        document.body.appendChild(host);
+        window.embed = new live.constructor(host, {
+            ...live._options, autoConnect: false, continuousOverlayRendering: false
+        });
+    }""")
+    frames(viewer_page, 30)
+    frame = "window.embed._renderer.info.render.frame"
+    before = viewer_page.evaluate(frame)
+    viewer_page.evaluate("""() => {
+        const v = window.embed;
+        v.addOverlay(v._scene.clone(false), {id: 'annotation'});
+    }""")
+    frames(viewer_page, 5)
+    mounted = viewer_page.evaluate(frame)
+    assert mounted > before
+    frames(viewer_page, 5)
+    assert viewer_page.evaluate(frame) == mounted
+    viewer_page.evaluate("window.embed.removeOverlay('annotation')")
+    frames(viewer_page, 3)
+    assert viewer_page.evaluate(frame) > mounted
+    viewer_page.evaluate("window.embed.destroy()")
