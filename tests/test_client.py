@@ -3,6 +3,7 @@
 import json
 import math
 import socket
+import threading
 import urllib.request
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -20,6 +21,27 @@ def test_client_instantiation():
     assert client.host == "localhost"
     assert client.port == 5666
     assert client.open_browser is True
+
+
+def test_heartbeat_during_blocked_menu_callback(bound_client):
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_action(event):
+        entered.set()
+        release.wait(10)
+
+    bound_client.on_menu_action(slow_action)
+    with ws_connect(f"ws://127.0.0.1:{bound_client.port}", open_timeout=5) as ws:
+        ws.send(json.dumps({"type": "hello", "viewer_version": "0.0.0-dev"}))
+        hello = json.loads(ws.recv(timeout=5))
+        assert hello["type"] == "hello" and hello["supports_ping"] is True
+        ws.send(json.dumps({"type": "menu_action", "menu": "tools", "item": "run"}))
+        try:
+            assert entered.wait(5)
+            ws.send(json.dumps({"type": "ping"}))
+            assert json.loads(ws.recv(timeout=2)) == {"type": "pong"}
+        finally:
+            release.set()
 
 
 def test_viewer_path():

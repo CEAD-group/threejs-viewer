@@ -316,6 +316,11 @@ def test_heartbeat_negotiation_and_idle_reset(viewer_page):
                 const negotiated = delay();
                 if (negotiated !== null) {
                     await h.fire(v._livenessTimer);
+                    // A suspended tab may wake after the deadline with a pong already queued.
+                    const wake = performance.now() + 3 * negotiated;
+                    Object.defineProperty(performance, 'now', {configurable:true, value: () => wake});
+                    try { await h.fire(v._livenessTimer); } finally { delete performance.now; }
+                    if (ws.readyState !== 1) throw Error('late timer closed a healthy socket');
                     const deadline = v._livenessTimer;
                     message('app_update');
                     if (h.timers.has(deadline)) throw Error('scene traffic must cancel the pong deadline');
@@ -370,7 +375,8 @@ def test_half_open_socket_reconnects_and_replays(viewer_client, page):
         window.dispatchEvent(new Event('online'));
     }""")
     page.clock.fast_forward(15_001)
-    page.clock.fast_forward(501)
+    retry = page.evaluate("window.threejsViewer.lastConnectError().retryInMs")
+    page.clock.fast_forward(retry + 1)
     page.wait_for_function("window.threejsViewer.getSun().azimuth === 110")
     assert len(connections) == 2
     assert page.evaluate("window.transitions") == ["liveness", True]

@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import numbers
+import queue
 import socket
 import threading
 import time
@@ -1280,36 +1281,55 @@ class ViewerClient:
             except Exception:
                 pass
 
-        try:
-            for message in websocket:
-                try:
-                    data = json.loads(message)
-                    msg_type = data.get("type")
-                    if msg_type == "hello":
-                        self._handle_hello(websocket, data)
-                    elif msg_type == "ping":
+        # Application events stay ordered on this connection's handler thread.
+        # Its callbacks can take arbitrarily long, so answer heartbeat probes on
+        # the socket reader before handing application messages to the handler.
+        incoming = queue.SimpleQueue()
+        closed = object()
+
+        def read_socket():
+            try:
+                for message in websocket:
+                    try:
+                        data = json.loads(message)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(data, dict) and data.get("type") == "ping":
                         websocket.send('{"type":"pong"}')
-                    elif msg_type == "assets_loaded":
-                        self._assets_loaded_event.set()
-                    elif msg_type == "polyline_pick":
-                        self._dispatch_polyline_pick(data)
-                    elif msg_type == "object_clicked":
-                        self._dispatch_object_click(data)
-                    elif msg_type == "menu_action":
-                        self._dispatch_menu_action(data)
-                    elif msg_type == "transform_gizmo":
-                        self._dispatch_object_move(data)
-                    elif msg_type == "axis_control_change":
-                        self._dispatch_axis_control_change(data)
-                    elif msg_type in ("dimension_created", "dimension_tool_cancelled"):
-                        self._dispatch_dimension_event(data)
                     else:
-                        request_id = data.get("requestId")
-                        if request_id and request_id in self._pending_responses:
-                            self._responses[request_id] = data
-                            self._pending_responses[request_id].set()
-                except json.JSONDecodeError:
-                    pass
+                        incoming.put(data)
+            except Exception:
+                pass  # The connection handler also ends on a transport failure.
+            finally:
+                incoming.put(closed)
+
+        threading.Thread(
+            target=read_socket, name="viewer-ws-reader", daemon=True
+        ).start()
+        try:
+            for data in iter(incoming.get, closed):
+                msg_type = data.get("type")
+                if msg_type == "hello":
+                    self._handle_hello(websocket, data)
+                elif msg_type == "assets_loaded":
+                    self._assets_loaded_event.set()
+                elif msg_type == "polyline_pick":
+                    self._dispatch_polyline_pick(data)
+                elif msg_type == "object_clicked":
+                    self._dispatch_object_click(data)
+                elif msg_type == "menu_action":
+                    self._dispatch_menu_action(data)
+                elif msg_type == "transform_gizmo":
+                    self._dispatch_object_move(data)
+                elif msg_type == "axis_control_change":
+                    self._dispatch_axis_control_change(data)
+                elif msg_type in ("dimension_created", "dimension_tool_cancelled"):
+                    self._dispatch_dimension_event(data)
+                else:
+                    request_id = data.get("requestId")
+                    if request_id and request_id in self._pending_responses:
+                        self._responses[request_id] = data
+                        self._pending_responses[request_id].set()
         except Exception:
             pass
         finally:
