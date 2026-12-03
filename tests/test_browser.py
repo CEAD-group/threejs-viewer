@@ -7800,7 +7800,12 @@ def test_eye_that_is_off_wins_over_later_visibility_messages(
     settle(viewer_client)
     page.evaluate("() => window.threejsViewer._seekToTime(3.0)")
     assert page.evaluate(vis) == [False, False, True]
-    page.evaluate("() => window.__eyeMenu.setItem('boxes', {checked: true})")
+    # setItem from code must request a frame on an idle viewer (#401).
+    assert page.evaluate(
+        "() => { window.threejsViewer._needsDraw = false;"
+        " window.__eyeMenu.setItem('boxes', {checked: true});"
+        " return window.threejsViewer._needsDraw; }"
+    )
     assert page.evaluate(vis) == [True, True, True]
     # Playback restores only what the animation switches: a page-side hide survives a seek.
     page.evaluate(

@@ -11534,7 +11534,8 @@ class MenuController {
     /** @param {MenuItemSpec} it @param {boolean} on */
     _applyEye(it, on) {
         this._eyeEpoch = (this._eyeEpoch || 0) + 1;
-        this._viewer._shadowDirty = true;
+        // A settled viewer skips frames, so a code-driven flip must request one (#401).
+        this._viewer.requestShadowUpdate();
         if (typeof it.apply === 'function') return it.apply(on, it) !== false;
         for (const [objId, obj] of this._viewer._objects) {
             if (obj && this._eyeOwns(it, objId)) obj.visible = on;
