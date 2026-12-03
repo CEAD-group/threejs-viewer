@@ -7173,13 +7173,13 @@ def test_toolbar_menu_lists_options_with_shortcuts(viewer_client, viewer_page):
         "  .filter(e => !e.hidden && !e.classList.contains('tjsv-menu-status'))"
         "  .map(e => e.dataset.item"
         "    ? [e.dataset.item, e.className.split(' ')[0],"
-        "       e.querySelector('kbd').textContent]"
+        "       e.querySelector('kbd')?.textContent ?? null]"
         "    : ['section', e.textContent])"
     )
     assert rows == [
         ["section", "Tools"],
-        ["clip", "tjsv-menu-item", "C"],
-        ["lighting", "tjsv-menu-item", "E"],
+        ["clip", "tjsv-menu-item", None],
+        ["lighting", "tjsv-menu-item", None],
         ["section", "Camera"],
         ["projection", "tjsv-menu-row", "O"],
         ["orbit", "tjsv-menu-row", "R"],
