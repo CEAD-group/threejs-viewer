@@ -1522,6 +1522,11 @@ class ViewerControls extends THREE.EventDispatcher {
             }
         }
         if (e.pointerId !== this._activePointerId && this._state !== STATE.TOUCH) return;
+        this.cancelGesture();
+    }
+
+    /** End camera input when another control takes ownership of the gesture. */
+    cancelGesture() {
         this._touches.clear();
         this._state = STATE.NONE;
         this._activePointerId = null;
@@ -19536,6 +19541,7 @@ class TransformGizmoController {
     /** @param {Gizmo} g */
     _onObjectChange(g) {
         this.v._shadowDirty = true;
+        if (this.v._cancellingGizmoDrag) return;  // reset emits objectChange before the final cancel report
         const s = this.translateSnap;
         if (s && this.translateSnapRelative && g.object
             && g.control.getMode() === 'translate') {
@@ -19743,7 +19749,7 @@ class TransformGizmoController {
             // consumer that branches translate-vs-rotate silently discards
             // Alt rotate-drags (issue #84).
             mode: g.control.getMode(),
-            phase: flush ? 'end' : 'move',
+            phase: flush ? (this.v._cancellingGizmoDrag ? 'cancel' : 'end') : 'move',
         };
         this.v.send({ type: 'transform_gizmo', ...payload });
         for (const cb of this._reportHooks.slice()) {
@@ -19881,6 +19887,7 @@ class TransformGizmoController {
     /** @param {PointerEvent} e */
     _selectDown(e) {
         if (!this.enabled || !this.clickSelect || e.button !== 0) return;
+        if (!this._allGizmos().some(g => g.control.dragging)) this._interacted = false;
         this._downX = e.clientX;
         this._downY = e.clientY;
     }
@@ -21490,7 +21497,12 @@ class ThreeJSViewer {
             if (!this._objectClickPointers.size) this._objectClickMulti = false;
             return multi;
         };
+        this._gizmoPointerId = /** @type {number|null} */ (null);
+        this._cancellingGizmoDrag = false;
+        this._onGizmoBlur = () => this._cancelGizmoDrag(this._gizmoPointerId);
+        this._onGizmoCaptureLost = (/** @type {PointerEvent} */ e) => this._cancelGizmoDrag(e.pointerId);
         this._onObjectClickDown = (e) => {
+            if (e.button === 0 && this._gizmoPointerId === null) this._gizmoPointerId = e.pointerId;
             // A primary pointer starts a new gesture; this also drops ids whose release was missed.
             if (e.isPrimary) { this._objectClickPointers.clear(); this._objectClickMulti = false; }
             this._objectClickPointers.add(e.pointerId);
@@ -21500,10 +21512,12 @@ class ThreeJSViewer {
                 : { x: e.clientX, y: e.clientY, button: e.button, pointerId: e.pointerId };
         };
         this._onObjectClickCancel = (e) => {
+            this._cancelGizmoDrag(e.pointerId);
             this._releaseObjectClickPointer(e);
             this._objectClickDown = null;
         };
         this._onObjectClickUp = (e) => {
+            if (e.pointerId === this._gizmoPointerId) this._gizmoPointerId = null;
             const multi = this._releaseObjectClickPointer(e);
             const down = this._objectClickDown;
             if (!down) return;
@@ -21541,6 +21555,8 @@ class ThreeJSViewer {
         this._renderer.domElement.addEventListener('pointerdown', this._onObjectClickDown);
         window.addEventListener('pointerup', this._onObjectClickUp);
         window.addEventListener('pointercancel', this._onObjectClickCancel);
+        this._renderer.domElement.addEventListener('lostpointercapture', this._onGizmoCaptureLost);
+        window.addEventListener('blur', this._onGizmoBlur);
 
         // Polyline point-picking (opt-in; enabled from Python via
         // set_polyline_picking). Hover shows a marker on the nearest line, a
@@ -22033,6 +22049,30 @@ class ThreeJSViewer {
     _allTransformControls() {
         const tg = this._transformGizmo;
         return [...(tg ? tg._allGizmos().map((g) => g.control) : []), this._clipMoveGizmo, this._clipGizmo];
+    }
+
+    /** Release the stock controls' transient move listeners and roll an active
+     * gesture back through the same cleanup that restores orbit on pointerup.
+     * @param {number|null} pointerId */
+    _cancelGizmoDrag(pointerId) {
+        if (pointerId === null || pointerId !== this._gizmoPointerId) return;
+        this._gizmoPointerId = null;
+        const canvas = this._renderer.domElement;
+        this._cancellingGizmoDrag = true;
+        try {
+            for (const control of this._allTransformControls()) {
+                // Three installs this on every enabled control before it hit-tests.
+                canvas.removeEventListener('pointermove', control._onPointerMove);
+                if (!control.dragging) continue;
+                // The camera also saw pointerdown before the handle disabled orbit.
+                this._controls.cancelGesture();
+                if (control.object) control.reset();
+                control.pointerUp(null);
+                if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
+            }
+        } finally {
+            this._cancellingGizmoDrag = false;
+        }
     }
 
     /** @param {any} child */
@@ -30031,7 +30071,8 @@ class ThreeJSViewer {
     /**
      * Register a hook fired as the gizmo moves/rotates its target. Payload:
      * `{id, position:[x,y,z], quaternion:[x,y,z,w], scale:[x,y,z], matrix:[16], phase}`
-     * where `phase` is `'move'` (throttled, mid-drag) or `'end'` (on release).
+     * Phases are `'move'` during a drag, `'end'` on release, and `'cancel'`
+     * with the restored grab-time pose when the pointer or window loses the drag.
      * @param {(m:any)=>void} cb @returns {() => void} unsubscribe
      */
     onObjectMove(cb) { return this._transformGizmo.onMove(cb); }
@@ -30158,6 +30199,8 @@ class ThreeJSViewer {
         this._renderer.domElement.removeEventListener('pointerdown', this._onObjectClickDown);
         window.removeEventListener('pointerup', this._onObjectClickUp);
         window.removeEventListener('pointercancel', this._onObjectClickCancel);
+        this._renderer.domElement.removeEventListener('lostpointercapture', this._onGizmoCaptureLost);
+        window.removeEventListener('blur', this._onGizmoBlur);
         this._objectClickDown = null;
         this._objectClickPointers.clear();
         this._objectClickHooks.length = 0;

@@ -6241,7 +6241,8 @@ class ViewerClient:
           momentary rotate-key override reports ``"rotate"`` even though
           the gizmo's base mode is still translate — branch on this (not on
           the mode you configured) when interpreting the drag.
-        - ``phase`` — ``"move"`` (throttled, mid-drag) or ``"end"`` (on release).
+        - ``phase`` — ``"move"`` during a drag, ``"end"`` on release, or ``"cancel"``
+          with the restored grab-time pose after an interrupted drag.
 
         It runs on the client's WebSocket receive thread, so keep it short; it
         is safe to call other viewer methods from within it.

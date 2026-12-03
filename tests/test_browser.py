@@ -4597,6 +4597,62 @@ def _wait_until(predicate, timeout=5.0, interval=0.02):
 
 
 @pytest.mark.browser
+@pytest.mark.parametrize("interrupt", ["pointercancel", "lostpointercapture", "blur"])
+def test_interrupted_gizmo_drag_restores_pose_and_orbit(
+    viewer_client, viewer_page, interrupt
+):
+    moves = []
+    viewer_client.on_object_move(moves.append)
+    viewer_client.add_box("box")
+    viewer_client.enable_move_gizmo("box")
+    settle(viewer_client)
+    viewer_page.evaluate(_GIZMO_TOPDOWN)
+    frames(viewer_page)
+    center = viewer_page.evaluate(_GIZMO_PROJECT_ORIGIN)
+    x, y = center["x"], center["y"]
+    viewer_page.mouse.move(x, y)
+    viewer_page.mouse.down()
+    viewer_page.mouse.move(x + 75, y, steps=4)
+    state = """() => {
+        const v = window.threejsViewer, g = v._transformGizmo._primary;
+        return [g.object.position.x, g.control.dragging, v._controls.enabled, !!g.ghost];
+    }"""
+    dragged = viewer_page.evaluate(state)
+    assert dragged[0] > 0.1 and dragged[1:] == [True, False, True]
+    orientation = "window.threejsViewer._camera.quaternion.toArray()"
+    before_cancel = viewer_page.evaluate(orientation)
+    viewer_page.evaluate(
+        """kind => {
+        const v = window.threejsViewer, canvas = v._renderer.domElement;
+        const id = v._gizmoPointerId;
+        canvas.dispatchEvent(new PointerEvent('pointercancel', {pointerId:id+1, bubbles:true}));
+        if (!v._transformGizmo.control.dragging) throw Error('unrelated pointer cancelled drag');
+        if (kind === 'blur') window.dispatchEvent(new Event('blur'));
+        else if (kind === 'lostpointercapture') canvas.releasePointerCapture(id);
+        else canvas.dispatchEvent(new PointerEvent(kind, {pointerId:id, bubbles:true}));
+    }""",
+        interrupt,
+    )
+    # Chromium dispatches lostpointercapture before the next pointer event.
+    viewer_page.mouse.move(x + 95, y)
+    viewer_page.mouse.up()
+    viewer_page.mouse.move(x + 145, y)
+    frames(viewer_page)
+    assert viewer_page.evaluate(state) == [0, False, True, False]
+    assert viewer_page.evaluate(orientation) == pytest.approx(before_cancel)
+    assert _wait_until(lambda: any(m["phase"] == "cancel" for m in moves))
+    assert [m["phase"] for m in moves if m["phase"] != "move"] == ["cancel"]
+    assert moves[-1]["position"] == moves[-1]["position_start"] == [0, 0, 0]
+
+    viewer_page.mouse.move(x, y)
+    viewer_page.mouse.down()
+    viewer_page.mouse.move(x + 45, y)
+    viewer_page.mouse.up()
+    assert _wait_until(lambda: moves[-1]["phase"] == "end")
+    assert moves[-1]["position"][0] > 0.1
+
+
+@pytest.mark.browser
 def test_move_gizmo_attaches_and_reports(viewer_client, viewer_page):
     """enable_move_gizmo(id) attaches the gizmo; dragging the X arrow moves the
     object in +X and reports the new transform back to on_object_move."""
