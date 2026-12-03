@@ -43,10 +43,10 @@ const VIEWER_FEATURES = Object.freeze([
     'bottom_inset',
     'hover_follows_camera',
     'camera_tracking',
+    'preview_animation_joints',
     'world_to_canvas',
     'clipping_state',
     'animation_window',
-    'preview_animation_joints',
     'orbit_pivot',
 ]);
 
