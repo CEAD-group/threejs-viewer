@@ -8557,14 +8557,18 @@ def test_gizmo_projection_tweens_at_constant_target_scale(viewer_page):
     result = viewer_page.evaluate("""() => {
         const v = window.threejsViewer;
         v.setCameraPose({position: [4, -5, 3], target: [0, 0, 0], fov: 40, zoom: 1.4});
+        v.setOrbitPivot([.8, .2, .5]);
         function measure() {
             const cam = v._camera;
             cam.updateMatrixWorld();
             const right = cam.position.clone().set(1, 0, 0).applyQuaternion(cam.quaternion);
             const back = cam.position.clone().set(0, 0, 1).applyQuaternion(cam.quaternion);
-            const at = v._controls.target.clone().add(right);
-            const width = at.clone().project(cam).x;
-            return {scale: width, depthRatio: at.add(back).project(cam).x / width,
+            const pivot = v._controls.target.clone();
+            const at = pivot.clone().add(right);
+            const screenX = pivot.clone().project(cam).x;
+            const width = at.clone().project(cam).x - screenX;
+            const nearWidth = at.add(back).project(cam).x - pivot.add(back).project(cam).x;
+            return {scale: width, depthRatio: nearWidth / width, screenX,
                     direction: back.toArray(), target: v._controls.target.toArray()};
         }
         function advance(ms) {
@@ -8574,6 +8578,7 @@ def test_gizmo_projection_tweens_at_constant_target_scale(viewer_page):
         }
         const start = measure();
         v._gizmoAxisClick('right');
+        advance(0);
         const first = measure();
         advance(600);
         const mid = measure();
@@ -8584,7 +8589,9 @@ def test_gizmo_projection_tweens_at_constant_target_scale(viewer_page):
         advance(1201);
         return {start, first, mid, retarget, next, end: measure(), final: v.getProjection()};
     }""")
-    assert result["first"] == result["start"]
+    assert abs(result["start"]["screenX"]) > 0.01
+    for field in result["first"]:
+        assert result["first"][field] == pytest.approx(result["start"][field])
     assert result["retarget"] == result["mid"]
     assert (
         result["start"]["depthRatio"]

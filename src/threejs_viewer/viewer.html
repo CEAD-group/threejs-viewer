@@ -10394,9 +10394,12 @@ class CameraController {
 
         const tgt = v._tmpSwitchTarget || (v._tmpSwitchTarget = new THREE.Vector3());
         tgt.copy(v._controls.target);
+        const back = _orthoForward.set(0, 0, 1).applyQuaternion(v._camera.quaternion);
+        const offset = _orthoToCenter.subVectors(v._camera.position, tgt);
+        const depth = offset.dot(back);
 
         if (toOrtho) {
-            const dist = v._perspCamera.position.distanceTo(tgt);
+            const dist = depth > 0 ? depth : offset.length();
             const halfHeight = dist * Math.tan(THREE.MathUtils.degToRad(v._perspCamera.getEffectiveFOV() / 2));
             v._orthoCamera.zoom = ORTHO_FRUSTUM / halfHeight;
             v._orthoCamera.left = -ORTHO_FRUSTUM * aspect;
@@ -10413,8 +10416,7 @@ class CameraController {
         } else {
             const halfHeight = ORTHO_FRUSTUM / v._orthoCamera.zoom;
             const dist = halfHeight / Math.tan(THREE.MathUtils.degToRad(v._perspCamera.getEffectiveFOV() / 2));
-            const dir = v._orthoCamera.position.clone().sub(tgt).normalize();
-            v._perspCamera.position.copy(tgt).addScaledVector(dir, dist);
+            v._perspCamera.position.copy(v._orthoCamera.position).addScaledVector(back, dist - depth);
             v._perspCamera.quaternion.copy(v._orthoCamera.quaternion);
             v._perspCamera.up.copy(v._orthoCamera.up);
             v._perspCamera.aspect = aspect;
@@ -10455,7 +10457,7 @@ class CameraController {
         cam.position.addScaledVector(back, depth * (slope / nextSlope - 1));
         cam.fov = fov;
         cam.updateProjectionMatrix();
-        if (v._viewTween) v._viewTween.dist = cam.position.distanceTo(v._viewTween.target);
+        if (v._viewTween) v._viewTween.dist = depth * slope / nextSlope;
     }
 
     /** @param {boolean} toOrtho @param {boolean} animate @param {number} now */
@@ -21497,7 +21499,7 @@ class ThreeJSViewer {
         this._orthoAutoEntered = false;
         /** @type {{start: number, toOrtho: boolean, orbitFov: number, from: number, to: number} | null} */
         this._projectionTween = null;
-        /** @type {{target: THREE.Vector3, dist: number, from: THREE.Quaternion, to: THREE.Quaternion, endUp: THREE.Vector3, start: number, duration: number} | null} */
+        /** @type {{target: THREE.Vector3, dist: number, offset: THREE.Vector3, from: THREE.Quaternion, to: THREE.Quaternion, endUp: THREE.Vector3, start: number, duration: number} | null} */
         this._viewTween = null;
         /** @type {{start: number, fromPos: THREE.Vector3, toPos: THREE.Vector3, fromTarget: THREE.Vector3, toTarget: THREE.Vector3, fromZoom: number, toZoom: number | null} | null} */
         this._frameTween = null;
@@ -28384,9 +28386,11 @@ class ThreeJSViewer {
             endUp.applyMatrix3(frame).normalize();
         }
         const target = this._controls.target.clone();
-        const offset = this._camera.position.clone().sub(target);
-        const dist = offset.length() > 1e-9 ? offset.length() : 10;
-        const startDir = offset.length() > 1e-9 ? offset.normalize() : endDir.clone();
+        const from = this._camera.quaternion.clone();
+        const offset = this._camera.position.clone().sub(target).applyQuaternion(from.clone().invert());
+        // A picked pivot can be off-centre. Ease the screen-plane offset to
+        // zero while using the optical depth to preserve the scale at the pivot.
+        const dist = offset.z > 1e-9 ? offset.z : (offset.length() || 10);
         if (!animate) {
             this._viewTween = null;
             this._camera.up.copy(endUp);
@@ -28397,11 +28401,8 @@ class ThreeJSViewer {
         }
         const basis = new THREE.Matrix4();
         const origin = new THREE.Vector3();
-        const screenUp = new THREE.Vector3(0, 1, 0).applyQuaternion(this._camera.quaternion);
         this._viewTween = {
-            target,
-            dist,
-            from: new THREE.Quaternion().setFromRotationMatrix(basis.lookAt(startDir, origin, screenUp)),
+            target, dist, offset, from,
             to: new THREE.Quaternion().setFromRotationMatrix(basis.lookAt(endDir, origin, endUp)),
             endUp,
             start: now,
@@ -28422,7 +28423,8 @@ class ThreeJSViewer {
         const e = raw * raw * (3 - 2 * raw);
         const cam = this._camera;
         cam.quaternion.slerpQuaternions(tw.from, tw.to, e);
-        cam.position.set(0, 0, tw.dist).applyQuaternion(cam.quaternion).add(tw.target);
+        cam.position.set(tw.offset.x * (1 - e), tw.offset.y * (1 - e), tw.dist)
+            .applyQuaternion(cam.quaternion).add(tw.target);
         cam.up.set(0, 1, 0).applyQuaternion(cam.quaternion);
         if (raw >= 1) {
             this._camera.up.copy(tw.endUp);
