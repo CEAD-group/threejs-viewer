@@ -1264,6 +1264,8 @@ def test_points_lod_streams_nodes_within_budget(viewer_client, viewer_page):
     # All births are > 0, so at the default scrub time t=0 every node is
     # time-culled and nothing streams (that per-node culling is itself part
     # of the design). Scrub into the live range to start streaming.
+    settle(viewer_client)
+    viewer_client.set_clipping_plane([1, 0, 0], distance=1, panel=False)
     viewer_client.set_points_time("cloud", 3.5)
     info = None
     for _ in range(100):
@@ -1299,6 +1301,19 @@ def test_points_lod_streams_nodes_within_budget(viewer_client, viewer_page):
         f"visible points {info['visiblePts']} exceed budget {info['budget']}"
     )
     assert info["time"] == 3.5  # set_points_time reached the shared uniform
+
+    # The hierarchy was already registered when clipping began. Its children
+    # arrive later and must share the live plane even before another move.
+    def node_planes_are_live():
+        return viewer_page.evaluate("""() => {
+            const v = window.threejsViewer, nodes = v._objects.get('cloud').children;
+            return nodes.length > 0 && nodes.every(n => n.material.clippingPlanes === v._clipPlanes);
+        }""")
+
+    assert node_planes_are_live()
+    viewer_client.set_clipping_plane([1, 0, 0], distance=2, panel=False)
+    settle(viewer_client)
+    assert node_planes_are_live()
 
     # Scrub past every removal time: all nodes must time-cull back out.
     viewer_client.set_points_time("cloud", 100.0)

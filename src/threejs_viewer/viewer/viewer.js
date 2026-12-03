@@ -21735,6 +21735,7 @@ export class ThreeJSViewer {
                 pts.scale.setScalar(lod.nodes.halfs[i]);
                 pts.layers.enable(EDL_LINE_LAYER);
                 pts.userData.lodNodeIndex = i;
+                if (this._clipEnabled) this._applyClipToObject(pts);
                 group.add(pts);
                 lod.objects[i] = pts;
                 lod.loadedPoints += count;
