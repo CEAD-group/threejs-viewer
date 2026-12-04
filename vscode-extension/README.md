@@ -39,7 +39,8 @@ api.hasScene('my-scene');   // whether the viewer tab shows it
   - `messages` are the viewer's own wire messages, the JSON that
     `ViewerClient` sends, applied in order.
   - A binary message (`add_model_binary`, `add_mesh_binary`, ...) carries its
-    payload as `bytes` (a `Uint8Array`) instead of a `blob_url`.
+    payload as `bytes` (a `Uint8Array`). Treat submitted arrays as immutable
+    and pass a new array when the payload changes. Buffer slices are supported.
   - `frame` (default `true`) frames the whole scene once loaded.
   - Other scenes, and objects a Python session pushed, are left alone.
 - **Showing the same `key` again sends only the difference.**
@@ -63,8 +64,10 @@ api.hasScene('my-scene');   // whether the viewer tab shows it
     updates one at a time, in order.
   - Model load failures show up as a VS Code error notification, and the
     next update is then sent whole.
-- **`hasScene(key)`** tells whether the viewer tab currently shows scene `key`.
-  It is false after the tab is closed or cleared.
+- **`hasScene(key)`** reports whether the extension holds the scene for the open
+  tab. Closing the tab or running **Three.js: Clear Scene** clears that record.
+  A Python `clear_scene` changes the displayed objects independently. The next
+  patch checks the webview and resends the scene when objects are missing.
 
 The diff is `scene_diff.js`, tested with `node --test vscode-extension/test`.
 

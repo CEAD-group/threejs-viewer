@@ -355,6 +355,7 @@ window.threejsViewer = new ThreeJSViewer(container, {{
 // import() rejects only on the viewer's own fetch, parse, resolution or constructor
 // errors, so a failing host script cannot reject it (#381).
 window.threejsViewerReady = (async () => {{
+    const nonce = document.currentScript.nonce;
     const inflate = async (b64) => {{
         const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
         const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
@@ -364,6 +365,7 @@ window.threejsViewerReady = (async () => {{
         [spec, URL.createObjectURL(await inflate(b64))]
     ));
     const map = document.createElement('script');
+    if (nonce) map.nonce = nonce;
     map.type = 'importmap';
     map.textContent = JSON.stringify({{ imports: Object.fromEntries(entries) }});
     document.head.append(map);
