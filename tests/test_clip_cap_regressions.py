@@ -95,23 +95,38 @@ def test_cap_samples_selected_texture_uv_channel_on_the_worker(
 def test_cap_texture_rebake_reuses_color_buffer(
     viewer_client, viewer_page, vertex_colors
 ):
+    viewer_client.set_camera(position=[0, 0, -6], target=[0, 0, 0], up=[0, 1, 0])
     viewer_client.add_model_binary(
-        "m", _textured_box_glb(_png(8, 8, (32, 64, 96))), "glb"
+        "m", _textured_box_glb(_png(8, 8, (32, 64, 96), (224, 96, 32))), "glb"
     )
     settle(viewer_client)
     _wait_object(viewer_page, "m")
-    if vertex_colors:
-        viewer_page.evaluate("""() => window.threejsViewer.getObject('m').traverse(n => {
+    viewer_page.evaluate(
+        """useColors => {
+        const v = window.threejsViewer;
+        v.getObject('m').traverse(n => {
             if (!n.isMesh) return;
-            const color = n.geometry.getAttribute('position').clone();
-            color.array.fill(0.5);
-            n.geometry.setAttribute('color', color);
-            n.material.vertexColors = true;
-            n.material.needsUpdate = true;
-        })""")
+            n.material.map.repeat.set(0, 0);
+            n.material.map.offset.set(0.25, 0.5);
+            if (useColors) {
+                const color = n.geometry.getAttribute('position').clone();
+                color.array.fill(0.5);
+                n.geometry.setAttribute('color', color);
+                n.material.vertexColors = true;
+                n.material.needsUpdate = true;
+            }
+        });
+        v.requestRender();
+    }""",
+        vertex_colors,
+    )
     _clip(viewer_client, viewer_page, False)
     frames(viewer_page)
-    shown = _shown_rgb(viewer_page, "m")
+    pixel = viewer_page.evaluate("""() => {
+        const r = window.threejsViewer._renderer.domElement.getBoundingClientRect();
+        return {x:Math.floor(r.x + r.width/2), y:Math.floor(r.y + r.height/2), width:1, height:1};
+    }""")
+    before = viewer_page.screenshot(clip=pixel)
     linear = viewer_page.evaluate("""() => {
         let result;
         window.threejsViewer.getObject('m').traverse(n => {
@@ -131,8 +146,9 @@ def test_cap_texture_rebake_reuses_color_buffer(
                 window.reviewCapColor = n.geometry.getAttribute('color');
                 window.reviewBake = n.userData.__regionBakeAt;
             }
-            else if (n.isMesh) n.material.map.offset.x = 0.1;
+            else if (n.isMesh) n.material.map.offset.x = 0.75;
         });
+        window.threejsViewer.requestRender();
     }""")
     # Rebaking is intentionally throttled to 250 ms. Wait for its state change.
     viewer_page.wait_for_function(
@@ -146,7 +162,8 @@ def test_cap_texture_rebake_reuses_color_buffer(
         return same;
     }""")
 
-    assert _shown_rgb(viewer_page, "m") == shown
+    frames(viewer_page)
+    assert viewer_page.screenshot(clip=pixel) != before
     if vertex_colors:
         restored = viewer_page.evaluate("""() => {
             window.threejsViewer._clipCaps._bakeRegionColors(window.reviewCap, [{}]);

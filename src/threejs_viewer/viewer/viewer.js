@@ -156,6 +156,7 @@ const CLIP_AXIS_NORMALS = {
  * @property {string} htmlTemplate                        HTML template string for UI controls (required — constructor throws without it)
  * @property {string} [wsUrl]                             Full WebSocket URL override. When omitted, falls back to `ws://${host}:${port}` where host comes from the `ws_host` query param (default `localhost`) and port from the `ws_port` query param, `wsPort`, or 5666
  * @property {number} [wsPort]                            WebSocket port used when `wsUrl` is not provided (default 5666)
+ * @property {boolean} [continuousOverlayRendering]        Draw every frame while an embedder overlay is registered (default true). Set false for overlays whose owner calls requestRender() after edits.
  * @property {boolean} [autoConnect]                      Auto-connect on construction (default true)
  * @property {number|string} [handshakeTimeoutMs]         Close and retry a WebSocket still CONNECTING after this many ms (default 65000, raised to 5000 when lower, `Infinity` = no cutoff; issue #273). Keep it above 60000 for Firefox, which holds a socket in CONNECTING for up to 60 s after failed handshakes. The standalone viewer.html also reads the `handshake_timeout_ms` URL query param.
  * @property {Object<string, string>} [cubemapData]       Map of face name (px/nx/py/ny/pz/nz) -> gzip+base64 Radiance HDR (omit to load static/cubemaps/paul-lobe-haus/*.hdr next to the module)
@@ -9753,7 +9754,8 @@ class MenuController {
     /** @param {MenuItemSpec} it @param {boolean} on */
     _applyEye(it, on) {
         this._eyeEpoch = (this._eyeEpoch || 0) + 1;
-        this._viewer._shadowDirty = true;
+        // A settled viewer skips frames, so a code-driven flip must request one (#401).
+        this._viewer.requestShadowUpdate();
         if (typeof it.apply === 'function') return it.apply(on, it) !== false;
         for (const [objId, obj] of this._viewer._objects) {
             if (obj && this._eyeOwns(it, objId)) obj.visible = on;
@@ -13179,6 +13181,7 @@ class ClipCapController {
         attr.needsUpdate = true;
         ud.__regionKey = key;
         ud.__regionBakeAt = now;
+        this.v._needsDraw = true;  // A throttled rebake can finish after the requested frame.
         return true;
     }
 }
@@ -19120,7 +19123,6 @@ export class ThreeJSViewer {
         this._needsDraw = true;
         this._lastDrawView = new THREE.Matrix4();
         this._lastDrawProjection = new THREE.Matrix4();
-        this._liveObjectAccess = false;
         // Start render loop
         this._lastFrameTime = performance.now();
         this._lastUIUpdate = 0;
@@ -25925,7 +25927,8 @@ export class ThreeJSViewer {
         this._camera.updateMatrixWorld();
         const cameraUnchanged = this._lastDrawView.equals(this._camera.matrixWorld)
             && this._lastDrawProjection.equals(this._camera.projectionMatrix);
-        if (cameraUnchanged && !this._needsDraw && !moving && !this._liveObjectAccess && !this._overlays.size
+        const liveOverlays = this._overlays.size && this._options.continuousOverlayRendering !== false;
+        if (cameraUnchanged && !this._needsDraw && !moving && !liveOverlays
             && !this._pointsLODList.length && !this._lodDirty && !this._lodWorkerBusy
             && !this._dimensions.isToolActive() && !this._controls.isDragging()) return;
         this._lastDrawView.copy(this._camera.matrixWorld);
@@ -27222,6 +27225,11 @@ export class ThreeJSViewer {
         return { ...this._sunState };
     }
 
+    /** Redraw on the next active frame. Multiple requests before that frame coalesce. */
+    requestRender() {
+        this._needsDraw = true;
+    }
+
     /**
      * Ask for one shadow-map refresh on the next frame. The viewer flags this
      * itself for everything it moves or changes (messages, animation ticks,
@@ -27710,15 +27718,14 @@ export class ThreeJSViewer {
      * onBeforeCompile chunks, bulk attribute writes, raycast targets). The
      * viewer guarantees the id mapping only, not the object's internals;
      * the returned object is live viewer state, and structural edits
-     * (reparenting, disposal) are the embedder's own risk.
+     * (reparenting, disposal) are the embedder's own risk. After editing a
+     * live object, call requestRender(), or requestShadowUpdate() if the edit
+     * also changes a cast shadow. Reading the object leaves an idle scene idle.
      * @param {string} id
      * @returns {THREE.Object3D | undefined}
      */
     getObject(id) {
-        const object = this._objects.get(id);
-        // Embedders can mutate the returned mesh or material between any two frames.
-        if (object) this._liveObjectAccess = true;
-        return object;
+        return this._objects.get(id);
     }
 
     /**
@@ -27806,6 +27813,7 @@ export class ThreeJSViewer {
     _mountOverlay(obj) {
         const meta = obj.userData.__overlay;
         if (!meta) return;
+        this._needsDraw = true;
         let host = null;
         if (meta.parentId == null) {
             host = this._scene;

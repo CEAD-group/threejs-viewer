@@ -7800,7 +7800,12 @@ def test_eye_that_is_off_wins_over_later_visibility_messages(
     settle(viewer_client)
     page.evaluate("() => window.threejsViewer._seekToTime(3.0)")
     assert page.evaluate(vis) == [False, False, True]
-    page.evaluate("() => window.__eyeMenu.setItem('boxes', {checked: true})")
+    # setItem from code must request a frame on an idle viewer (#401).
+    assert page.evaluate(
+        "() => { window.threejsViewer._needsDraw = false;"
+        " window.__eyeMenu.setItem('boxes', {checked: true});"
+        " return window.threejsViewer._needsDraw; }"
+    )
     assert page.evaluate(vis) == [True, True, True]
     # Playback restores only what the animation switches: a page-side hide survives a seek.
     page.evaluate(
@@ -13808,12 +13813,27 @@ def test_visible_stationary_scene_stops_drawing(viewer_client, viewer_page):
     frames(viewer_page, 30)
     frame = "window.threejsViewer._renderer.info.render.frame"
     before = viewer_page.evaluate(frame)
+    viewer_page.evaluate(
+        "window.idleBox = window.threejsViewer.getObject('idle-box'); void 0"
+    )
     frames(viewer_page, 10)
     assert viewer_page.evaluate(frame) == before
+
+    viewer_page.evaluate("""() => {
+        window.idleBox.material.color.setHex(0x33CC33);
+        window.threejsViewer.requestRender();
+        window.threejsViewer.requestRender();
+    }""")
+    frames(viewer_page, 2)
+    after_edit = viewer_page.evaluate(frame)
+    assert after_edit > before
+    frames(viewer_page, 5)
+    assert viewer_page.evaluate(frame) == after_edit
+
     viewer_client.set_camera(position=[6, 6, 4], target=[0, 0, 0])
     settle(viewer_client)
     frames(viewer_page, 3)
-    assert viewer_page.evaluate(frame) > before
+    assert viewer_page.evaluate(frame) > after_edit
 
     after_camera = viewer_page.evaluate(frame)
     viewer_client.set_color("idle-box", 0xCC3333)
@@ -13827,3 +13847,33 @@ def test_visible_stationary_scene_stops_drawing(viewer_client, viewer_page):
     later = viewer_page.evaluate(_RENDER_STATE_JS)
     assert later["playing"] and later["time"] > playing["time"]
     assert later["frame"] > playing["frame"]
+
+
+@pytest.mark.browser
+def test_overlay_can_request_frames_on_demand(viewer_page):
+    viewer_page.evaluate("""() => {
+        const live = window.threejsViewer;
+        const host = document.createElement('div');
+        host.style.cssText = 'position:fixed;inset:0;width:300px;height:240px';
+        document.body.appendChild(host);
+        window.embed = new live.constructor(host, {
+            ...live._options, autoConnect: false, continuousOverlayRendering: false
+        });
+    }""")
+    viewer_page.wait_for_function("window.embed._envMap !== null")
+    frames(viewer_page)
+    frame = "window.embed._renderer.info.render.frame"
+    before = viewer_page.evaluate(frame)
+    viewer_page.evaluate("""() => {
+        const v = window.embed;
+        v.addOverlay(v._scene.clone(false), {id: 'annotation'});
+    }""")
+    frames(viewer_page, 5)
+    mounted = viewer_page.evaluate(frame)
+    assert mounted > before
+    frames(viewer_page, 5)
+    assert viewer_page.evaluate(frame) == mounted
+    viewer_page.evaluate("window.embed.removeOverlay('annotation')")
+    frames(viewer_page, 3)
+    assert viewer_page.evaluate(frame) > mounted
+    viewer_page.evaluate("window.embed.destroy()")
