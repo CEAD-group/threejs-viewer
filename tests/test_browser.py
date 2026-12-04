@@ -8145,6 +8145,19 @@ def test_add_menu_rail_stacks_and_panel_mode(viewer_client, viewer_page):
     assert (
         page.evaluate("() => window.threejsViewer.getMenu('legend').isOpen()") is False
     )
+    # A viewport tool armed from the open dropdown keeps it open for its click (#402).
+    page.evaluate(
+        "() => window.threejsViewer.startPointTool({onCreate: (s) => { window.__pt = s; }})"
+    )
+    page.mouse.click(400, 300)
+    assert page.evaluate(
+        "() => [window.threejsViewer.getMenu('gz').isOpen(), !!window.__pt,"
+        " window.threejsViewer.isDimensionToolActive()]"
+    ) == [True, True, False]
+    # Light dismiss returns in a task after that click's pointerup.
+    page.wait_for_function(
+        "() => document.querySelector('[data-menu=gz] .tjsv-menu').popover === 'auto'"
+    )
     page.mouse.click(400, 300)
     assert page.evaluate("() => window.threejsViewer.getMenu('gz').isOpen()") is False
     page.locator("[data-menu=legend] .tjsv-menu-btn").click()
