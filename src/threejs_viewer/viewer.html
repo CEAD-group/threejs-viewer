@@ -11160,7 +11160,7 @@ class MenuController {
         body.className = 'tjsv-menu';
         body.popover = spec.mode === 'dropdown' ? 'auto' : 'manual';
         body.addEventListener('beforetoggle', (event) => {
-            if (m.open && event.newState === 'closed') this._setOpen(m, false, true);
+            if (!m.retyping && m.open && event.newState === 'closed') this._setOpen(m, false, true);
         });
         // Space and Enter activate a focused button natively; they must not also reach the viewer's play key.
         body.addEventListener('keydown', (e) => {
@@ -11724,6 +11724,23 @@ class MenuController {
         }
         this._syncShift(m.spec.side);
         if (changed && typeof m.spec.onOpenChange === 'function') m.spec.onOpenChange(want);
+    }
+
+    /**
+     * Keep open dropdowns open while a viewport tool owns left clicks (#402).
+     * Native light dismiss ignores stopPropagation, so they become manual
+     * popovers until the tool ends. Retyping hides a popover; reshow it at once.
+     * @param {boolean} hold
+     */
+    holdDropdowns(hold) {
+        for (const m of this._menus.values()) {
+            const mode = hold ? 'manual' : 'auto';
+            if (m.spec.mode !== 'dropdown' || m.body.popover === mode || (hold && !m.open)) continue;
+            m.retyping = true;
+            m.body.popover = mode;
+            if (m.open) m.body.showPopover();
+            m.retyping = false;
+        }
     }
 
     /** @returns {boolean} */
@@ -16669,7 +16686,10 @@ class DimensionController {
         if (normal && normal.lengthSq() > 0) tool.planeNormal = normal.normalize();
         tool.hint.className = 'tjsv-dim-hint';
         this.v.el.appendChild(tool.hint);
-        const down = (/** @type {PointerEvent} */ e) => this._toolDown(e);
+        const down = (/** @type {PointerEvent} */ e) => {
+            this._inToolDown = true;
+            try { this._toolDown(e); } finally { this._inToolDown = false; }
+        };
         const move = (/** @type {PointerEvent} */ e) => this._toolMove(e);
         const up = (/** @type {PointerEvent} */ e) => this._toolUp(e);
         const key = (/** @type {KeyboardEvent} */ e) => this._toolKey(e);
@@ -16696,6 +16716,7 @@ class DimensionController {
         };
         dom.style.cursor = 'crosshair';
         this._tool = tool;
+        this.v._menus?.holdDropdowns(true);
         this._showHint(kind === 'dimension' ? 'Click the first point · Esc to cancel' : ANN_TOOL_HINTS[kind]);
     }
 
@@ -16714,6 +16735,10 @@ class DimensionController {
         if (!tool) return;
         tool.detach();
         this._tool = null;
+        // Release held dropdowns after the ending gesture, or its pointerup light-dismisses them.
+        const release = () => setTimeout(() => { if (!this._tool) this.v._menus?.holdDropdowns(false); }, 0);
+        if (this._inToolDown) window.addEventListener('pointerup', release, { once: true, capture: true });
+        else release();
         this.remove(DIM_PREVIEW_ID);
     }
 
