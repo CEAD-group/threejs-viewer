@@ -70,6 +70,22 @@
             user-select: none;
             z-index: 7;
         }
+        /* A tab stack taller than the rail scrolls, as an over-tall body does
+           (MenuController._layoutRail sets the class and the stack's end). */
+        .threejs-viewer .tjsv-rail.tjsv-rail-scroll {
+            overflow-x: hidden;
+            overflow-y: auto;
+            overscroll-behavior: contain;
+            scrollbar-width: none;
+        }
+        .threejs-viewer .tjsv-rail.tjsv-rail-scroll::-webkit-scrollbar { display: none; }
+        .threejs-viewer .tjsv-rail.tjsv-rail-scroll::after {
+            content: '';
+            position: absolute;
+            top: calc(var(--tjsv-rail-end, 0px) - 1px);
+            width: 1px;
+            height: 1px;
+        }
         .threejs-viewer .tjsv-rail-panel {
             position: absolute;
             top: var(--tjsv-rail-top, 16px);
@@ -10980,10 +10996,8 @@ class MenuController {
         this._actionHooks = [];
         /** @type {Set<string>} shortcut labels owned by the viewer's own key handler */
         this._reservedKeys = new Set();
-        // An open body re-places whenever its content or the viewport resizes.
-        this._resizeObs = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
-            for (const m of this._menus.values()) if (m.open) this._placeBody(m);
-        });
+        // Re-stack on any rail or body resize: a shorter viewer can make the tab stack overflow.
+        this._resizeObs = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => this._layoutRail());
         this._onScroll = () => {
             for (const m of this._menus.values()) if (m.open) this._placeBody(m);
         };
@@ -11056,7 +11070,9 @@ class MenuController {
     /**
      * Stack the rail tabs top to bottom: each visible tab sits RAIL_GAP below
      * the previous one. Measured, because a vertical tab's height follows its
-     * label. Runs after add/remove/setHidden.
+     * label. A stack taller than the rail (a short viewer) makes the rail
+     * scroll, as a body taller than the rail does. Runs after
+     * add/remove/setHidden and on resize.
      */
     _layoutRail() {
         /** @type {Record<string, number>} */
@@ -11067,6 +11083,15 @@ class MenuController {
             m.root.style.setProperty('--tjsv-rail-top', `${top[side]}px`);
             m.railTop = top[side];
             top[side] += m.button.getBoundingClientRect().height + RAIL_GAP;
+        }
+        const rail = this._hosts.rail;
+        if (rail) {
+            const end = Math.max(top.left, top.right) - RAIL_GAP;
+            const scroll = end > rail.clientHeight - RAIL_BODY_BOTTOM;
+            rail.classList.toggle('tjsv-rail-scroll', scroll);
+            // The scroll range ends RAIL_BASE_TOP below the lowest tab, mirroring the top.
+            if (scroll) rail.style.setProperty('--tjsv-rail-end', `${end + RAIL_BASE_TOP}px`);
+            else { rail.style.removeProperty('--tjsv-rail-end'); rail.scrollTop = 0; }
         }
         for (const m of this._menus.values()) if (m.open) this._placeBody(m);
         this._syncShift('left');
@@ -11091,28 +11116,45 @@ class MenuController {
     /**
      * Lift an open body as high as the rail allows while it still spans its
      * whole tab, so a tab low on the rail opens a panel that uses the space
-     * above it. The body is capped to the rail height (it scrolls past that),
-     * and only the corners not flush against the tab are rounded.
+     * above it. The body is capped to the rail height (it scrolls past that)
+     * and kept inside the rail when its tab is cut by the rail's edge. Only
+     * the corners not flush against the tab are rounded.
      * @param {any} m
      */
     _placeBody(m) {
         const rail = this._hosts.rail;
         if (!rail || !m.body) return;
-        const tabTop = m.railTop ?? RAIL_BASE_TOP;
+        const tabTop = (m.railTop ?? RAIL_BASE_TOP) - rail.scrollTop;
         const tabH = m.button.offsetHeight;
-        const maxH = Math.max(tabH, rail.clientHeight - RAIL_BASE_TOP - RAIL_BODY_BOTTOM);
+        const maxH = Math.max(0, rail.clientHeight - RAIL_BASE_TOP - RAIL_BODY_BOTTOM);
         m.body.style.maxHeight = `${maxH}px`;
         const bodyH = m.body.offsetHeight;
         const lift = Math.max(0, Math.min(tabTop - RAIL_BASE_TOP, bodyH - tabH));
+        const bodyTop = Math.max(RAIL_BASE_TOP,
+            Math.min(tabTop - lift, rail.clientHeight - RAIL_BODY_BOTTOM - bodyH));
+        const above = tabTop - bodyTop;
         const bounds = rail.getBoundingClientRect();
-        m.body.style.top = `${bounds.top + tabTop - lift}px`;
+        m.body.style.top = `${bounds.top + bodyTop}px`;
         m.body.style.left = `${m.spec.side === 'left' ? bounds.left : bounds.right - m.body.offsetWidth}px`;
         const r = RAIL_BODY_RADIUS;
-        const flushBottom = lift > 0 && lift >= bodyH - tabH;
+        const flushBottom = above > 0 && above >= bodyH - tabH;
         // Round only the corners away from the tab (its side is mirrored on the left rail).
-        const top = lift > 0 ? r : 0, bottom = flushBottom ? 0 : r;
+        const top = above !== 0 ? r : 0, bottom = flushBottom ? 0 : r;
         m.body.style.borderRadius = m.spec.side === 'left'
             ? `0 ${top}px ${bottom}px 0` : `${top}px 0 0 ${bottom}px`;
+    }
+
+    /**
+     * Scroll a scrolling rail so an opened tab is whole in view.
+     * @param {any} m
+     */
+    _revealTab(m) {
+        const rail = this._hosts.rail;
+        if (!rail || !rail.classList.contains('tjsv-rail-scroll')) return;
+        const top = m.railTop ?? RAIL_BASE_TOP;
+        let s = rail.scrollTop;
+        s = Math.max(s, top + m.button.offsetHeight + RAIL_BASE_TOP - rail.clientHeight);
+        rail.scrollTop = Math.min(s, top - RAIL_BASE_TOP);
     }
 
     /** @param {any} m */
@@ -11718,6 +11760,7 @@ class MenuController {
         if (want) {
             m.body.showPopover();
             this.refresh(m);
+            this._revealTab(m);
             this._placeBody(m);
         } else if (!nativeClosing) {
             m.body.hidePopover();

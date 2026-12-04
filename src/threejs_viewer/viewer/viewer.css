@@ -59,6 +59,22 @@
     user-select: none;
     z-index: 7;
 }
+/* A tab stack taller than the rail scrolls, as an over-tall body does
+   (MenuController._layoutRail sets the class and the stack's end). */
+.threejs-viewer .tjsv-rail.tjsv-rail-scroll {
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+}
+.threejs-viewer .tjsv-rail.tjsv-rail-scroll::-webkit-scrollbar { display: none; }
+.threejs-viewer .tjsv-rail.tjsv-rail-scroll::after {
+    content: '';
+    position: absolute;
+    top: calc(var(--tjsv-rail-end, 0px) - 1px);
+    width: 1px;
+    height: 1px;
+}
 .threejs-viewer .tjsv-rail-panel {
     position: absolute;
     top: var(--tjsv-rail-top, 16px);

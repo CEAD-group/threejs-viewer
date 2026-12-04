@@ -12146,6 +12146,94 @@ def test_rail_panel_opens_upward_and_tabs_stay_on_top(viewer_client, viewer_page
     assert r["otherTabOnTop"] is True, r
 
 
+_RAIL_GEOMETRY_JS = """(id) => {
+    const v = window.threejsViewer;
+    const box = (el) => { const r = el.getBoundingClientRect();
+        return {top: r.top, bottom: r.bottom, left: r.left, right: r.right, h: r.height}; };
+    const m = v.getMenu(id);
+    const btn = m.el.querySelector(':scope > .tjsv-menu-btn');
+    const tab = box(btn);
+    const hit = document.elementFromPoint((tab.left + tab.right) / 2, (tab.top + tab.bottom) / 2);
+    return {view: box(v.el), tab, body: box(m.el.querySelector(':scope > .tjsv-menu')),
+            open: m.isOpen(), hit: !!hit && btn.contains(hit),
+            viewScroll: [v.el.scrollTop, v.el.scrollLeft]};
+}"""
+
+
+@pytest.mark.browser
+def test_rail_tab_stack_taller_than_a_short_viewer_scrolls(viewer_client, viewer_page):
+    """On a short viewer (a phone in landscape) the right-rail tabs no longer
+    fit: the stack scrolls inside the rail, a tab opened by click is scrolled
+    fully into view, and its body is clamped inside the view (#407). On a tall
+    viewer the rail does not scroll and keeps the measured stack."""
+    page = viewer_page
+    menus = [
+        ("colour", "Colour by", 4),
+        ("measure", "Measurements", 6),
+        ("process", "Process overview", 12),
+        ("notes", "Annotations", 3),
+    ]
+    for mid, label, n in menus:
+        items = [
+            {"type": "button", "id": f"i{i}", "label": f"Item {i}"} for i in range(n)
+        ]
+        viewer_client.add_menu(mid, items, label=label)
+    viewer_client.set_toolbar_visible(True)
+    settle(viewer_client)
+    ids = ["viewer"] + [mid for mid, _, _ in menus]
+
+    page.set_viewport_size({"width": 640, "height": 240})
+    frames(page)
+    stack = page.evaluate(
+        "() => { const v = window.threejsViewer;"
+        " const btn = v.getMenu('notes').el.querySelector(':scope > .tjsv-menu-btn');"
+        " return btn.getBoundingClientRect().bottom - v.el.getBoundingClientRect().bottom; }"
+    )
+    assert stack > 0, (
+        "the stack must overflow the viewer for this test to mean anything"
+    )
+
+    for mid in ids:
+        page.locator(f"[data-menu={mid}] > .tjsv-menu-btn").click()
+        page.wait_for_timeout(300)  # the 0.18 s slide transition
+        g = page.evaluate(_RAIL_GEOMETRY_JS, mid)
+        view = g["view"]
+        assert g["open"] and g["hit"], (mid, g)
+        assert g["viewScroll"] == [0, 0], (mid, g)
+        for part in ("tab", "body"):
+            r = g[part]
+            assert (
+                view["top"] - 0.5 <= r["top"] and r["bottom"] <= view["bottom"] + 0.5
+            ), (mid, part, g)
+            assert (
+                view["left"] - 0.5 <= r["left"] and r["right"] <= view["right"] + 0.5
+            ), (mid, part, g)
+
+    # A tall viewer: nothing overflows, so the rail is not a scroll container,
+    # the tabs stack from the top and the open body ends flush with its tab.
+    page.set_viewport_size({"width": 1280, "height": 800})
+    frames(page, 3)
+    tall = page.evaluate(
+        "(ids) => { const v = window.threejsViewer;"
+        " const rail = v.el.querySelector('.tjsv-rail'); const top0 = rail.getBoundingClientRect().top;"
+        " const tabs = ids.map(id => v.getMenu(id).el.querySelector(':scope > .tjsv-menu-btn')"
+        "   .getBoundingClientRect());"
+        " const body = v.getMenu('notes').el.querySelector(':scope > .tjsv-menu')"
+        "   .getBoundingClientRect();"
+        " return {overflow: getComputedStyle(rail).overflowY, scroll: rail.scrollTop,"
+        "   tops: tabs.map(r => r.top - top0), heights: tabs.map(r => r.height),"
+        "   bodyBottom: body.bottom, tabBottom: tabs[tabs.length - 1].bottom}; }",
+        ids,
+    )
+    assert tall["overflow"] == "visible" and tall["scroll"] == 0, tall
+    expected, top = [], 16
+    for h in tall["heights"]:
+        expected.append(top)
+        top += h + 6
+    assert tall["tops"] == pytest.approx(expected, abs=0.5), tall
+    assert tall["bodyBottom"] == pytest.approx(tall["tabBottom"], abs=0.5), tall
+
+
 @pytest.mark.browser
 def test_sun_casts_shadow_and_set_sun_toggles(viewer_client, viewer_page):
     """The default sun (azimuth -80°, elevation 50°) throws a box's shadow
