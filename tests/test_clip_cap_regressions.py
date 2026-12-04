@@ -502,3 +502,26 @@ def test_grouped_caps_use_each_material_uv_and_factor(
     }""")
     assert result["colors"] == [[1, 0, 0], [0, 0, 1], [0, 1, 0]]
     assert result["skippedReadback"]
+
+    viewer_page.evaluate("""() => {
+        const v = window.threejsViewer, mesh = v.getObject('groups');
+        mesh.geometry.deleteAttribute('uv');
+        mesh.geometry.deleteAttribute('uv1');
+        mesh.material.forEach((m, i) => {
+            m.map = null;
+            m.color.setHex([0xff0000, 0x0000ff, 0x00ff00][i]);
+            m.needsUpdate = true;
+        });
+        v.requestShadowUpdate();
+    }""")
+    viewer_page.wait_for_function("""() => {
+        const cap = window.threejsViewer.getObject('groups').children.find(c => c.userData.__clipCap);
+        const regions = cap?.userData.__regions;
+        if (!regions?.rmat || regions.ruv || !cap.material.vertexColors) return false;
+        const {position, color} = cap.geometry.attributes;
+        return Array.from({length:position.count}, (_, i) => {
+            const box = Math.round(position.getX(i)/2)+1;
+            return color.getX(i) === Number(box === 0) && color.getY(i) === Number(box === 2)
+                && color.getZ(i) === Number(box === 1);
+        }).every(Boolean);
+    }""")

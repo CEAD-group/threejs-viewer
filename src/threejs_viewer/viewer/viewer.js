@@ -5378,7 +5378,8 @@ self.onmessage = function(e) {
         for (const c of caps) {
             transfer.push(c.pos.buffer);
             if (c.col) transfer.push(c.col.buffer);
-            if (c.ruv) transfer.push(c.ruv.buffer, c.reg.buffer, c.ruvEnd.buffer);
+            if (c.reg) transfer.push(c.reg.buffer, c.ruvEnd.buffer);
+            if (c.ruv) transfer.push(c.ruv.buffer);
             if (c.rmat) transfer.push(c.rmat.buffer);
             if (c.fanBand) transfer.push(c.fanBand.buffer, c.fanEnd.buffer);
         }
@@ -12242,18 +12243,18 @@ function sliceMeshClipCap(src, start, end, planes) {
                     if (col) tc.push(PC[p], PC[p + 1], PC[p + 2]);
                 }
             }
-            if (uv) {
+            if (uv || tmat) {
                 for (const id of ids) {
-                    ruv.push(PU[id * 2], PU[id * 2 + 1]);
+                    if (uv) ruv.push(PU[id * 2], PU[id * 2 + 1]);
                     if (tmat) rmat.push(PM[id]);
                 }
-                ruvEnd.push(ruv.length / 2);
+                ruvEnd.push(tmat ? rmat.length : ruv.length / 2);
                 reg.push(tp.length / 3);
             }
         }
-        out.push(uv
+        out.push(uv || tmat
             ? { pos: new Float32Array(tp), col: col ? new Float32Array(tc) : null,
-                reg: new Int32Array(reg), ruv: new Float32Array(ruv), ruvEnd: new Int32Array(ruvEnd),
+                reg: new Int32Array(reg), ruv: uv ? new Float32Array(ruv) : undefined, ruvEnd: new Int32Array(ruvEnd),
                 rmat: tmat ? new Uint16Array(rmat) : null }
             : { pos: new Float32Array(tp), col: col ? new Float32Array(tc) : null });
     }
@@ -12695,7 +12696,7 @@ class ClipCapController {
             const name = m.map.channel ? `uv${m.map.channel}` : 'uv';
             return geom.getAttribute(name) ? name : '';
         }) : [];
-        const withGroups = uvNames.some(Boolean) && mats.length > 1 && geom.groups.length > 0;
+        const withGroups = uvNames.length > 1 && geom.groups.length > 0;
         mesh.updateWorldMatrix(true, false);
         this._inv.copy(mesh.matrixWorld).invert();
         const planes = this.v._clipPlanes;
@@ -13100,8 +13101,8 @@ class ClipCapController {
             cap.userData.__empty = false;
             cap.userData.__plane = local[i];
             const r = /** @type {any} */ (results[i]);
-            // Uvs along the cut, per filled region, for sampling the colour map.
-            cap.userData.__regions = r.ruv ? { reg: r.reg, ruv: r.ruv, ruvEnd: r.ruvEnd, rmat: r.rmat || null, base: r.col ? r.col.slice() : null } : null;
+            // Samples along each region's boundary carry UVs, material indices, or both.
+            cap.userData.__regions = r.reg ? { reg: r.reg, ruv: r.ruv, ruvEnd: r.ruvEnd, rmat: r.rmat || null, base: r.col ? r.col.slice() : null } : null;
             cap.userData.__regionKey = '';
             cap.userData.__tubeFans = r.fanBand ? { band: r.fanBand, end: r.fanEnd } : null;
             // Clipped by every plane but its own, which it lies on.
@@ -13152,7 +13153,7 @@ class ClipCapController {
      * averaged over its loop uvs (times its vertex colours), cached per
      * texture state and rebaked at most every CLIP_CAP_BAKE_MS. Written into
      * the cap's own colour attribute, which keeps its size. False when the
-     * cap has no uvs or no map can be read.
+     * cap has neither material-group colours nor a readable map to bake.
      * @param {any} cap @param {any[]} mats  the owner's own materials
      */
     _bakeRegionColors(cap, mats) {
@@ -13161,7 +13162,7 @@ class ClipCapController {
         const ud = cap.userData;
         const n = geom.getAttribute('position').count;
         /** @type {any[]} */ const maps = mats.map((m) => (m && m.map ? m.map : null));
-        if (!R || !maps.some(Boolean)) {
+        if (!R || (!R.rmat && !maps.some(Boolean))) {
             if (ud.__regionKey) {
                 // Back to the slice's own vertex colours; without them the attribute goes unused.
                 const attr = geom.getAttribute('color');
@@ -13181,7 +13182,7 @@ class ClipCapController {
         // An animated map changes every frame: keep the last bake until the interval passes.
         if (ud.__regionKey && now - (ud.__regionBakeAt || 0) < CLIP_CAP_BAKE_MS) return true;
         const readable = maps.map(t => t ? textureCpuCopy(t) : null);
-        if (!readable.some(Boolean)) {
+        if (!R.rmat && !readable.some(Boolean)) {
             const attr = geom.getAttribute('color');
             if (ud.__regionKey && attr && R.base) { attr.array.set(R.base); attr.needsUpdate = true; }
             ud.__regionKey = '';
@@ -13206,8 +13207,11 @@ class ClipCapController {
                 fallbackR += fr * (avg?.r ?? 1);
                 fallbackG += fg * (avg?.g ?? 1);
                 fallbackB += fb * (avg?.b ?? 1);
-                if (!copy) {
-                    r += fr * 255; g += fg * 255; b += fb * 255; m += 255;
+                if (!copy || !R.ruv) {
+                    r += fr * (avg?.r ?? 1) * 255;
+                    g += fg * (avg?.g ?? 1) * 255;
+                    b += fb * (avg?.b ?? 1) * 255;
+                    m += 255;
                     continue;
                 }
                 uv.set(R.ruv[j * 2], R.ruv[j * 2 + 1]);
