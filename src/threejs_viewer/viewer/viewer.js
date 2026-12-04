@@ -43,6 +43,7 @@ const VIEWER_FEATURES = Object.freeze([
     'bottom_inset',
     'hover_follows_camera',
     'camera_tracking',
+    'preview_animation_joints',
     'world_to_canvas',
     'clipping_state',
     'animation_window',
@@ -1243,9 +1244,12 @@ class KinematicChainController {
     /**
      * The `joints` channel: one row of `stride` values per chain in `ch.ids`,
      * axes then solved, lerped in joint space between keyframes.
-     * @param {BinaryChannel} ch @param {number} base @param {number | null} baseNext @param {number} t
+     * @param {BinaryChannel} ch @param {number} frameIndex @param {number} t
      */
-    applyChannel(ch, base, baseNext, t) {
+    applyChannel(ch, frameIndex, t) {
+        const row = ch.ids.length * ch.stride;
+        const base = frameIndex * row;
+        const baseNext = t > 1e-6 && base + row < ch.data.length ? base + row : null;
         const interp = shouldInterpChannel(ch, baseNext, t);
         const data = ch.data;
         for (let i = 0; i < ch.ids.length; i++) {
@@ -22379,11 +22383,7 @@ export class ThreeJSViewer {
             }
             // After the loop, so a chain overrides a transforms channel on the same id.
             const joints = this._animation.channels.joints;
-            if (joints) {
-                const nObj = joints.ids.length;
-                this._kinematics.applyChannel(joints, frameIndex * nObj * joints.stride,
-                    hasNext ? (frameIndex + 1) * nObj * joints.stride : null, hasNext ? t : 0);
-            }
+            if (joints) this._kinematics.applyChannel(joints, frameIndex, t);
         }
 
         this._applyFollowPaths();
@@ -27425,6 +27425,22 @@ export class ThreeJSViewer {
         this._needsDraw = true;
         if (!this._animation || !Number.isFinite(seconds)) return;
         this._seekToTime(Number(seconds));
+    }
+
+    /**
+     * Pose the loaded animation's articulated chains at an absolute time.
+     * A secondary scrubber can call this on drag and seekAnimationTime on release.
+     * Only the joints channel is sampled. The transport, camera and path reveal
+     * keep their state, and the next seek or playback tick takes over.
+     * @param {number} seconds Clamped to the animation duration.
+     */
+    previewAnimationJoints(seconds) {
+        const anim = this._animation;
+        const joints = anim?.channels?.joints;
+        if (!joints || !anim.frames.length || !Number.isFinite(seconds)) return;
+        const { index, t } = this._getFrameAtTime(Math.max(0, Math.min(anim.duration, seconds)));
+        this._kinematics.applyChannel(joints, index, t);
+        this._needsDraw = true;
     }
 
     /**
