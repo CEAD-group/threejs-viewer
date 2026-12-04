@@ -1319,6 +1319,36 @@ def test_points_lod_streams_nodes_within_budget(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
+def test_streamed_clip_applies_to_late_points_nodes(viewer_client, viewer_page):
+    points = np.random.default_rng(42).random((512, 3)).astype(np.float32)
+    viewer_client.add_points(
+        "cloud",
+        points,
+        birth_times=np.ones(len(points)),
+        lod={"node_capacity": 64, "point_budget": 512, "refine_pixels": 1},
+    )
+    # Birth times keep all nodes unloaded until we advance the cloud clock.
+    viewer_page.wait_for_function("window.threejsViewer._objects.has('cloud')")
+    viewer_client.set_clipping_plane(
+        [1, 0, 0], distance=0.25, show_helper=False, panel=False
+    )
+    viewer_client.set_points_time("cloud", 2)
+    viewer_page.wait_for_function(
+        "window.threejsViewer._objects.get('cloud').userData.pointsLOD.loadedPoints === 512"
+    )
+    inspect_nodes = """() => {
+        const v = window.threejsViewer, nodes = v._objects.get('cloud').children;
+        return nodes.length > 1 && nodes.every(n => n.material.clippingPlanes === v._clipPlanes);
+    }"""
+    assert viewer_page.evaluate(inspect_nodes)
+    viewer_client.set_clipping_plane(
+        [1, 0, 0], distance=0.75, show_helper=False, panel=False
+    )
+    viewer_page.wait_for_function("window.threejsViewer._clipPlane.constant === -0.75")
+    assert viewer_page.evaluate(inspect_nodes)
+
+
+@pytest.mark.browser
 def test_set_draw_range_on_swept_tool(viewer_client, viewer_page):
     """add_swept_tool lofts an oriented tool-body mesh, and set_draw_range
     reveals it progressively along the path."""
@@ -7389,6 +7419,83 @@ def test_left_and_right_rail_bodies_open_together(viewer_client, viewer_page):
         "   .concat([v.getMenu('clip').isOpen()]); }"
     )
     assert geo == [True, True, True]
+
+
+@pytest.mark.browser
+def test_streamed_clip_distances_reuse_bounds_and_materials(viewer_client, viewer_page):
+    viewer_client.add_box("block", 4, 3, 2)
+    settle(viewer_client)
+    result = viewer_page.evaluate("""() => {
+        const v = window.threejsViewer;
+        const obj = v._objects.get('block');
+        const send = (distance) => v.handleMessage({
+            type: 'set_clipping_plane', normal: [0, 0, 1], distance, panel: false});
+        send(0);
+        const counts = {ranges: 0, materials: 0};
+        for (const [method, key] of [['_updateClipSliderRange', 'ranges'], ['_updateClipMaterials', 'materials']]) {
+            const original = v[method].bind(v);
+            v[method] = () => { counts[key]++; return original(); };
+        }
+        const planes = obj.material.clippingPlanes, version = obj.material.version;
+        for (let i = 1; i <= 20; ++i) send(i / 25);
+        const drag = { ...counts, same: planes === obj.material.clippingPlanes,
+            versionStable: version === obj.material.version, cut: planes[0].constant };
+        v.handleMessage({type: 'update_transform', id: 'block', transform: {position: [0, 0, 4]}});
+        v._camController.updateSceneBounds();  // the camera consumes its own invalidation
+        send(4);
+        const moved = {...counts, max: Number(v._clipDistanceSlider.max)};
+        const slab = (center) => v.handleMessage({
+            type: 'set_clipping_slab', normal: [0, 0, 1], center, thickness: 1});
+        slab(4);
+        const slabPlanes = obj.material.clippingPlanes;
+        slab(4.5);
+        const slabResult = {...counts, same: slabPlanes === obj.material.clippingPlanes,
+            cuts: slabPlanes.map(p => p.constant)};
+        // Replacing a material through a public handle must bind the live slab on refresh.
+        const live = v.getObject('block');
+        const old = live.material;
+        live.material = old.clone();
+        old.dispose();
+        v.requestShadowUpdate();
+        slab(4);
+        const rebound = live.material.clippingPlanes === slabPlanes;
+        v.handleMessage({type: 'disable_clipping_plane'});
+        return {drag, moved, slabResult, rebound, disabled: obj.material.clippingPlanes.length};
+    }""")
+    assert result["drag"] == {
+        "ranges": 0,
+        "materials": 0,
+        "same": True,
+        "versionStable": True,
+        "cut": -0.8,
+    }
+    assert result["moved"] == {"ranges": 1, "materials": 0, "max": 5}
+    assert result["slabResult"] == {
+        "ranges": 1,
+        "materials": 1,
+        "same": True,
+        "cuts": [-4, 5],
+    }
+    assert result["rebound"]
+    assert result["disabled"] == 0
+
+
+@pytest.mark.browser
+def test_streamed_clip_range_follows_model_clip_seeks(viewer_client, viewer_page):
+    _load_animated_glb(viewer_client)
+
+    def range_max():
+        viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=0, panel=False)
+        settle(viewer_client)
+        return viewer_page.evaluate(
+            "Number(window.threejsViewer._clipDistanceSlider.max)"
+        )
+
+    assert range_max() == 1
+    viewer_client.set_clip_progress("anim", 0)
+    assert range_max() == pytest.approx(0.06)
+    viewer_client.set_clip_time("anim", 2)
+    assert range_max() == pytest.approx(0.86)
 
 
 @pytest.mark.browser
