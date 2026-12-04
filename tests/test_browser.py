@@ -8568,7 +8568,7 @@ def test_gizmo_projection_tweens_at_constant_target_scale(viewer_page):
             const screenX = pivot.clone().project(cam).x;
             const width = at.clone().project(cam).x - screenX;
             const nearWidth = at.add(back).project(cam).x - pivot.add(back).project(cam).x;
-            return {scale: width, depthRatio: nearWidth / width, screenX,
+            return {scale: width, unitsPerPixel: v._worldPerPixelAtTarget(), depthRatio: nearWidth / width, screenX,
                     direction: back.toArray(), target: v._controls.target.toArray()};
         }
         function advance(ms) {
@@ -8606,6 +8606,9 @@ def test_gizmo_projection_tweens_at_constant_target_scale(viewer_page):
     for sample in ("mid", "next", "end"):
         assert result[sample]["target"] == result["start"]["target"]
         assert result[sample]["scale"] == pytest.approx(result["start"]["scale"])
+        assert result[sample]["unitsPerPixel"] == pytest.approx(
+            result["start"]["unitsPerPixel"]
+        )
 
 
 @pytest.mark.browser

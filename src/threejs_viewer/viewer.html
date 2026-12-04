@@ -22668,8 +22668,9 @@ class ThreeJSViewer {
         const cam = /** @type {any} */ (this._camera);
         const h = Math.max(1, this._renderer.domElement.clientHeight);
         if (cam.isPerspectiveCamera) {
-            const dist = cam.position.distanceTo(this._controls.target);
-            return (2 * dist * Math.tan(THREE.MathUtils.degToRad(cam.getEffectiveFOV() / 2))) / h;
+            const back = _orthoForward.set(0, 0, 1).applyQuaternion(cam.quaternion);
+            const depth = _orthoToCenter.subVectors(cam.position, this._controls.target).dot(back);
+            return (2 * Math.abs(depth) * Math.tan(THREE.MathUtils.degToRad(cam.getEffectiveFOV() / 2))) / h;
         }
         return (cam.top - cam.bottom) / cam.zoom / h;
     }
