@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.0.86
+
+### Gizmo reference frame (#392)
+
+- New `viewer.setViewHelperFrame(rotation, label)`, Python `client.set_view_helper_frame(rotation, label="G54")` and the `set_view_helper_frame` message orient the corner gizmo to a named work frame. Its axis bubbles, label and side-view clicks follow the frame. `rotation` is an XYZW quaternion or a row-major orthonormal 3×3 matrix with the local axes as columns; reflected frames are accepted. `None` restores world axes. The scene and camera do not move.
+- After a side view of a rolled frame, the first turntable orbit levels the view toward world +Z. Free orbit and camera tracking keep their own orientation.
+- The last frame is replayed on reconnect, and a new Python session clears the previous session's frame. `hasFeature('view_helper_frame')` marks the API.
+
+### Eased side views (#396)
+
+- Clicking an axis bubble from perspective eases the camera rotation and field of view together over 1.2 s into the orthographic side view, and objects at the orbit target keep their apparent size. Orbiting away eases back to the original lens. A flip between two orthographic views keeps the 450 ms turn, and reduced-motion mode switches immediately.
+- A pan or wheel during the turn takes over at the current orientation with the original lens, and the next click on that bubble completes the side view.
+- `onCameraChange` events carry `transitioning`, true during a gizmo turn or lens ease. Save camera presets from an event where it is false.
+
+### Idle viewer after live object access (#393, #401)
+
+- **Behaviour change.** `getObject(id)` no longer switches the viewer to drawing every frame for the rest of the session, so a settled scene stays idle. After editing a returned object or its material, call `requestRender()`, or `requestShadowUpdate()` when the edit changes a shadow. Read-only callers need no change.
+- New option `continuousOverlayRendering: false` lets an embedder whose overlay calls `requestRender()` after its own edits keep the viewer idle. Overlays still draw every frame by default.
+- A menu eye switched from code with `setItem` now redraws an idle viewer.
+
+### WebSocket liveness (#394)
+
+- The viewer detects a socket that stays open but stops delivering messages, and reconnects through the normal retry and state replay. After 15 s of silence it sends one `ping`. Any message counts as the reply, and after another 15 s without one the socket is retired. Returning to a visible tab or coming back online checks at once.
+- The Python server advertises `supports_ping: true` in its hello and answers `pong`. Viewers connected to older servers do not ping. The `livenessTimeoutMs` option sets another interval, or `0` disables the check.
+- The Python server reads the socket on its own thread, so pings and replies to viewer queries keep flowing while a callback runs, including queries made from inside a callback. Callbacks still run in order. While a callback is busy, a queued gizmo or axis-control `move` is replaced by the next move of the same object, so a slow callback receives the latest pose and the `end` or `cancel` event.
+
+### Joint pose preview (#395)
+
+- New `viewer.previewAnimationJoints(seconds)` poses the articulated chains from the loaded animation at any time in the animation, with the same sampling, interpolation and kinematics as a seek. The playhead, playback window, camera, path reveal, time listeners and other channels stay at the transport time. The next seek or playback tick takes over. `hasFeature('preview_animation_joints')` marks it.
+
+### Clipping-plane moves (#397)
+
+- Streaming a new distance to an active clipping plane or slab no longer rescans the scene for material bindings and slider bounds on every step. In a test scene, 20 distance updates went from 40 bounds scans and 20 material passes to none. Adding objects, changing mode, and animation or geometry changes refresh them.
+- Point-cloud LOD nodes that load while a plane is active are clipped.
+
+### Cancelled gizmo drags (#398)
+
+- Losing pointer capture, a pointer cancellation or losing window focus during a transform-gizmo drag returns the object to its grab-time pose, removes the ghost and restores orbit input. JavaScript and Python move callbacks get one final `cancel` phase with the restored pose; a normal release still reports `end`. Embedders that mirror poses through `onObjectChange` should restore their copy on `cancel`. Axis-control drags are unchanged.
+
+### VS Code preview (#399)
+
+- The preview stamps a fresh nonce on its viewer scripts and import map at each render, and the content security policy no longer allows inline scripts without it. Viewer HTML from 0.0.84 still loads.
+- A scene sent as a slice of a pooled Node buffer sends only its own bytes, and clearing the preview cancels scene updates still in progress. The extension README documents the scene record lifetime and asks for a new array when the bytes change.
+
+### Tool panels and mesh caps (#400)
+
+- Opening the Clipping or Lighting panel with C, E or a Python call shows its tab for the current viewer only. Only the View menu's Tools toggles store a choice, and stored choices apply only while the View menu is shown, so tabs saved by older versions no longer appear on a viewer without the toolbar.
+- Space and Enter on a focused tab activate it without toggling playback. The View tab matches the other tabs in width, and its accessible name includes the connection state.
+- Mesh caps take the UV channel and base colour of each material group, so an untextured group keeps its own colour. Animated maps are read back only when a colour bake is due. Cap edge analysis uses at most 24 bytes per triangle for edges, and a failed analysis is not retried on every plane move.
+
 ## 0.0.85
 
 ### Viewer readiness ignores host page errors (#381, #385)
