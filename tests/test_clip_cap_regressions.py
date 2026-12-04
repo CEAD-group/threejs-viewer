@@ -460,3 +460,85 @@ def test_many_capped_meshes_keep_cap_bias_small(viewer_client, viewer_page):
             for x in (-0.6, 0, 0.6):
                 rgb = page.evaluate(_PIXEL_AT, [x, -1.0, float(z)])
                 assert rgb[0] > 80 and rgb[2] < rgb[0] / 2, (ortho, x, z, rgb)
+
+
+def _grouped_boxes(client, page):
+    pos, _, idx = _box_arrays(0.7)
+    client.add_mesh(
+        "groups",
+        np.concatenate([pos + [x, 0, 0] for x in (-2, 0, 2)]),
+        np.concatenate([idx + i * len(pos) for i in range(3)]),
+    )
+    settle(client)
+    page.evaluate("""() => {
+        const v = window.threejsViewer, T = window.tjsv.THREE;
+        const obj = v.getObject('groups'), g = obj.geometry;
+        const canvas = document.createElement('canvas');
+        canvas.width = 4; canvas.height = 2;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ff0000'; ctx.fillRect(0,0,2,2);
+        ctx.fillStyle = '#0000ff'; ctx.fillRect(2,0,2,2);
+        const first = new T.CanvasTexture(canvas), second = first.clone();
+        second.channel = 1;
+        const base = obj.material;
+        obj.material = [base, base.clone(), base.clone()];
+        obj.material[0].map = first; obj.material[1].map = second;
+        obj.material[0].color.setHex(0xffffff); obj.material[1].color.setHex(0xffffff);
+        obj.material[2].color.setHex(0x00ff00);
+        for (const [channel,u] of [['uv',0.25],['uv1',0.75]]) {
+            const uv = new Float32Array(g.attributes.position.count * 2);
+            for (let i=0; i<uv.length; i+=2) { uv[i]=u; uv[i+1]=0.5; }
+            g.setAttribute(channel, new T.BufferAttribute(uv,2));
+        }
+        g.clearGroups();
+        for (let i=0; i<3; i++) g.addGroup(i*36,36,i);
+        for (const m of obj.material) m.needsUpdate = true;
+        v.requestShadowUpdate();
+    }""")
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_grouped_caps_use_each_material_uv_and_factor(
+    viewer_client, viewer_page, worker
+):
+    _grouped_boxes(viewer_client, viewer_page)
+    _clip(viewer_client, viewer_page, worker, "groups")
+    result = viewer_page.evaluate("""() => {
+        const v = window.threejsViewer, mesh = v.getObject('groups');
+        const cap = mesh.children.find(c => c.userData.__clipCap);
+        const colors = [], pos = cap.geometry.attributes.position, col = cap.geometry.attributes.color;
+        for (let i=0; i<pos.count; i++) {
+            const box = Math.round(pos.getX(i)/2)+1;
+            colors[box] = [col.getX(i),col.getY(i),col.getZ(i)];
+        }
+        const tex = mesh.material[0].map, version = tex.userData.__capPixelsVersion;
+        cap.userData.__regionBakeAt = performance.now();
+        tex.needsUpdate = true;
+        v._clipCaps._bakeRegionColors(cap, mesh.material);
+        return {colors, skippedReadback: tex.userData.__capPixelsVersion === version};
+    }""")
+    assert result["colors"] == [[1, 0, 0], [0, 0, 1], [0, 1, 0]]
+    assert result["skippedReadback"]
+
+    viewer_page.evaluate("""() => {
+        const v = window.threejsViewer, mesh = v.getObject('groups');
+        mesh.geometry.deleteAttribute('uv');
+        mesh.geometry.deleteAttribute('uv1');
+        mesh.material.forEach((m, i) => {
+            m.map = null;
+            m.color.setHex([0xff0000, 0x0000ff, 0x00ff00][i]);
+            m.needsUpdate = true;
+        });
+        v.requestShadowUpdate();
+    }""")
+    viewer_page.wait_for_function("""() => {
+        const cap = window.threejsViewer.getObject('groups').children.find(c => c.userData.__clipCap);
+        const regions = cap?.userData.__regions;
+        if (!regions?.rmat || regions.ruv || !cap.material.vertexColors) return false;
+        const {position, color} = cap.geometry.attributes;
+        return Array.from({length:position.count}, (_, i) => {
+            const box = Math.round(position.getX(i)/2)+1;
+            return color.getX(i) === Number(box === 0) && color.getY(i) === Number(box === 2)
+                && color.getZ(i) === Number(box === 1);
+        }).every(Boolean);
+    }""")

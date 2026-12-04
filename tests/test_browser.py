@@ -7275,13 +7275,13 @@ def test_toolbar_menu_lists_options_with_shortcuts(viewer_client, viewer_page):
         "  .filter(e => !e.hidden && !e.classList.contains('tjsv-menu-status'))"
         "  .map(e => e.dataset.item"
         "    ? [e.dataset.item, e.className.split(' ')[0],"
-        "       e.querySelector('kbd').textContent]"
+        "       e.querySelector('kbd')?.textContent ?? null]"
         "    : ['section', e.textContent])"
     )
     assert rows == [
         ["section", "Tools"],
-        ["clip", "tjsv-menu-item", "C"],
-        ["lighting", "tjsv-menu-item", "E"],
+        ["clip", "tjsv-menu-item", None],
+        ["lighting", "tjsv-menu-item", None],
         ["section", "Camera"],
         ["projection", "tjsv-menu-row", "O"],
         ["orbit", "tjsv-menu-row", "R"],
@@ -7364,7 +7364,7 @@ def test_clip_panel_is_a_left_rail_tool_in_sync_with_key_menu_and_python(
     # C with the toolbar hidden: the panel is enabled, unfolded, the cut on.
     _press_viewer_key(page, "c", "KeyC")
     st = page.evaluate(_RAIL_PANEL_STATE)
-    assert st["clip"] and st["item"] and st["clipStored"] == "true"
+    assert st["clip"] and st["item"] and st["clipStored"] is None
     assert st["clipTab"] == {"hidden": False, "open": True, "left": True}
     # The panel's own switch turns the cut off and keeps the panel open.
     page.locator(".tjsv-clip-enabled").click()
@@ -7411,19 +7411,20 @@ def test_clip_panel_is_a_left_rail_tool_in_sync_with_key_menu_and_python(
         "left": True,
     }
 
-    # A fresh viewer in the same browser restores the enabled panels.
+    # A fresh viewer with the View menu restores the enabled panels. Without it the
+    # stored choice is ignored: older viewers also stored panels C had opened.
     fresh = page.evaluate(
-        "() => { const V = window.threejsViewer.constructor;"
+        "() => [true, false].map((toolbar) => { const V = window.threejsViewer.constructor;"
         " const div = document.createElement('div');"
         " div.style.cssText = 'width:300px;height:200px;position:absolute;left:-2000px;top:0';"
         " document.body.appendChild(div);"
         " const live = window.threejsViewer;"
         " const w = new V(div, {htmlTemplate: live._options.htmlTemplate,"
-        "   cubemapData: live._options.cubemapData, autoConnect: false});"
+        "   cubemapData: live._options.cubemapData, autoConnect: false, toolbar});"
         " const r = [w.getMenu('clip').el.hidden, w.getMenu('lighting').el.hidden];"
-        " w.destroy(); div.remove(); return r; }"
+        " w.destroy(); div.remove(); return r; })"
     )
-    assert fresh == [False, True]
+    assert fresh == [[False, True], [True, True]]
 
 
 @pytest.mark.browser
@@ -7436,7 +7437,19 @@ def test_lighting_panel_is_a_left_rail_tool_toggled_by_e(viewer_client, viewer_p
     _press_viewer_key(page, "e", "KeyE")
     st = page.evaluate(_RAIL_PANEL_STATE)
     assert st["lightTab"] == {"hidden": False, "open": True, "left": True}
-    assert st["lightItem"] and st["lightStored"] == "true"
+    assert st["lightItem"] and st["lightStored"] is None
+    tab = page.locator("[data-menu=lighting] .tjsv-menu-btn")
+    tab.focus()
+    page.evaluate("""() => {
+        window.railKeyBubbled = false;
+        window.threejsViewer.container.addEventListener('keydown', e => {
+            if (e.key === ' ' || e.key === 'Enter') window.railKeyBubbled = true;
+        });
+    }""")
+    tab.press("Space")
+    tab.press("Enter")
+    assert not page.evaluate("window.railKeyBubbled")
+
     assert page.evaluate(
         "() => !!window.threejsViewer.getMenu('lighting').el"
         ".querySelector('.tjsv-menu .tjsv-lighting-panel .tjsv-lighting-exposure')"
@@ -8405,6 +8418,15 @@ def test_status_chip_neutral_default_and_set_status(viewer_client, viewer_page):
         "text": "Static demo",
     }
     assert result["fallback"] == "tjsv-status-dot neutral"
+    viewer_client.set_toolbar_visible(True)
+    settle(viewer_client)
+    assert viewer_page.get_by_role(
+        "button", name="View Connected", exact=True
+    ).is_visible()
+    viewer_page.evaluate("window.threejsViewer.setStatus('Static demo', 'neutral')")
+    assert viewer_page.get_by_role(
+        "button", name="View Static demo", exact=True
+    ).is_visible()
 
 
 @pytest.mark.browser
