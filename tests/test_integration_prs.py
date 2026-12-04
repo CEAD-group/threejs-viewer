@@ -327,11 +327,25 @@ def test_heartbeat_negotiation_and_idle_reset(viewer_page):
                     v._needsDraw = false;
                     message('pong');
                     if (v._needsDraw) throw Error('pong requested a redraw');
+                    if (delay() !== negotiated) throw Error('pong did not restart the idle interval');
+                    // A throttled tab may run every deadline late. A dead socket
+                    // still gets retired after the unanswered second probe.
+                    let clock = wake;
+                    Object.defineProperty(performance, 'now', {configurable:true, value: () => clock});
+                    try {
+                        await h.fire(v._livenessTimer);
+                        clock += 3 * negotiated;
+                        await h.fire(v._livenessTimer);
+                        if (!v.isConnected()) throw Error('first wake lost its grace period');
+                        clock += 3 * negotiated;
+                        await h.fire(v._livenessTimer);
+                        if (v.lastConnectError()?.phase !== 'liveness') throw Error('dead socket survived both probes');
+                    } finally { delete performance.now; }
                 }
-                return [before, negotiated, delay()];
+                return [before, negotiated];
             } finally { h.restore(); }
         }""")
-        assert result == [before_hello, interval, interval]
+        assert result == [before_hello, interval]
 
 
 @pytest.mark.browser

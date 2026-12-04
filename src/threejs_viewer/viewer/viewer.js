@@ -23283,7 +23283,7 @@ export class ThreeJSViewer {
                     this._fireConnectionChange(false);
                 }
             };
-            const ping = () => {
+            const ping = (allowWakeProbe = true) => {
                 if (this._destroyed || this._ws !== ws || ws.readyState !== WebSocket.OPEN) return;
                 clearTimeout(this._livenessTimer);
                 this.send({ type: 'ping' });
@@ -23291,7 +23291,7 @@ export class ThreeJSViewer {
                 this._livenessTimer = setTimeout(() => {
                     // A suspended main thread can wake with both the deadline and
                     // a healthy pong queued. Give the network a fresh probe window.
-                    if (performance.now() - sentAt >= 2 * interval) { ping(); return; }
+                    if (allowWakeProbe && performance.now() - sentAt >= 2 * interval) { ping(false); return; }
                     // A half-open transport may never deliver its own close event.
                     // Retire it now so a late message or close cannot affect the replacement.
                     ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;

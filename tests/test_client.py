@@ -25,10 +25,14 @@ def test_client_instantiation():
 
 def test_heartbeat_during_blocked_menu_callback(bound_client):
     entered, release = threading.Event(), threading.Event()
+    received = []
 
     def slow_action(event):
+        if event["item"] == "next":
+            release.set()
+            return
         entered.set()
-        release.wait(10)
+        received.extend(bound_client.list_objects(timeout=5))
 
     bound_client.on_menu_action(slow_action)
     with ws_connect(f"ws://127.0.0.1:{bound_client.port}", open_timeout=5) as ws:
@@ -36,12 +40,16 @@ def test_heartbeat_during_blocked_menu_callback(bound_client):
         hello = json.loads(ws.recv(timeout=5))
         assert hello["type"] == "hello" and hello["supports_ping"] is True
         ws.send(json.dumps({"type": "menu_action", "menu": "tools", "item": "run"}))
-        try:
-            assert entered.wait(5)
-            ws.send(json.dumps({"type": "ping"}))
-            assert json.loads(ws.recv(timeout=2)) == {"type": "pong"}
-        finally:
-            release.set()
+        assert entered.wait(5)
+        query = json.loads(ws.recv(timeout=2))
+        assert query["type"] == "list_objects"
+        ws.send(json.dumps({"type": "menu_action", "menu": "tools", "item": "next"}))
+        ws.send(json.dumps({"type": "ping"}))
+        assert json.loads(ws.recv(timeout=2)) == {"type": "pong"}
+        assert not release.is_set()
+        ws.send(json.dumps({"requestId": query["requestId"], "objects": ["part"]}))
+        assert release.wait(2)
+        assert received == ["part"]
 
 
 def test_viewer_path():

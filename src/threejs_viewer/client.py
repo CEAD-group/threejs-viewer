@@ -1281,58 +1281,59 @@ class ViewerClient:
             except Exception:
                 pass
 
-        # Application events stay ordered on this connection's handler thread.
-        # Its callbacks can take arbitrarily long, so answer heartbeat probes on
-        # the socket reader before handing application messages to the handler.
-        incoming = queue.SimpleQueue()
-        closed = object()
+        # Dispatch user callbacks in order. The reader can answer probes and
+        # deliver replies to a query made by a callback while it is running.
+        # Apply backpressure if the producer outruns the callback thread.
+        events = queue.Queue(maxsize=64)
+        handlers = {
+            "polyline_pick": self._dispatch_polyline_pick,
+            "object_clicked": self._dispatch_object_click,
+            "menu_action": self._dispatch_menu_action,
+            "transform_gizmo": self._dispatch_object_move,
+            "axis_control_change": self._dispatch_axis_control_change,
+            "dimension_created": self._dispatch_dimension_event,
+            "dimension_tool_cancelled": self._dispatch_dimension_event,
+        }
 
-        def read_socket():
-            try:
-                for message in websocket:
-                    try:
-                        data = json.loads(message)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(data, dict) and data.get("type") == "ping":
-                        websocket.send('{"type":"pong"}')
-                    else:
-                        incoming.put(data)
-            except Exception:
-                pass  # The connection handler also ends on a transport failure.
-            finally:
-                incoming.put(closed)
+        def dispatch_events():
+            for handler, data in iter(events.get, None):
+                try:
+                    handler(data)
+                except Exception:
+                    logging.getLogger(__name__).exception("Invalid viewer event")
 
-        threading.Thread(
-            target=read_socket, name="viewer-ws-reader", daemon=True
-        ).start()
+        worker = threading.Thread(
+            target=dispatch_events, name="viewer-ws-events", daemon=True
+        )
+        worker.start()
         try:
-            for data in iter(incoming.get, closed):
+            for message in websocket:
+                try:
+                    data = json.loads(message)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
                 msg_type = data.get("type")
-                if msg_type == "hello":
+                if msg_type == "ping":
+                    websocket.send('{"type":"pong"}')
+                elif msg_type == "hello":
                     self._handle_hello(websocket, data)
                 elif msg_type == "assets_loaded":
                     self._assets_loaded_event.set()
-                elif msg_type == "polyline_pick":
-                    self._dispatch_polyline_pick(data)
-                elif msg_type == "object_clicked":
-                    self._dispatch_object_click(data)
-                elif msg_type == "menu_action":
-                    self._dispatch_menu_action(data)
-                elif msg_type == "transform_gizmo":
-                    self._dispatch_object_move(data)
-                elif msg_type == "axis_control_change":
-                    self._dispatch_axis_control_change(data)
-                elif msg_type in ("dimension_created", "dimension_tool_cancelled"):
-                    self._dispatch_dimension_event(data)
+                elif msg_type in handlers:
+                    events.put((handlers[msg_type], data))
                 else:
                     request_id = data.get("requestId")
-                    if request_id and request_id in self._pending_responses:
+                    event = self._pending_responses.get(request_id)
+                    if event is not None:
                         self._responses[request_id] = data
-                        self._pending_responses[request_id].set()
+                        event.set()
         except Exception:
             pass
         finally:
+            events.put(None)
+            worker.join()
             # disconnect() may already have handed _ws to a newer connection;
             # only the handler that still owns this socket clears the state.
             if self._ws is websocket:
@@ -5837,7 +5838,7 @@ class ViewerClient:
 
         The callback receives a single dict argument (see
         :meth:`enable_polyline_picking` for its keys). It runs on the client's
-        WebSocket receive thread, so keep it short; it is safe to call other
+        WebSocket callback thread, so keep it short; it is safe to call other
         viewer methods (e.g. :meth:`add_sphere`) from within it.
 
         Args:
@@ -5923,7 +5924,7 @@ class ViewerClient:
 
         The callback receives a single dict argument (see
         :meth:`enable_object_click` for its keys). It runs on the client's
-        WebSocket receive thread, so keep it short; it is safe to call other
+        WebSocket callback thread, so keep it short; it is safe to call other
         viewer methods (e.g. :meth:`set_highlight`) from within it.
 
         Args:
@@ -6273,7 +6274,7 @@ class ViewerClient:
           the mode you configured) when interpreting the drag.
         - ``phase`` — ``"move"`` (throttled, mid-drag) or ``"end"`` (on release).
 
-        It runs on the client's WebSocket receive thread, so keep it short; it
+        It runs on the client's WebSocket callback thread, so keep it short; it
         is safe to call other viewer methods from within it.
 
         Args:
@@ -6688,7 +6689,7 @@ class ViewerClient:
         It receives one dict: ``{"event": "created", "p1", "p2",
         "draw_origin", "direction", "value"}`` when the operator places a
         dimension, or ``{"event": "cancelled"}`` when the tool ends without
-        one. Runs on the client's WebSocket receive thread.
+        one. Runs on the client's WebSocket callback thread.
         """
         if not callable(callback):
             raise TypeError("callback must be callable")
