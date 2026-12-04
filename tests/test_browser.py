@@ -7481,6 +7481,24 @@ def test_streamed_clip_distances_reuse_bounds_and_materials(viewer_client, viewe
 
 
 @pytest.mark.browser
+def test_streamed_clip_range_follows_model_clip_seeks(viewer_client, viewer_page):
+    _load_animated_glb(viewer_client)
+
+    def range_max():
+        viewer_client.set_clipping_plane(normal=[1, 0, 0], distance=0, panel=False)
+        settle(viewer_client)
+        return viewer_page.evaluate(
+            "Number(window.threejsViewer._clipDistanceSlider.max)"
+        )
+
+    assert range_max() == 1
+    viewer_client.set_clip_progress("anim", 0)
+    assert range_max() == pytest.approx(0.06)
+    viewer_client.set_clip_time("anim", 2)
+    assert range_max() == pytest.approx(0.86)
+
+
+@pytest.mark.browser
 def test_streamed_clipping_plane_never_reopens_a_folded_panel(
     viewer_client, viewer_page
 ):

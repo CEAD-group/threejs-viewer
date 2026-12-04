@@ -586,13 +586,17 @@ function activateMixerActions(mixer) {
  * @param {any} mixer @param {(dur: number) => number} timeForClip maps a
  *   clip's duration to the desired seek time for that clip */
 function seekMixerActionsClamped(mixer, timeForClip) {
+    let changed = !mixer.__tjsvDriven;
     activateMixerActions(mixer);
     for (const action of mixer.__tjsvActions || []) {
         const dur = action.getClip().duration;
         const end = Math.max(0, dur - dur * 1e-6);
-        action.time = Math.min(end, Math.max(0, timeForClip(dur)));
+        const time = Math.min(end, Math.max(0, timeForClip(dur)));
+        if (time !== action.time) changed = true;
+        action.time = time;
     }
     mixer.update(0);
+    return changed;
 }
 
 /** Seek all of a model's clips to an absolute time in seconds, clamped to
@@ -600,7 +604,7 @@ function seekMixerActionsClamped(mixer, timeForClip) {
  * instead of wrapping, `time < 0` holds the start pose.
  * @param {any} mixer @param {number} time */
 function driveMixerTime(mixer, time) {
-    seekMixerActionsClamped(mixer, () => time);
+    return seekMixerActionsClamped(mixer, () => time);
 }
 
 /** Seek all of a model's clips by normalized progress: `t` clamped to [0,1]
@@ -608,7 +612,7 @@ function driveMixerTime(mixer, time) {
  * @param {any} mixer @param {number} t */
 function driveMixerProgress(mixer, t) {
     const f = Math.min(1, Math.max(0, t));
-    seekMixerActionsClamped(mixer, (dur) => f * dur);
+    return seekMixerActionsClamped(mixer, (dur) => f * dur);
 }
 
 /** Clip durations (seconds) for a model's mixer, for scene queries.
@@ -21280,7 +21284,7 @@ export class ThreeJSViewer {
     _setClipTime(id, time) {
         const mixer = this._mixers.get(id);
         if (!mixer) return;
-        driveMixerTime(mixer, time);
+        if (driveMixerTime(mixer, time)) this._markSceneBoundsDirty();
     }
 
     /** Normalized clip seek: `t` in [0,1] maps to `t * duration` per clip.
@@ -21294,7 +21298,7 @@ export class ThreeJSViewer {
             }
             return;
         }
-        driveMixerProgress(mixer, t);
+        if (driveMixerProgress(mixer, t)) this._markSceneBoundsDirty();
     }
 
     /** Declare (or clear) a declarative clip-time binding — see bind_clip.
@@ -21325,7 +21329,7 @@ export class ThreeJSViewer {
             const span = to - from;
             if (span === 0) continue;
             // driveMixerProgress clamps to [0, 1]: past either end holds the end pose.
-            driveMixerProgress(mixer, (raw - from) / span);
+            if (driveMixerProgress(mixer, (raw - from) / span)) this._markSceneBoundsDirty();
         }
     }
 
