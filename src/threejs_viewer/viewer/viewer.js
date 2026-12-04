@@ -19259,9 +19259,7 @@ export class ThreeJSViewer {
         // such as orbiting the cut), folded at start; enabled ones are shown.
         /** @type {{clip: boolean, lighting: boolean}} */
         this._toolPanels = { clip: false, lighting: false };
-        for (const id of /** @type {const} */ (['clip', 'lighting'])) {
-            try { this._toolPanels[id] = localStorage.getItem(`tjsv.toolPanel.${id}`) === 'true'; } catch (e) { /* ignore */ }
-        }
+        this._loadToolPanels();
         /** @param {string} id @param {string} label @param {string} title @param {HTMLElement} panel @param {string} width */
         const panelMenu = (id, label, title, panel, width) => this._menus.add({
             id, label, title, side: 'left', mode: 'panel', open: false, hidden: true, bodyWidth: width,
@@ -19279,6 +19277,20 @@ export class ThreeJSViewer {
         this._toolbarEl = root;
         this._statusDot = /** @type {HTMLElement} */ (root.querySelector('.tjsv-status-dot'));
         this._statusText = /** @type {HTMLElement} */ (root.querySelector('.tjsv-status-text'));
+    }
+
+    /**
+     * Enable the tool panels stored as on by the View menu's Tools toggles.
+     * Only the View menu writes them, so they count only while it is shown;
+     * older viewers also stored panels opened by C, E or set_clipping_plane.
+     */
+    _loadToolPanels() {
+        if (!this._toolbarVisible) return;
+        for (const id of /** @type {const} */ (['clip', 'lighting'])) {
+            try {
+                if (localStorage.getItem(`tjsv.toolPanel.${id}`) === 'true') this._toolPanels[id] = true;
+            } catch (e) { /* ignore */ }
+        }
     }
 
     /**
@@ -27909,6 +27921,11 @@ export class ThreeJSViewer {
         this._needsDraw = true;
         this._toolbarVisible = !!visible;
         this._menus.get('viewer').setHidden(!this._toolbarVisible);
+        if (this._toolbarVisible) {
+            this._loadToolPanels();
+            this._syncRailPanels();
+            this._menus.refresh();
+        }
     }
 
     /** @returns {boolean} */

@@ -7309,19 +7309,20 @@ def test_clip_panel_is_a_left_rail_tool_in_sync_with_key_menu_and_python(
         "left": True,
     }
 
-    # A fresh viewer in the same browser restores the enabled panels.
+    # A fresh viewer with the View menu restores the enabled panels. Without it the
+    # stored choice is ignored: older viewers also stored panels C had opened.
     fresh = page.evaluate(
-        "() => { const V = window.threejsViewer.constructor;"
+        "() => [true, false].map((toolbar) => { const V = window.threejsViewer.constructor;"
         " const div = document.createElement('div');"
         " div.style.cssText = 'width:300px;height:200px;position:absolute;left:-2000px;top:0';"
         " document.body.appendChild(div);"
         " const live = window.threejsViewer;"
         " const w = new V(div, {htmlTemplate: live._options.htmlTemplate,"
-        "   cubemapData: live._options.cubemapData, autoConnect: false});"
+        "   cubemapData: live._options.cubemapData, autoConnect: false, toolbar});"
         " const r = [w.getMenu('clip').el.hidden, w.getMenu('lighting').el.hidden];"
-        " w.destroy(); div.remove(); return r; }"
+        " w.destroy(); div.remove(); return r; })"
     )
-    assert fresh == [False, True]
+    assert fresh == [[False, True], [True, True]]
 
 
 @pytest.mark.browser
