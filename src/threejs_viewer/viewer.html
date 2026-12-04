@@ -686,6 +686,20 @@
            115px and the 96px column is centred on the square (84 / 50 / 16px).
            All three shift up with the animation toolbar via --tjsv-anim-lift.
            Home used to sit in the centre of the gimbal, among the bubbles (#190). */
+        .threejs-viewer .tjsv-view-frame {
+            position: absolute;
+            right: 0;
+            bottom: calc(var(--tjsv-anim-lift, 0px) + 2px);
+            width: var(--tjsv-view-helper-size, 128px);
+            text-align: center;
+            font-size: 11px;
+            color: var(--tjsv-text);
+            text-shadow: 0 1px 3px #000;
+            pointer-events: none;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
         .threejs-viewer .tjsv-view-orbit,
         .threejs-viewer .tjsv-view-proj,
         .threejs-viewer .tjsv-view-home {
@@ -1064,6 +1078,7 @@ const HTML_TEMPLATE = `<!-- Menu hosts. The MenuController (viewer.js) builds ev
 </div>
 
 <!-- Orbit mode / P / Home stack, top to bottom, left of the view gimbal. -->
+<span class="tjsv-view-frame" hidden></span>
 <button class="tjsv-view-orbit" title="Orbit: Turntable (Z-up locked). Click for Free (R)" aria-label="Toggle orbit mode" data-mode="turntable">
     <svg class="tjsv-orbit-glyph-turntable" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">
         <ellipse cx="12" cy="14" rx="8" ry="3.5" fill="none" stroke="currentColor" stroke-width="2"/>
@@ -1194,6 +1209,8 @@ class ViewerControls extends THREE.EventDispatcher {
         this._panDeltaY = 0;     // world units (camera-up)
 
         this._lastUpdateTime = -1;
+        /** @type {'waiting' | 'rolling' | null} */
+        this._orbitLevel = null;
         this._raycastObjectsGetter = null;
         // On a click that hits no pickable component, the orbit pivot falls back
         // to this getter's point (scene bounding-box center) instead of the old
@@ -1262,6 +1279,7 @@ class ViewerControls extends THREE.EventDispatcher {
      * even moves `target`).
      */
     cancelInertia() {
+        this._orbitLevel = null;
         this._rotDeltaTheta = 0;
         this._rotDeltaPhi = 0;
         this._panDeltaX = 0;
@@ -1271,6 +1289,13 @@ class ViewerControls extends THREE.EventDispatcher {
     setMode(mode) {
         if (mode !== 'turntable' && mode !== 'free') return;
         this.mode = mode;
+    }
+
+    cancelOrbitLevel() { this._orbitLevel = null; }
+
+    /** A frame-relative side view keeps its roll until the next orbit gesture. */
+    levelOnNextOrbit() {
+        if (this._effectiveMode() === 'turntable') this._orbitLevel = 'waiting';
     }
 
     /**
@@ -1622,14 +1647,18 @@ class ViewerControls extends THREE.EventDispatcher {
         const dPhi = this._rotDeltaPhi * alpha;
         this._rotDeltaTheta -= dTheta;
         this._rotDeltaPhi -= dPhi;
+        if ((this._dragMode || this._effectiveMode()) === 'free') this.cancelOrbitLevel();
         if (Math.abs(dTheta) > 1e-9 || Math.abs(dPhi) > 1e-9) {
             this._applyRotation(dTheta, dPhi);
+            if (this._orbitLevel === 'waiting') this._orbitLevel = 'rolling';
             moved = true;
         } else {
             // Snap residuals to zero to avoid float drift
             if (Math.abs(this._rotDeltaTheta) < 1e-7) this._rotDeltaTheta = 0;
             if (Math.abs(this._rotDeltaPhi) < 1e-7) this._rotDeltaPhi = 0;
         }
+
+        if (this._orbitLevel === 'rolling' && this._levelRoll(dt)) moved = true;
 
         // --- Pan ---
         const dPanX = this._panDeltaX * alpha;
@@ -1648,6 +1677,25 @@ class ViewerControls extends THREE.EventDispatcher {
     }
 
     // ===== Math helpers =====
+
+    /** Roll about the sightline toward world +Z projected onto the screen.
+     * At a pole the horizon is undefined, so wait until the orbit leaves it.
+     * @param {number} dt elapsed seconds
+     */
+    _levelRoll(dt) {
+        const cam = this.camera;
+        const up = this._tmpV1.copy(this._worldZ).applyQuaternion(this._tmpQ1.copy(cam.quaternion).invert());
+        if (Math.abs(up.z) >= Math.cos(POLE_EPS)) return false;
+        const roll = Math.atan2(-up.x, up.y);
+        const done = Math.abs(roll) < 0.001;
+        cam.rotateZ(done ? roll : roll * (1 - Math.exp(-Math.min(dt, 0.05) / 0.15)));
+        cam.up.set(0, 1, 0).applyQuaternion(cam.quaternion);
+        if (done) {
+            cam.up.copy(this._worldZ);
+            this._orbitLevel = null;
+        }
+        return true;
+    }
 
     _applyRotation(dTheta, dPhi) {
         const cam = this.camera;
@@ -1825,6 +1873,7 @@ const VIEWER_FEATURES = Object.freeze([
     'world_to_canvas',
     'clipping_state',
     'animation_window',
+    'view_helper_frame',
     'orbit_pivot',
 ]);
 
@@ -1906,9 +1955,6 @@ const VIEW_HELPER_COMPACT_SIZE = 80;
 const VIEW_HELPER_COMPACT_BELOW_PX = 500;
 const VIEW_HELPER_SIZE_MIN = 32;
 const VIEW_HELPER_SIZE_MAX = 512;
-const _viewTweenQuat = new THREE.Quaternion();
-const _viewTweenDir = new THREE.Vector3();
-const _viewTweenUp = new THREE.Vector3();
 // Share of the half-view, on the tighter screen axis, that framed content
 // spans: 0.9 leaves 5% of the view free on each side.
 const FRAME_DEFAULT_FILL = 0.9;
@@ -10385,6 +10431,7 @@ class CameraController {
         v._clipGizmo.camera = v._camera;
         v._clipMoveGizmo.camera = v._camera;
         v._setGizmoHoverSprite(null);
+        v._viewHelper.dispose();
         v._viewHelper = new ViewHelper(v._camera, v._renderer.domElement);
         v._viewHelper.center = v._controls.target;
         v._configureViewHelper(v._viewHelper);
@@ -21219,7 +21266,7 @@ class ThreeJSViewer {
             // is exactly the moment ortho stops being what you want — return to
             // perspective (Blender's "auto perspective"). A manual `O` ortho
             // (_orthoAutoEntered false) is never auto-exited.
-            if (this._controls.isOrbiting() && this._gizmoAxisView) {
+            if (this._controls.isOrbiting() && (this._gizmoAxisView || this._orthoAutoEntered)) {
                 this._gizmoAxisView = null;
                 if (this._orthoAutoEntered) this._switchCamera(false);
             }
@@ -21394,10 +21441,13 @@ class ThreeJSViewer {
         // snap (auto-projection) — orbiting away then auto-returns to
         // perspective. False for a manual `O` ortho, which is never auto-exited.
         this._orthoAutoEntered = false;
-        /** @type {{target: THREE.Vector3, dist: number, startDir: THREE.Vector3, rot: THREE.Quaternion, startUp: THREE.Vector3, endUp: THREE.Vector3, start: number} | null} */
+        /** @type {{target: THREE.Vector3, dist: number, from: THREE.Quaternion, to: THREE.Quaternion, endUp: THREE.Vector3, start: number} | null} */
         this._viewTween = null;
         /** @type {{start: number, fromPos: THREE.Vector3, toPos: THREE.Vector3, fromTarget: THREE.Vector3, toTarget: THREE.Vector3, fromZoom: number, toZoom: number | null} | null} */
         this._frameTween = null;
+        this._viewHelperFrame = new THREE.Matrix3();
+        this._protocolViewFrame = false;
+        this._viewFrameLabel = /** @type {HTMLElement|null} */ (this.el.querySelector('.tjsv-view-frame'));
         this._viewHelper = new ViewHelper(this._camera, this._renderer.domElement);
         this._viewHelper.center = this._controls.target;
         this._configureViewHelper(this._viewHelper);
@@ -25058,6 +25108,7 @@ class ThreeJSViewer {
             }
 
             ws.onopen = () => {
+                if (this._protocolViewFrame) this.setViewHelperFrame(null);
                 clearTimeout(this._handshakeTimeout);
                 opened = true;
                 this._lastConnectError = null;
@@ -27234,6 +27285,10 @@ class ThreeJSViewer {
             case 'set_navigation':
                 this.setNavigation(data);
                 break;
+            case 'set_view_helper_frame':
+                this.setViewHelperFrame(data.rotation, data.label);
+                this._protocolViewFrame = data.rotation != null;
+                break;
             case 'set_view':
                 this.setView(data.name, { animate: data.animate !== false });
                 break;
@@ -27635,6 +27690,7 @@ class ThreeJSViewer {
         // clip times from `frame.clip_times` instead).
         this._resolveClipBindings();
 
+        if (this._trackMode !== 'off') this._controls.cancelOrbitLevel();
         this._controls.update();
         this._depthCue.update();
         this._updateNearFar();
@@ -28169,6 +28225,67 @@ class ThreeJSViewer {
             sprites.push(child);
         }
         helper.userData.interactiveSprites = sprites;
+        // The stock cylinders extend along local +X. Keep their unframed
+        // directions so successive frame changes always start from world axes.
+        for (const child of helper.children) {
+            child.userData.worldAxis = child.isSprite ? child.position.clone()
+                : new THREE.Vector3(1, 0, 0).applyQuaternion(child.quaternion);
+        }
+        this._orientViewHelper(helper);
+    }
+
+    /** @param {THREE.Object3D} helper */
+    _orientViewHelper(helper) {
+        const x = new THREE.Vector3(1, 0, 0);
+        for (const child of helper.children) {
+            const axis = child.userData.worldAxis.clone().applyMatrix3(this._viewHelperFrame);
+            if (child.userData.type) child.position.copy(axis);
+            else child.quaternion.setFromUnitVectors(x, axis.normalize());
+        }
+        helper.updateMatrixWorld(true);
+    }
+
+    /**
+     * Set the axes displayed by the corner gizmo and used for its side views.
+     * The matrix columns are the frame's X, Y and Z in world coordinates.
+     * @param {number[][] | number[] | null} rotation Row-major orthonormal 3x3 matrix (reflections allowed), [x,y,z,w] quaternion, or null for world axes.
+     * @param {string} [label] Optional frame name shown beside the gizmo.
+     */
+    setViewHelperFrame(rotation, label = '') {
+        const frame = new THREE.Matrix3();
+        if (rotation !== null) {
+            if (Array.isArray(rotation) && rotation.length === 4 && rotation.every(Number.isFinite)) {
+                const values = /** @type {number[]} */ (rotation);
+                const scale = Math.max(...values.map(Math.abs));
+                if (!scale) throw new RangeError('quaternion must have nonzero length');
+                const q = new THREE.Quaternion().fromArray(values.map(n => n / scale)).normalize();
+                frame.setFromMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(q));
+            } else if (Array.isArray(rotation) && rotation.length === 3 && rotation.every(
+                row => Array.isArray(row) && row.length === 3 && row.every(Number.isFinite))) {
+                const [a, b, c] = /** @type {number[][]} */ (rotation);
+                frame.set(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+                const gram = frame.clone().transpose().multiply(frame);
+                if (!gram.elements.every((n, i) => Math.abs(n - (i % 4 === 0 ? 1 : 0)) <= 1e-6)) {
+                    throw new RangeError('frame matrix must be orthonormal');
+                }
+            } else {
+                throw new TypeError('rotation must be a quaternion or 3x3 matrix');
+            }
+        }
+        if (typeof label !== 'string') throw new TypeError('label must be a string');
+        this._protocolViewFrame = false;
+        if (this._viewFrameLabel) {
+            this._viewFrameLabel.textContent = rotation === null ? '' : label;
+            this._viewFrameLabel.hidden = !this._viewFrameLabel.textContent;
+        }
+        if (frame.equals(this._viewHelperFrame)) return;
+        this._controls.cancelOrbitLevel();
+        this._viewHelperFrame.copy(frame);
+        this._orientViewHelper(this._viewHelper);
+        if (this._gizmoAxisView) this._viewTween = null;
+        this._gizmoAxisView = null;
+        this._setGizmoHoverSprite(null);
+        this._needsDraw = true;
     }
 
     /**
@@ -28184,6 +28301,12 @@ class ThreeJSViewer {
      * @param {{animate?: boolean}} [opts] `animate: false` jumps immediately.
      */
     setView(name, opts) {
+        if (VIEW_PRESETS[name] || name === 'home') this._orthoAutoEntered = false;
+        this._setPresetView(name, opts?.animate !== false, null);
+    }
+
+    /** @param {string} name @param {boolean} animate @param {THREE.Matrix3 | null} frame */
+    _setPresetView(name, animate, frame) {
         // Any direct view change invalidates a gizmo axis snap (a later
         // bubble re-click must snap fresh, not flip). _snapOrthoAxisView
         // re-records the snap right after its setView call.
@@ -28206,11 +28329,15 @@ class ThreeJSViewer {
         this._controls.cancelInertia();
         const endDir = new THREE.Vector3().fromArray(preset.dir).normalize();
         const endUp = new THREE.Vector3().fromArray(preset.up);
+        if (frame) {
+            endDir.applyMatrix3(frame).normalize();
+            endUp.applyMatrix3(frame).normalize();
+        }
         const target = this._controls.target.clone();
         const offset = this._camera.position.clone().sub(target);
         const dist = offset.length() > 1e-9 ? offset.length() : 10;
         const startDir = offset.length() > 1e-9 ? offset.normalize() : endDir.clone();
-        if (opts && opts.animate === false) {
+        if (!animate) {
             this._viewTween = null;
             this._camera.up.copy(endUp);
             this._camera.position.copy(target).addScaledVector(endDir, dist);
@@ -28218,14 +28345,14 @@ class ThreeJSViewer {
             this._controls.update();
             return;
         }
+        const basis = new THREE.Matrix4();
+        const origin = new THREE.Vector3();
+        const screenUp = new THREE.Vector3(0, 1, 0).applyQuaternion(this._camera.quaternion);
         this._viewTween = {
             target,
             dist,
-            startDir,
-            // Slerped from identity each frame; setFromUnitVectors picks an
-            // arbitrary (but valid) axis for the antiparallel 180° case.
-            rot: new THREE.Quaternion().setFromUnitVectors(startDir, endDir),
-            startUp: this._camera.up.clone().normalize(),
+            from: new THREE.Quaternion().setFromRotationMatrix(basis.lookAt(startDir, origin, screenUp)),
+            to: new THREE.Quaternion().setFromRotationMatrix(basis.lookAt(endDir, origin, endUp)),
             endUp,
             start: performance.now(),
         };
@@ -28233,7 +28360,7 @@ class ThreeJSViewer {
 
     /**
      * Advance the setView() snap tween: eased (smoothstep) slerp of the
-     * target->camera direction plus a lerped up vector, at constant orbit
+     * whole camera orientation, including a 180-degree roll, at constant orbit
      * distance. Called once per rendered frame; no-op when idle.
      * @param {number} now performance.now() timestamp of this frame
      */
@@ -28242,12 +28369,10 @@ class ThreeJSViewer {
         if (!tw) return;
         const raw = Math.min(Math.max((now - tw.start) / VIEW_TWEEN_MS, 0), 1);
         const e = raw * raw * (3 - 2 * raw);
-        const q = _viewTweenQuat.identity().slerp(tw.rot, e);
-        const dir = _viewTweenDir.copy(tw.startDir).applyQuaternion(q);
-        const up = _viewTweenUp.copy(tw.startUp).lerp(tw.endUp, e);
-        this._camera.up.copy(up.lengthSq() > 1e-9 ? up.normalize() : tw.endUp);
-        this._camera.position.copy(tw.target).addScaledVector(dir, tw.dist);
-        this._camera.lookAt(tw.target);
+        const cam = this._camera;
+        cam.quaternion.slerpQuaternions(tw.from, tw.to, e);
+        cam.position.set(0, 0, tw.dist).applyQuaternion(cam.quaternion).add(tw.target);
+        cam.up.set(0, 1, 0).applyQuaternion(cam.quaternion);
         if (raw >= 1) {
             this._camera.up.copy(tw.endUp);
             this._viewTween = null;
@@ -28324,7 +28449,8 @@ class ThreeJSViewer {
         // Reorient only — the user's zoom is kept (Thijs: a bubble click must
         // not reset the viewing distance; the persp→ortho switch already
         // matches scale, and re-fitting on every click yanked the camera out).
-        this.setView(view);
+        this._setPresetView(view, true, this._viewHelperFrame);
+        if (this._trackMode === 'off' && !this._viewHelperFrame.equals(new THREE.Matrix3())) this._controls.levelOnNextOrbit();
         this._gizmoAxisView = view;
     }
 
@@ -30176,6 +30302,7 @@ class ThreeJSViewer {
         this._renderer.domElement.removeEventListener('webglcontextlost', this._onContextLost);
         this._renderer.domElement.removeEventListener('webglcontextrestored', this._onContextRestored);
         this._renderer.dispose();
+        this._viewHelper.dispose();
         this._controls.dispose();
         this._clipGizmo.dispose();
         this._clipMoveGizmo.dispose();

@@ -108,6 +108,8 @@ class ViewerControls extends THREE.EventDispatcher {
         this._panDeltaY = 0;     // world units (camera-up)
 
         this._lastUpdateTime = -1;
+        /** @type {'waiting' | 'rolling' | null} */
+        this._orbitLevel = null;
         this._raycastObjectsGetter = null;
         // On a click that hits no pickable component, the orbit pivot falls back
         // to this getter's point (scene bounding-box center) instead of the old
@@ -176,6 +178,7 @@ class ViewerControls extends THREE.EventDispatcher {
      * even moves `target`).
      */
     cancelInertia() {
+        this._orbitLevel = null;
         this._rotDeltaTheta = 0;
         this._rotDeltaPhi = 0;
         this._panDeltaX = 0;
@@ -185,6 +188,13 @@ class ViewerControls extends THREE.EventDispatcher {
     setMode(mode) {
         if (mode !== 'turntable' && mode !== 'free') return;
         this.mode = mode;
+    }
+
+    cancelOrbitLevel() { this._orbitLevel = null; }
+
+    /** A frame-relative side view keeps its roll until the next orbit gesture. */
+    levelOnNextOrbit() {
+        if (this._effectiveMode() === 'turntable') this._orbitLevel = 'waiting';
     }
 
     /**
@@ -536,14 +546,18 @@ class ViewerControls extends THREE.EventDispatcher {
         const dPhi = this._rotDeltaPhi * alpha;
         this._rotDeltaTheta -= dTheta;
         this._rotDeltaPhi -= dPhi;
+        if ((this._dragMode || this._effectiveMode()) === 'free') this.cancelOrbitLevel();
         if (Math.abs(dTheta) > 1e-9 || Math.abs(dPhi) > 1e-9) {
             this._applyRotation(dTheta, dPhi);
+            if (this._orbitLevel === 'waiting') this._orbitLevel = 'rolling';
             moved = true;
         } else {
             // Snap residuals to zero to avoid float drift
             if (Math.abs(this._rotDeltaTheta) < 1e-7) this._rotDeltaTheta = 0;
             if (Math.abs(this._rotDeltaPhi) < 1e-7) this._rotDeltaPhi = 0;
         }
+
+        if (this._orbitLevel === 'rolling' && this._levelRoll(dt)) moved = true;
 
         // --- Pan ---
         const dPanX = this._panDeltaX * alpha;
@@ -562,6 +576,25 @@ class ViewerControls extends THREE.EventDispatcher {
     }
 
     // ===== Math helpers =====
+
+    /** Roll about the sightline toward world +Z projected onto the screen.
+     * At a pole the horizon is undefined, so wait until the orbit leaves it.
+     * @param {number} dt elapsed seconds
+     */
+    _levelRoll(dt) {
+        const cam = this.camera;
+        const up = this._tmpV1.copy(this._worldZ).applyQuaternion(this._tmpQ1.copy(cam.quaternion).invert());
+        if (Math.abs(up.z) >= Math.cos(POLE_EPS)) return false;
+        const roll = Math.atan2(-up.x, up.y);
+        const done = Math.abs(roll) < 0.001;
+        cam.rotateZ(done ? roll : roll * (1 - Math.exp(-Math.min(dt, 0.05) / 0.15)));
+        cam.up.set(0, 1, 0).applyQuaternion(cam.quaternion);
+        if (done) {
+            cam.up.copy(this._worldZ);
+            this._orbitLevel = null;
+        }
+        return true;
+    }
 
     _applyRotation(dTheta, dPhi) {
         const cam = this.camera;

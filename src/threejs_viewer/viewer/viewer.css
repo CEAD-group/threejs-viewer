@@ -675,6 +675,20 @@
    115px and the 96px column is centred on the square (84 / 50 / 16px).
    All three shift up with the animation toolbar via --tjsv-anim-lift.
    Home used to sit in the centre of the gimbal, among the bubbles (#190). */
+.threejs-viewer .tjsv-view-frame {
+    position: absolute;
+    right: 0;
+    bottom: calc(var(--tjsv-anim-lift, 0px) + 2px);
+    width: var(--tjsv-view-helper-size, 128px);
+    text-align: center;
+    font-size: 11px;
+    color: var(--tjsv-text);
+    text-shadow: 0 1px 3px #000;
+    pointer-events: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
 .threejs-viewer .tjsv-view-orbit,
 .threejs-viewer .tjsv-view-proj,
 .threejs-viewer .tjsv-view-home {
