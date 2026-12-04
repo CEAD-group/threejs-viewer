@@ -446,6 +446,11 @@ class ViewerControls extends THREE.EventDispatcher {
             }
         }
         if (e.pointerId !== this._activePointerId && this._state !== STATE.TOUCH) return;
+        this.cancelGesture();
+    }
+
+    /** End camera input when another control takes ownership of the gesture. */
+    cancelGesture() {
         this._touches.clear();
         this._state = STATE.NONE;
         this._activePointerId = null;
