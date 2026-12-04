@@ -8706,6 +8706,7 @@ def test_gizmo_axis_click_snaps_ortho_and_flips(viewer_client, viewer_page):
     snap, switching back to perspective clears it, and a snap or flip keeps the
     user's ortho zoom. `_snapOrthoAxisView('iso')` snaps into an orthographic
     isometric."""
+    viewer_page.emulate_media(reduced_motion="reduce")
     viewer_client.add_box("b")
     assert "b" in viewer_client.query_scene()["objects"]  # sync: box is in-scene
     r = viewer_page.evaluate(
@@ -8758,8 +8759,138 @@ def test_gizmo_axis_click_snaps_ortho_and_flips(viewer_client, viewer_page):
 
 
 @pytest.mark.browser
+def test_gizmo_projection_tweens_at_constant_target_scale(viewer_page):
+    result = viewer_page.evaluate("""() => {
+        const v = window.threejsViewer;
+        v.setCameraPose({position: [4, -5, 3], target: [0, 0, 0], fov: 40, zoom: 1.4});
+        v.setOrbitPivot([.8, .2, .5]);
+        function measure() {
+            const cam = v._camera;
+            cam.updateMatrixWorld();
+            const right = cam.position.clone().set(1, 0, 0).applyQuaternion(cam.quaternion);
+            const back = cam.position.clone().set(0, 0, 1).applyQuaternion(cam.quaternion);
+            const pivot = v._controls.target.clone();
+            const at = pivot.clone().add(right);
+            const screenX = pivot.clone().project(cam).x;
+            const width = at.clone().project(cam).x - screenX;
+            const nearWidth = at.add(back).project(cam).x - pivot.add(back).project(cam).x;
+            return {scale: width, unitsPerPixel: v._worldPerPixelAtTarget(), depthRatio: nearWidth / width, screenX,
+                    direction: back.toArray(), target: v._controls.target.toArray()};
+        }
+        function advance(ms) {
+            const now = v._viewTween.start + ms;
+            v._updateViewTween(now);
+            v._camController.updateProjectionTween(now);
+        }
+        const start = measure();
+        v._gizmoAxisClick('right');
+        advance(0);
+        const first = measure();
+        advance(600);
+        const mid = measure();
+        v._gizmoAxisClick('top');
+        const retarget = measure();
+        advance(600);
+        const next = measure();
+        advance(1201);
+        return {start, first, mid, retarget, next, end: measure(), final: v.getProjection()};
+    }""")
+    assert abs(result["start"]["screenX"]) > 0.01
+    for field in result["first"]:
+        assert result["first"][field] == pytest.approx(result["start"][field])
+    assert result["retarget"] == result["mid"]
+    assert (
+        result["start"]["depthRatio"]
+        > result["mid"]["depthRatio"]
+        > result["next"]["depthRatio"]
+        > 1
+    )
+    assert result["mid"]["direction"] != pytest.approx(result["start"]["direction"])
+    assert result["end"]["direction"] == pytest.approx([0, 0, 1], abs=1e-8)
+    assert result["end"]["depthRatio"] == pytest.approx(1)
+    assert result["final"] == "orthographic"
+    for sample in ("mid", "next", "end"):
+        assert result[sample]["target"] == result["start"]["target"]
+        assert result[sample]["scale"] == pytest.approx(result["start"]["scale"])
+        assert result[sample]["unitsPerPixel"] == pytest.approx(
+            result["start"]["unitsPerPixel"]
+        )
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("gesture", ["pan", "wheel"])
+def test_input_interrupts_gizmo_turn_before_controls_use_the_lens(viewer_page, gesture):
+    result = viewer_page.evaluate(
+        """gesture => {
+        const v = window.threejsViewer;
+        const canvas = v.getCanvas(), rect = canvas.getBoundingClientRect();
+        const center = {clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2};
+        v.setCameraPose({position:[40000,-50000,30000], target:[0,0,0], fov:40, zoom:1.4});
+        const distance = () => v._camera.position.distanceTo(v._controls.target);
+        const start = distance();
+        v._gizmoAxisClick('right');
+        const now = v._viewTween.start + 1150;
+        v._updateViewTween(now);
+        v._camController.updateProjectionTween(now);
+        const before = distance();
+        const changes = [];
+        v.onCameraChange(c => changes.push(c));
+        v._emitCameraChange();
+        if (gesture === 'wheel') {
+            canvas.dispatchEvent(new WheelEvent('wheel', {...center, deltaY:100, cancelable:true}));
+        } else {
+            canvas.dispatchEvent(new PointerEvent('pointerdown', {...center, button:2, pointerId:23}));
+            window.dispatchEvent(new PointerEvent('pointerup', {...center, button:2, pointerId:23}));
+        }
+        v._emitCameraChange();
+        const after = {pose:v.getCameraPose(), distance:distance(), snap:v._gizmoAxisView,
+            moving:!!(v._projectionTween || v._viewTween), auto:v._orthoAutoEntered};
+        v._gizmoAxisClick('right');
+        return {start, before, after, next:v._gizmoAxisView,
+            transitioning:changes.map(c => c.transitioning)};
+    }""",
+        gesture,
+    )
+    assert (
+        result["before"] > 1e6
+    )  # beyond the normal wheel clamp while the lens is narrow
+    after = result["after"]
+    assert after["pose"]["projection"] == "perspective"
+    assert after["pose"]["fov"] == pytest.approx(40)
+    assert after["distance"] == pytest.approx(
+        result["start"] / (0.95 if gesture == "wheel" else 1)
+    )
+    assert not after["moving"] and not after["auto"] and after["snap"] is None
+    assert result["next"] == "right"
+    assert result["transitioning"] == [True, False]
+
+
+@pytest.mark.browser
+def test_ortho_flip_uses_the_preset_duration_and_preserves_manual_ortho(viewer_page):
+    result = viewer_page.evaluate("""() => {
+        const v = window.threejsViewer;
+        v.setProjection('orthographic');
+        v.setView('front');
+        const presetMs = v._viewTween.duration;
+        v._gizmoAxisClick('right');
+        v._updateViewTween(v._viewTween.start + presetMs);
+        v._gizmoAxisClick('right');
+        const flipMs = v._viewTween.duration, flip = v._gizmoAxisView;
+        v._updateViewTween(v._viewTween.start + flipMs / 2);
+        v.getCanvas().dispatchEvent(new WheelEvent('wheel', {deltaY:10}));
+        const interrupted = [v.getProjection(), v._gizmoAxisView, !!v._viewTween];
+        v._gizmoAxisClick('left');
+        return {presetMs, flipMs, flip, interrupted, next:v._gizmoAxisView};
+    }""")
+    assert result["flip"] == result["next"] == "left"
+    assert result["flipMs"] == result["presetMs"] < 1200
+    assert result["interrupted"] == ["orthographic", None, False]
+
+
+@pytest.mark.browser
 def test_frame_gizmo_bubble_positions_clicks_and_clear(viewer_client, viewer_page):
     page = viewer_page
+    page.emulate_media(reduced_motion="reduce")
     for rotation, camera, bubble, direction in (
         ([[0, -1, 0], [1, 0, 0], [0, 0, 1]], [3, 5, 4], "posX", [0, 1, 0]),
         ([1, 0, 0, 0], [4, 3, -5], "posZ", [0, 0, -1]),
@@ -8787,9 +8918,6 @@ def test_frame_gizmo_bubble_positions_clicks_and_clear(viewer_client, viewer_pag
         )
         assert xy[2] == bubble
         page.mouse.click(*xy[:2])
-        page.evaluate(
-            "() => { const v = window.threejsViewer; if (v._viewTween) v._updateViewTween(Infinity); }"
-        )
         actual = page.evaluate("""() => {
             const v = window.threejsViewer;
             return v._camera.position.clone().sub(v._controls.target).normalize().toArray();
@@ -8866,6 +8994,7 @@ def test_orbit_smoothly_levels_an_inverted_frame_view(viewer_client, viewer_page
 def test_projection_button_indicates_and_toggles(viewer_client, viewer_page):
     """The gimbal-corner P/O button shows the CURRENT projection (P/O label +
     .ortho accent), toggles it on click, and tracks auto-projection switches."""
+    viewer_page.emulate_media(reduced_motion="reduce")
     viewer_client.add_box("b")
     assert "b" in viewer_client.query_scene()["objects"]  # sync: box is in-scene
     result = viewer_page.evaluate(
@@ -8922,7 +9051,7 @@ def test_pan_after_axis_snap_keeps_auto_ortho(viewer_client, viewer_page):
     viewer_client.add_box("b")
     assert "b" in viewer_client.query_scene()["objects"]  # sync: box is in-scene
     viewer_page.evaluate("() => window.threejsViewer._snapOrthoAxisView('front')")
-    frames(viewer_page)
+    _wait_view_tween_done(viewer_page)
     before = viewer_page.evaluate(_PROJECTION_STATE_JS)
     assert before == {"ortho": True, "snap": "front", "auto": True}
 
@@ -8956,7 +9085,7 @@ def test_orbit_after_axis_snap_returns_to_perspective(viewer_client, viewer_page
     viewer_client.add_box("b")
     assert "b" in viewer_client.query_scene()["objects"]  # sync: box is in-scene
     viewer_page.evaluate("() => window.threejsViewer._snapOrthoAxisView('front')")
-    frames(viewer_page)
+    _wait_view_tween_done(viewer_page)
     assert viewer_page.evaluate(_PROJECTION_STATE_JS) == {
         "ortho": True,
         "snap": "front",
@@ -8969,6 +9098,12 @@ def test_orbit_after_axis_snap_returns_to_perspective(viewer_client, viewer_page
     assert after_orbit == {"ortho": False, "snap": None, "auto": False}, (
         "an orbit must return to perspective and clear the axis snap"
     )
+    fov = viewer_page.evaluate("window.threejsViewer.getCameraPose().fov")
+    assert 1 <= fov < 40
+    viewer_page.wait_for_function("!window.threejsViewer._projectionTween")
+    assert viewer_page.evaluate(
+        "window.threejsViewer.getCameraPose().fov"
+    ) == pytest.approx(40)
 
 
 @pytest.mark.browser

@@ -121,6 +121,8 @@ const OPPOSITE_VIEW = {
 // Duration of the eased setView() snap tween (matches the feel of the stock
 // ViewHelper animation it replaces).
 const VIEW_TWEEN_MS = 450;
+const GIZMO_TURN_MS = 1200;
+const PARALLEL_LENS = Math.tan(THREE.MathUtils.degToRad(0.5));
 // View gimbal square in CSS px (issue #233). Stock is ViewHelper's hardcoded
 // 128; the auto size drops to the compact one when the canvas' shorter side
 // is under the threshold, so a phone pane keeps most of its area.
@@ -8568,6 +8570,11 @@ class CameraController {
     /** @param {boolean} toOrtho */
     switch(toOrtho) {
         const v = this.v;
+        if (v._projectionTween) {
+            this.setLens(v._projectionTween.orbitFov);
+            v._projectionTween = null;
+            if (!toOrtho) { v._gizmoAxisView = null; v._orthoAutoEntered = false; }
+        }
         if (toOrtho === v._isOrtho) return;
         const w = v.container.clientWidth;
         const h = v.container.clientHeight;
@@ -8575,10 +8582,13 @@ class CameraController {
 
         const tgt = v._tmpSwitchTarget || (v._tmpSwitchTarget = new THREE.Vector3());
         tgt.copy(v._controls.target);
+        const back = _orthoForward.set(0, 0, 1).applyQuaternion(v._camera.quaternion);
+        const offset = _orthoToCenter.subVectors(v._camera.position, tgt);
+        const depth = offset.dot(back);
 
         if (toOrtho) {
-            const dist = v._perspCamera.position.distanceTo(tgt);
-            const halfHeight = dist * Math.tan(THREE.MathUtils.degToRad(v._perspCamera.fov / 2));
+            const dist = depth > 0 ? depth : offset.length();
+            const halfHeight = dist * Math.tan(THREE.MathUtils.degToRad(v._perspCamera.getEffectiveFOV() / 2));
             v._orthoCamera.zoom = ORTHO_FRUSTUM / halfHeight;
             v._orthoCamera.left = -ORTHO_FRUSTUM * aspect;
             v._orthoCamera.right = ORTHO_FRUSTUM * aspect;
@@ -8593,9 +8603,8 @@ class CameraController {
             v._camera = v._orthoCamera;
         } else {
             const halfHeight = ORTHO_FRUSTUM / v._orthoCamera.zoom;
-            const dist = halfHeight / Math.tan(THREE.MathUtils.degToRad(v._perspCamera.fov / 2));
-            const dir = v._orthoCamera.position.clone().sub(tgt).normalize();
-            v._perspCamera.position.copy(tgt).addScaledVector(dir, dist);
+            const dist = halfHeight / Math.tan(THREE.MathUtils.degToRad(v._perspCamera.getEffectiveFOV() / 2));
+            v._perspCamera.position.copy(v._orthoCamera.position).addScaledVector(back, dist - depth);
             v._perspCamera.quaternion.copy(v._orthoCamera.quaternion);
             v._perspCamera.up.copy(v._orthoCamera.up);
             v._perspCamera.aspect = aspect;
@@ -8620,6 +8629,54 @@ class CameraController {
         v._viewHelper.center = v._controls.target;
         v._configureViewHelper(v._viewHelper);
         v._updateProjButton();
+    }
+
+    /**
+     * Dolly and change the lens together, keeping the plane through the pivot
+     * the same size, including when a click has placed the pivot off-centre.
+     * @param {number} fov new vertical field of view, in degrees
+     */
+    setLens(fov) {
+        const v = this.v, cam = v._perspCamera;
+        // Zoom is fixed during this dolly, so it cancels in the ratio of
+        // the two effective slopes (tan(fov / 2) / zoom).
+        const slope = Math.tan(THREE.MathUtils.degToRad(cam.fov / 2));
+        const nextSlope = Math.tan(THREE.MathUtils.degToRad(fov / 2));
+        const back = _orthoForward.set(0, 0, 1).applyQuaternion(cam.quaternion);
+        const depth = _orthoToCenter.subVectors(cam.position, v._controls.target).dot(back);
+        cam.position.addScaledVector(back, depth * (slope / nextSlope - 1));
+        cam.fov = fov;
+        cam.updateProjectionMatrix();
+        if (v._viewTween) v._viewTween.dist = depth * slope / nextSlope;
+    }
+
+    /** @param {boolean} toOrtho @param {boolean} animate @param {number} now */
+    transitionProjection(toOrtho, animate, now) {
+        const v = this.v;
+        if (!animate) { this.switch(toOrtho); return; }
+        if (!v._projectionTween && v._isOrtho === toOrtho) return;
+        const orbitFov = v._projectionTween?.orbitFov ?? v._perspCamera.fov;
+        const orbitLens = Math.tan(THREE.MathUtils.degToRad(orbitFov / 2));
+        const parallelLens = Math.min(PARALLEL_LENS * v._perspCamera.zoom, orbitLens);
+        if (v._isOrtho) {
+            this.switch(false);
+            this.setLens(THREE.MathUtils.radToDeg(2 * Math.atan(parallelLens)));
+        }
+        v._projectionTween = {
+            start: now, toOrtho, orbitFov,
+            from: Math.tan(THREE.MathUtils.degToRad(v._perspCamera.fov / 2)),
+            to: toOrtho ? parallelLens : orbitLens,
+        };
+    }
+
+    /** @param {number} now */
+    updateProjectionTween(now) {
+        const tw = this.v._projectionTween;
+        if (!tw) return;
+        const t = THREE.MathUtils.clamp((now - tw.start) / GIZMO_TURN_MS, 0, 1);
+        if (t === 1) { this.switch(tw.toOrtho); return; }
+        const lens = THREE.MathUtils.lerp(tw.from, tw.to, t * t * (3 - 2 * t));
+        this.setLens(THREE.MathUtils.radToDeg(2 * Math.atan(lens)));
     }
 
     updateSceneBounds() {
@@ -8838,6 +8895,7 @@ class CameraController {
      */
     fitToPoints(points, fill, animate = false) {
         const v = this.v;
+        if (v._projectionTween) this.switch(v._projectionTween.toOrtho);
         const fit = this.solveFit(points, fill);
         if (!fit) return;
         v._viewTween = null;
@@ -19457,7 +19515,7 @@ export class ThreeJSViewer {
         // onCameraChange hooks and the view they last saw (pose, zoom, projection, canvas size).
         /** @type {Array<(change: any) => void>} */
         this._cameraHooks = [];
-        this._cameraSig = new Float64Array(15).fill(NaN);
+        this._cameraSig = new Float64Array(16).fill(NaN);
         this.el.appendChild(this._renderer.domElement);
         // GPU reset or driver eviction (issue #342). three.js re-initialises its
         // own state on restore; the loop stops meanwhile and GPU-generated data is rebuilt.
@@ -19533,7 +19591,11 @@ export class ThreeJSViewer {
             // (_orthoAutoEntered false) is never auto-exited.
             if (this._controls.isOrbiting() && (this._gizmoAxisView || this._orthoAutoEntered)) {
                 this._gizmoAxisView = null;
-                if (this._orthoAutoEntered) this._switchCamera(false);
+                if (this._orthoAutoEntered) {
+                    this._orthoAutoEntered = false;
+                    this._camController.transitionProjection(false,
+                        !window.matchMedia('(prefers-reduced-motion: reduce)').matches, performance.now());
+                }
             }
         });
 
@@ -19706,7 +19768,9 @@ export class ThreeJSViewer {
         // snap (auto-projection) — orbiting away then auto-returns to
         // perspective. False for a manual `O` ortho, which is never auto-exited.
         this._orthoAutoEntered = false;
-        /** @type {{target: THREE.Vector3, dist: number, from: THREE.Quaternion, to: THREE.Quaternion, endUp: THREE.Vector3, start: number} | null} */
+        /** @type {{start: number, toOrtho: boolean, orbitFov: number, from: number, to: number} | null} */
+        this._projectionTween = null;
+        /** @type {{target: THREE.Vector3, dist: number, offset: THREE.Vector3, from: THREE.Quaternion, to: THREE.Quaternion, endUp: THREE.Vector3, start: number, duration: number} | null} */
         this._viewTween = null;
         /** @type {{start: number, fromPos: THREE.Vector3, toPos: THREE.Vector3, fromTarget: THREE.Vector3, toTarget: THREE.Vector3, fromZoom: number, toZoom: number | null} | null} */
         this._frameTween = null;
@@ -19725,14 +19789,11 @@ export class ThreeJSViewer {
             if (this._gizmoHitTest(e).insideRect) {
                 e.stopImmediatePropagation();
             } else {
-                this._viewTween = null;
-                this._frameTween = null;
+                this._interruptCameraTweens();
             }
         }, true);
-        this._renderer.domElement.addEventListener('wheel', () => {
-            this._viewTween = null;
-            this._frameTween = null;
-        }, { passive: true, capture: true });
+        this._renderer.domElement.addEventListener('wheel', () => this._interruptCameraTweens(),
+            { passive: true, capture: true });
 
         // Hover feedback: highlight the sprite under the cursor + pointer
         // cursor + a native tooltip explaining what a click will do (the
@@ -20908,8 +20969,10 @@ export class ThreeJSViewer {
      * so an overlay drawn from it (a scale bar, HTML labels) stays in step.
      * The payload is `getCameraPose()` plus `worldPerPixel`: world units per
      * CSS pixel, at the target under perspective and anywhere under
-     * orthographic. The frame after subscribing reports the current view.
-     * @param {(change: {position:{x:number,y:number,z:number}, target:{x:number,y:number,z:number}, up:{x:number,y:number,z:number}, fov:number|null, zoom:number, projection:CameraProjection, worldPerPixel:number}) => void} cb
+     * orthographic. During a gizmo turn or projection ease, transitioning is
+     * true. Save a pose when it becomes false. The first frame after subscribing
+     * reports the current view.
+     * @param {(change: {position:{x:number,y:number,z:number}, target:{x:number,y:number,z:number}, up:{x:number,y:number,z:number}, fov:number|null, zoom:number, projection:CameraProjection, worldPerPixel:number, transitioning:boolean}) => void} cb
      * @returns {() => void} unsubscribe
      */
     onCameraChange(cb) {
@@ -20951,8 +21014,9 @@ export class ThreeJSViewer {
         const cam = /** @type {any} */ (this._camera);
         const h = Math.max(1, this._renderer.domElement.clientHeight);
         if (cam.isPerspectiveCamera) {
-            const dist = cam.position.distanceTo(this._controls.target);
-            return (2 * dist * Math.tan(THREE.MathUtils.degToRad(cam.fov / 2))) / h;
+            const back = _orthoForward.set(0, 0, 1).applyQuaternion(cam.quaternion);
+            const depth = _orthoToCenter.subVectors(cam.position, this._controls.target).dot(back);
+            return (2 * Math.abs(depth) * Math.tan(THREE.MathUtils.degToRad(cam.getEffectiveFOV() / 2))) / h;
         }
         return (cam.top - cam.bottom) / cam.zoom / h;
     }
@@ -20962,13 +21026,15 @@ export class ThreeJSViewer {
         const cam = /** @type {any} */ (this._camera);
         const p = cam.position, q = cam.quaternion, t = this._controls.target;
         const dom = this._renderer.domElement;
+        const transitioning = !!(this._projectionTween || (this._gizmoAxisView && this._viewTween));
         const now = [p.x, p.y, p.z, q.x, q.y, q.z, q.w, t.x, t.y, t.z, cam.zoom,
-            cam.isPerspectiveCamera ? cam.fov : -1, this._isOrtho ? 1 : 0, dom.clientWidth, dom.clientHeight];
+            cam.isPerspectiveCamera ? cam.fov : -1, this._isOrtho ? 1 : 0, dom.clientWidth, dom.clientHeight,
+            Number(transitioning)];
         const sig = this._cameraSig;
         let same = true;
         for (let i = 0; i < now.length; i++) if (sig[i] !== now[i]) { same = false; sig[i] = now[i]; }
         if (same) return;
-        const change = { ...this.getCameraPose(), worldPerPixel: this._worldPerPixelAtTarget() };
+        const change = { ...this.getCameraPose(), worldPerPixel: this._worldPerPixelAtTarget(), transitioning };
         for (const cb of this._cameraHooks.slice()) {
             try { cb(change); } catch (err) { console.error('camera change hook error', err); }
         }
@@ -25981,7 +26047,7 @@ export class ThreeJSViewer {
         this._lastFrameTime = frameNow;
 
         // Include the final frame when playback, a tween or the pivot marker ends.
-        const moving = this._animationPlaying || this._viewTween || this._frameTween || this._pivotMarker?.visible;
+        const moving = this._animationPlaying || this._viewTween || this._projectionTween || this._frameTween || this._pivotMarker?.visible;
         // Update animation playback
         if (this._animation && this._animationPlaying) {
             const now = performance.now();
@@ -26023,6 +26089,9 @@ export class ThreeJSViewer {
 
         if (this._trackMode !== 'off') this._controls.cancelOrbitLevel();
         this._controls.update();
+        this._updateViewTween(frameNow);
+        this._camController.updateProjectionTween(frameNow);
+        this._camController.updateFrameTween(frameNow);
         this._depthCue.update();
         this._updateNearFar();
         this._updateSun();
@@ -26068,9 +26137,6 @@ export class ThreeJSViewer {
         if (this._transformGizmo) this._transformGizmo.update();
         this._axisControls.update();
 
-        // setView() snap tween (replaces ViewHelper's own Y-up animation).
-        this._updateViewTween(frameNow);
-        this._camController.updateFrameTween(frameNow);
         if (this._cameraHooks.length) this._emitCameraChange();
         if (this._shading.shadingMode === 3) {
             this._scene.traverse((obj) => {
@@ -26614,7 +26680,7 @@ export class ThreeJSViewer {
         this._controls.cancelOrbitLevel();
         this._viewHelperFrame.copy(frame);
         this._orientViewHelper(this._viewHelper);
-        if (this._gizmoAxisView) this._viewTween = null;
+        if (this._gizmoAxisView && this._viewTween) this._interruptCameraTweens();
         this._gizmoAxisView = null;
         this._setGizmoHoverSprite(null);
         this._needsDraw = true;
@@ -26633,12 +26699,13 @@ export class ThreeJSViewer {
      * @param {{animate?: boolean}} [opts] `animate: false` jumps immediately.
      */
     setView(name, opts) {
+        if (this._projectionTween) this._switchCamera(this._projectionTween.toOrtho);
         if (VIEW_PRESETS[name] || name === 'home') this._orthoAutoEntered = false;
         this._setPresetView(name, opts?.animate !== false, null);
     }
 
-    /** @param {string} name @param {boolean} animate @param {THREE.Matrix3 | null} frame */
-    _setPresetView(name, animate, frame) {
+    /** @param {string} name @param {boolean} animate @param {THREE.Matrix3 | null} frame @param {number} [now] */
+    _setPresetView(name, animate, frame, now = performance.now()) {
         // Any direct view change invalidates a gizmo axis snap (a later
         // bubble re-click must snap fresh, not flip). _snapOrthoAxisView
         // re-records the snap right after its setView call.
@@ -26666,9 +26733,11 @@ export class ThreeJSViewer {
             endUp.applyMatrix3(frame).normalize();
         }
         const target = this._controls.target.clone();
-        const offset = this._camera.position.clone().sub(target);
-        const dist = offset.length() > 1e-9 ? offset.length() : 10;
-        const startDir = offset.length() > 1e-9 ? offset.normalize() : endDir.clone();
+        const from = this._camera.quaternion.clone();
+        const offset = this._camera.position.clone().sub(target).applyQuaternion(from.clone().invert());
+        // A picked pivot can be off-centre. Ease the screen-plane offset to
+        // zero while using the optical depth to preserve the scale at the pivot.
+        const dist = offset.z > 1e-9 ? offset.z : (offset.length() || 10);
         if (!animate) {
             this._viewTween = null;
             this._camera.up.copy(endUp);
@@ -26679,15 +26748,25 @@ export class ThreeJSViewer {
         }
         const basis = new THREE.Matrix4();
         const origin = new THREE.Vector3();
-        const screenUp = new THREE.Vector3(0, 1, 0).applyQuaternion(this._camera.quaternion);
         this._viewTween = {
-            target,
-            dist,
-            from: new THREE.Quaternion().setFromRotationMatrix(basis.lookAt(startDir, origin, screenUp)),
+            target, dist, offset, from,
             to: new THREE.Quaternion().setFromRotationMatrix(basis.lookAt(endDir, origin, endUp)),
             endUp,
-            start: performance.now(),
+            start: now,
+            duration: frame && this._projectionTween ? GIZMO_TURN_MS : VIEW_TWEEN_MS,
         };
+    }
+
+    // Capture input before controls calculate pan or wheel deltas. Only a
+    // completed snap can keep its axis and flip on the next bubble click.
+    _interruptCameraTweens() {
+        const turningToAxis = this._viewTween && this._gizmoAxisView;
+        if (this._projectionTween || (turningToAxis && this._orthoAutoEntered)) {
+            this._switchCamera(false);
+        }
+        if (turningToAxis) this._gizmoAxisView = null;
+        this._viewTween = null;
+        this._frameTween = null;
     }
 
     /**
@@ -26699,11 +26778,12 @@ export class ThreeJSViewer {
     _updateViewTween(now) {
         const tw = this._viewTween;
         if (!tw) return;
-        const raw = Math.min(Math.max((now - tw.start) / VIEW_TWEEN_MS, 0), 1);
+        const raw = Math.min(Math.max((now - tw.start) / tw.duration, 0), 1);
         const e = raw * raw * (3 - 2 * raw);
         const cam = this._camera;
         cam.quaternion.slerpQuaternions(tw.from, tw.to, e);
-        cam.position.set(0, 0, tw.dist).applyQuaternion(cam.quaternion).add(tw.target);
+        cam.position.set(tw.offset.x * (1 - e), tw.offset.y * (1 - e), tw.dist)
+            .applyQuaternion(cam.quaternion).add(tw.target);
         cam.up.set(0, 1, 0).applyQuaternion(cam.quaternion);
         if (raw >= 1) {
             this._camera.up.copy(tw.endUp);
@@ -26737,7 +26817,7 @@ export class ThreeJSViewer {
     _gizmoSpriteTitle(hit) {
         const view = hit && GIZMO_SPRITE_VIEWS[hit.userData.type];
         if (!view) return '';
-        if (this._isOrtho && this._gizmoAxisView === view) {
+        if (this._gizmoAxisView === view) {
             const flipped = OPPOSITE_VIEW[view];
             return `${flipped[0].toUpperCase()}${flipped.slice(1)} view — click again to flip (orthographic)`;
         }
@@ -26753,7 +26833,7 @@ export class ThreeJSViewer {
      */
     _gizmoAxisClick(view) {
         if (!VIEW_PRESETS[view] || this._rotationLocked()) return;
-        const effective = (this._isOrtho && this._gizmoAxisView === view && OPPOSITE_VIEW[view])
+        const effective = (this._gizmoAxisView === view && OPPOSITE_VIEW[view])
             ? OPPOSITE_VIEW[view]
             : view;
         this._snapOrthoAxisView(effective);
@@ -26770,8 +26850,10 @@ export class ThreeJSViewer {
      */
     _snapOrthoAxisView(view) {
         if (!VIEW_PRESETS[view]) return;
+        const now = performance.now();
+        const animate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         if (!this._isOrtho) {
-            this._switchCamera(true);
+            this._camController.transitionProjection(true, animate, now);
             // Auto-projection (Blender-style "auto perspective"): remember
             // that ortho was entered BY the snap, so orbiting away returns
             // to perspective automatically. A manual `O` ortho is never
@@ -26781,7 +26863,7 @@ export class ThreeJSViewer {
         // Reorient only — the user's zoom is kept (Thijs: a bubble click must
         // not reset the viewing distance; the persp→ortho switch already
         // matches scale, and re-fitting on every click yanked the camera out).
-        this._setPresetView(view, true, this._viewHelperFrame);
+        this._setPresetView(view, animate, this._viewHelperFrame, now);
         if (this._trackMode === 'off' && !this._viewHelperFrame.equals(new THREE.Matrix3())) this._controls.levelOnNextOrbit();
         this._gizmoAxisView = view;
     }
@@ -27050,6 +27132,8 @@ export class ThreeJSViewer {
         this._needsDraw = true;
         if (!pose) return;
         if (pose.projection != null) this.setProjection(pose.projection);
+        else if (this._projectionTween) this._switchCamera(this._projectionTween.toOrtho);
+        this._viewTween = null;
         const cam = /** @type {any} */ (this._camera);
         const p = vec3Tuple(pose.position);
         if (p) cam.position.set(p[0], p[1], p[2]);
@@ -28561,6 +28645,8 @@ export class ThreeJSViewer {
     onObjectChange(cb) { return this._transformGizmo.onChange(cb); }
 
     resetView() {
+        if (this._projectionTween) this._switchCamera(this._projectionTween.toOrtho);
+        this._viewTween = null;
         // Canonical home view: world-Z up, isometric-ish direction
         // (+X, -Y, +Z) looking at the scene bbox center, then framed to fit.
         // Replaces the old "hail-mary" reset — orientation is now always the
