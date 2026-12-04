@@ -5,6 +5,7 @@ A lightweight client for controlling the Three.js viewer from Python/Jupyter.
 Runs a WebSocket server that the browser connects to directly.
 """
 
+import collections
 import errno
 import functools
 import hashlib
@@ -12,7 +13,6 @@ import json
 import logging
 import math
 import numbers
-import queue
 import socket
 import threading
 import time
@@ -668,6 +668,46 @@ def _listen_sockets(host: str, port: int) -> List[socket.socket]:
     raise OSError(f"could not bind a free port on every address of {host!r}")
 
 
+class _CallbackQueue:
+    """Unbounded FIFO of one connection's callback events; put never blocks.
+
+    A queued drag ``move`` is replaced by the next move of the same target, so
+    a slow callback skips stale poses instead of stalling the socket reader.
+    """
+
+    _COALESCED = ("transform_gizmo", "axis_control_change")
+
+    def __init__(self):
+        self._items = collections.deque()
+        self._ready = threading.Condition()
+
+    @classmethod
+    def _move_key(cls, item):
+        data = item[1] if item else None
+        if data and data.get("type") in cls._COALESCED and data.get("phase") == "move":
+            return data.get("type"), data.get("id")
+        return None
+
+    def put(self, item):
+        with self._ready:
+            key = self._move_key(item)
+            if (
+                key is not None
+                and self._items
+                and self._move_key(self._items[-1]) == key
+            ):
+                self._items[-1] = item
+            else:
+                self._items.append(item)
+            self._ready.notify()
+
+    def get(self):
+        with self._ready:
+            while not self._items:
+                self._ready.wait()
+            return self._items.popleft()
+
+
 class ViewerClient:
     """
     Synchronous client for controlling the Three.js viewer.
@@ -1281,10 +1321,9 @@ class ViewerClient:
             except Exception:
                 pass
 
-        # Dispatch user callbacks in order. The reader can answer probes and
-        # deliver replies to a query made by a callback while it is running.
-        # Apply backpressure if the producer outruns the callback thread.
-        events = queue.Queue(maxsize=64)
+        # Dispatch user callbacks in order. The reader never blocks, so it keeps
+        # answering probes and replies to queries a running callback makes.
+        events = _CallbackQueue()
         handlers = {
             "polyline_pick": self._dispatch_polyline_pick,
             "object_clicked": self._dispatch_object_click,

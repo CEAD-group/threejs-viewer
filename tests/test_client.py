@@ -52,6 +52,37 @@ def test_heartbeat_during_blocked_menu_callback(bound_client):
         assert received == ["part"]
 
 
+def test_slow_move_callback_skips_stale_drag_poses(bound_client):
+    """A drag outrunning its callback neither blocks the reader nor queues every pose."""
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    seen = []
+
+    def slow_move(move):
+        seen.append((move["phase"], move["position"][0]))
+        entered.set()
+        if move["phase"] == "end":
+            done.set()
+        release.wait(5)
+
+    bound_client.on_object_move(slow_move)
+    with ws_connect(f"ws://127.0.0.1:{bound_client.port}", open_timeout=5) as ws:
+        ws.send(json.dumps({"type": "hello", "viewer_version": "0.0.0-dev"}))
+        while json.loads(ws.recv(timeout=5))["type"] != "hello":
+            pass
+        for i in range(200):
+            phase = "end" if i == 199 else "move"
+            ws.send(json.dumps({"type": "transform_gizmo", "id": "b", "phase": phase,
+                                "position": [i, 0, 0]}))  # fmt: skip
+        assert entered.wait(5)
+        ws.send(json.dumps({"type": "ping"}))
+        while json.loads(ws.recv(timeout=2))["type"] != "pong":
+            pass
+        release.set()
+        assert done.wait(5)
+    # The first move may already be merged before the worker takes it.
+    assert seen[-2:] == [("move", 198), ("end", 199)] and len(seen) <= 3
+
+
 def test_viewer_path():
     """Test that viewer_path points to existing file."""
     client = ViewerClient()
