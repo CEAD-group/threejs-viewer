@@ -60,6 +60,7 @@ const THEME_SCRIPT = `
     // ids: every object id of the scene, failed: those that did not load }.
     const scenes = new Map();
     let sceneChain = Promise.resolve();
+    let sceneGeneration = 0;
 
     function dropScene(key) {
         const old = scenes.get(key);
@@ -78,6 +79,7 @@ const THEME_SCRIPT = `
         lastError = '';
         let failed = 0;
         for (const m of messages) {
+            if (entry.generation !== sceneGeneration) break;
             let data = m;
             if (m.bytes) {
                 const { bytes, ...header } = m;
@@ -94,7 +96,7 @@ const THEME_SCRIPT = `
             }
         }
         // Binary models load after handleMessage returns; wait for them.
-        while (viewer.getLoadState().pending) await new Promise((r) => setTimeout(r, 100));
+        while (entry.generation === sceneGeneration && viewer.getLoadState().pending) await new Promise((r) => setTimeout(r, 100));
         for (const [id, url] of entry.urls) {
             if (!has(id)) { URL.revokeObjectURL(url); entry.urls.delete(id); }
         }
@@ -123,12 +125,13 @@ const THEME_SCRIPT = `
 
     async function applyScene(msg) {
         dropScene(msg.key);
-        const entry = { roots: [], urls: new Map(), ids: [], failed: new Set() };
+        const entry = { generation: sceneGeneration, roots: [], urls: new Map(), ids: [], failed: new Set() };
         for (const m of msg.messages) {
             if (String(m.type).startsWith('add_') && m.id && !m.parent) entry.roots.push(m.id);
         }
         scenes.set(msg.key, entry);
         const failed = await applyMessages(entry, msg.messages);
+        if (entry.generation !== sceneGeneration) return;
         recordObjects(entry, msg);
         reportScene(msg, failed);
     }
@@ -155,13 +158,16 @@ const THEME_SCRIPT = `
         }
         entry.roots = msg.roots;
         const failed = await applyMessages(entry, msg.messages);
+        if (entry.generation !== sceneGeneration) return;
         recordObjects(entry, msg);
         reportScene(msg, failed);
     }
 
     const queueScene = (msg, apply, verb) => {
         // One at a time: a re-save mid-load must not interleave two updates.
-        sceneChain = sceneChain.then(() => apply(msg)).catch((err) => {
+        const generation = sceneGeneration;
+        sceneChain = sceneChain.then(() => generation === sceneGeneration && apply(msg)).catch((err) => {
+            if (generation !== sceneGeneration) return;
             vscodeApi.postMessage({ type: 'sceneFailed', key: msg.key });
             vscodeApi.postMessage({
                 type: 'error', text: \`Cannot \${verb} \${msg.title || msg.key}: \${err && err.message || err}\` });
@@ -172,6 +178,7 @@ const THEME_SCRIPT = `
         const msg = e.data;
         if (!msg) return;
         if (msg.type === 'clearScene') {
+            sceneGeneration++;
             for (const key of [...scenes.keys()]) dropScene(key);
             viewer.handleMessage({ type: 'clear_scene' });
         } else if (msg.type === 'applyScene') {
@@ -219,10 +226,10 @@ function viewerHtml(file, standalone) {
     const nonce = randomBytes(18).toString('base64');
     const head = `<meta http-equiv="Content-Security-Policy" content="${contentSecurityPolicy(html, nonce)}">\n`
         + (standalone ? '<script>window.threejsViewerOptions = { autoConnect: false };</script>\n' : '');
-    // Released offline viewers through 0.0.85 construct their import map after
-    // an await, before the loader learned to propagate its own nonce.
-    const page = html.replace(/(const map = document\.createElement\('script'\);)(\s+map\.type = 'importmap';)/,
-        (_, create, type) => `${create} map.nonce = '${nonce}';${type}`)
+    // Both releases insert an import map after inflation. 0.0.84 also
+    // starts the viewer by inserting an inline module from the trusted file.
+    const page = html.replace(/(const (map|main) = document\.createElement\('script'\);)(\s+\2\.type = '(?:importmap|module)';)/g,
+        (_, create, name, type) => `${create} ${name}.nonce = '${nonce}';${type}`)
         .replace(/<head>/i, m => m + '\n' + head)
         .replace(/<\/body>/i, () => THEME_SCRIPT + '\n</body>');
     // These are the scripts in the trusted viewer file and our own wrappers.
