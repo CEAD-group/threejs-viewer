@@ -20280,6 +20280,7 @@ export class ThreeJSViewer {
                 // Three installs this on every enabled control before it hit-tests.
                 canvas.removeEventListener('pointermove', control._onPointerMove);
                 if (!control.dragging) continue;
+                this._needsDraw = true; // Blur can end the drag with no more canvas input.
                 // The camera also saw pointerdown before the handle disabled orbit.
                 this._controls.cancelGesture();
                 if (control.object) control.reset();

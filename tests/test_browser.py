@@ -4621,18 +4621,34 @@ def test_interrupted_gizmo_drag_restores_pose_and_orbit(
     assert dragged[0] > 0.1 and dragged[1:] == [True, False, True]
     orientation = "window.threejsViewer._camera.quaternion.toArray()"
     before_cancel = viewer_page.evaluate(orientation)
-    viewer_page.evaluate(
+    if interrupt == "blur":
+        # A window blur can be the final input. Count the draw that shows the
+        # restored pose before any further pointer movement can request one.
+        viewer_page.evaluate("""() => {
+            const v = window.threejsViewer;
+            v._pivotMarker.visible = false;
+        }""")
+        frames(viewer_page, 4)
+    frame_before = viewer_page.evaluate(
         """kind => {
         const v = window.threejsViewer, canvas = v._renderer.domElement;
         const id = v._gizmoPointerId;
+        const frame = v._renderer.info.render.frame;
         canvas.dispatchEvent(new PointerEvent('pointercancel', {pointerId:id+1, bubbles:true}));
         if (!v._transformGizmo.control.dragging) throw Error('unrelated pointer cancelled drag');
         if (kind === 'blur') window.dispatchEvent(new Event('blur'));
         else if (kind === 'lostpointercapture') canvas.releasePointerCapture(id);
         else canvas.dispatchEvent(new PointerEvent(kind, {pointerId:id, bubbles:true}));
+        return frame;
     }""",
         interrupt,
     )
+    if interrupt == "blur":
+        frames(viewer_page)
+        assert (
+            viewer_page.evaluate("window.threejsViewer._renderer.info.render.frame")
+            > frame_before
+        )
     # Chromium dispatches lostpointercapture before the next pointer event.
     viewer_page.mouse.move(x + 95, y)
     viewer_page.mouse.up()
