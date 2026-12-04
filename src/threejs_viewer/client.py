@@ -5,6 +5,7 @@ A lightweight client for controlling the Three.js viewer from Python/Jupyter.
 Runs a WebSocket server that the browser connects to directly.
 """
 
+import collections
 import errno
 import functools
 import hashlib
@@ -667,6 +668,46 @@ def _listen_sockets(host: str, port: int) -> List[socket.socket]:
     raise OSError(f"could not bind a free port on every address of {host!r}")
 
 
+class _CallbackQueue:
+    """Unbounded FIFO of one connection's callback events; put never blocks.
+
+    A queued drag ``move`` is replaced by the next move of the same target, so
+    a slow callback skips stale poses instead of stalling the socket reader.
+    """
+
+    _COALESCED = ("transform_gizmo", "axis_control_change")
+
+    def __init__(self):
+        self._items = collections.deque()
+        self._ready = threading.Condition()
+
+    @classmethod
+    def _move_key(cls, item):
+        data = item[1] if item else None
+        if data and data.get("type") in cls._COALESCED and data.get("phase") == "move":
+            return data.get("type"), data.get("id")
+        return None
+
+    def put(self, item):
+        with self._ready:
+            key = self._move_key(item)
+            if (
+                key is not None
+                and self._items
+                and self._move_key(self._items[-1]) == key
+            ):
+                self._items[-1] = item
+            else:
+                self._items.append(item)
+            self._ready.notify()
+
+    def get(self):
+        with self._ready:
+            while not self._items:
+                self._ready.wait()
+            return self._items.popleft()
+
+
 class ViewerClient:
     """
     Synchronous client for controlling the Three.js viewer.
@@ -1286,37 +1327,58 @@ class ViewerClient:
             except Exception:
                 pass
 
+        # Dispatch user callbacks in order. The reader never blocks, so it keeps
+        # answering probes and replies to queries a running callback makes.
+        events = _CallbackQueue()
+        handlers = {
+            "polyline_pick": self._dispatch_polyline_pick,
+            "object_clicked": self._dispatch_object_click,
+            "menu_action": self._dispatch_menu_action,
+            "transform_gizmo": self._dispatch_object_move,
+            "axis_control_change": self._dispatch_axis_control_change,
+            "dimension_created": self._dispatch_dimension_event,
+            "dimension_tool_cancelled": self._dispatch_dimension_event,
+        }
+
+        def dispatch_events():
+            for handler, data in iter(events.get, None):
+                try:
+                    handler(data)
+                except Exception:
+                    logging.getLogger(__name__).exception("Invalid viewer event")
+
+        worker = threading.Thread(
+            target=dispatch_events, name="viewer-ws-events", daemon=True
+        )
+        worker.start()
         try:
             for message in websocket:
                 try:
                     data = json.loads(message)
-                    msg_type = data.get("type")
-                    if msg_type == "hello":
-                        self._handle_hello(websocket, data)
-                    elif msg_type == "assets_loaded":
-                        self._assets_loaded_event.set()
-                    elif msg_type == "polyline_pick":
-                        self._dispatch_polyline_pick(data)
-                    elif msg_type == "object_clicked":
-                        self._dispatch_object_click(data)
-                    elif msg_type == "menu_action":
-                        self._dispatch_menu_action(data)
-                    elif msg_type == "transform_gizmo":
-                        self._dispatch_object_move(data)
-                    elif msg_type == "axis_control_change":
-                        self._dispatch_axis_control_change(data)
-                    elif msg_type in ("dimension_created", "dimension_tool_cancelled"):
-                        self._dispatch_dimension_event(data)
-                    else:
-                        request_id = data.get("requestId")
-                        if request_id and request_id in self._pending_responses:
-                            self._responses[request_id] = data
-                            self._pending_responses[request_id].set()
                 except json.JSONDecodeError:
-                    pass
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                msg_type = data.get("type")
+                if msg_type == "ping":
+                    websocket.send('{"type":"pong"}')
+                elif msg_type == "hello":
+                    self._handle_hello(websocket, data)
+                elif msg_type == "assets_loaded":
+                    self._assets_loaded_event.set()
+                elif msg_type in handlers:
+                    events.put((handlers[msg_type], data))
+                else:
+                    request_id = data.get("requestId")
+                    event = self._pending_responses.get(request_id)
+                    if event is not None:
+                        self._responses[request_id] = data
+                        event.set()
         except Exception:
             pass
         finally:
+            events.put(None)
+            worker.join()
             # disconnect() may already have handed _ws to a newer connection;
             # only the handler that still owns this socket clears the state.
             if self._ws is websocket:
@@ -1340,7 +1402,15 @@ class ViewerClient:
             )
         # Send our version back so the viewer can also check
         try:
-            websocket.send(json.dumps({"type": "hello", "client_version": __version__}))
+            websocket.send(
+                json.dumps(
+                    {
+                        "type": "hello",
+                        "client_version": __version__,
+                        "supports_ping": True,
+                    }
+                )
+            )
         except Exception:
             pass
 
@@ -5850,7 +5920,7 @@ class ViewerClient:
 
         The callback receives a single dict argument (see
         :meth:`enable_polyline_picking` for its keys). It runs on the client's
-        WebSocket receive thread, so keep it short; it is safe to call other
+        WebSocket callback thread, so keep it short; it is safe to call other
         viewer methods (e.g. :meth:`add_sphere`) from within it.
 
         Args:
@@ -5936,7 +6006,7 @@ class ViewerClient:
 
         The callback receives a single dict argument (see
         :meth:`enable_object_click` for its keys). It runs on the client's
-        WebSocket receive thread, so keep it short; it is safe to call other
+        WebSocket callback thread, so keep it short; it is safe to call other
         viewer methods (e.g. :meth:`set_highlight`) from within it.
 
         Args:
@@ -6287,7 +6357,7 @@ class ViewerClient:
         - ``phase`` — ``"move"`` during a drag, ``"end"`` on release, or ``"cancel"``
           with the restored grab-time pose after an interrupted drag.
 
-        It runs on the client's WebSocket receive thread, so keep it short; it
+        It runs on the client's WebSocket callback thread, so keep it short; it
         is safe to call other viewer methods from within it.
 
         Args:
@@ -6702,7 +6772,7 @@ class ViewerClient:
         It receives one dict: ``{"event": "created", "p1", "p2",
         "draw_origin", "direction", "value"}`` when the operator places a
         dimension, or ``{"event": "cancelled"}`` when the tool ends without
-        one. Runs on the client's WebSocket receive thread.
+        one. Runs on the client's WebSocket callback thread.
         """
         if not callable(callback):
             raise TypeError("callback must be callable")
