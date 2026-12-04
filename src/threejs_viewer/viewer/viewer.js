@@ -9142,6 +9142,8 @@ class MenuController {
         this._hosts = hosts;
         /** @type {Map<string, any>} */
         this._menus = new Map();
+        /** @type {number|undefined} rail height at the last layout */
+        this._railH = undefined;
         /** @type {Array<(action: any) => void>} */
         this._actionHooks = [];
         /** @type {Set<string>} shortcut labels owned by the viewer's own key handler */
@@ -9182,7 +9184,8 @@ class MenuController {
      */
     add(spec) {
         if (!spec || !spec.id) throw new Error('addMenu: spec.id is required');
-        if (this._menus.has(spec.id)) this.remove(spec.id);
+        // Replace without an interim layout, which could turn rail scrolling off and lose its position.
+        if (this._menus.has(spec.id)) this._detach(spec.id);
         const mode = spec.mode === 'panel' ? 'panel' : 'dropdown';
         /** @type {any} */
         const m = {
@@ -9208,12 +9211,18 @@ class MenuController {
 
     /** @param {string} id */
     remove(id) {
+        if (!this._detach(id)) return false;
+        this._layoutRail();
+        return true;
+    }
+
+    /** @param {string} id */
+    _detach(id) {
         const m = this._menus.get(id);
         if (!m) return false;
         if (this._resizeObs) this._resizeObs.unobserve(m.body);
         m.root.remove();
         this._menus.delete(id);
-        this._layoutRail();
         return true;
     }
 
@@ -9221,8 +9230,8 @@ class MenuController {
      * Stack the rail tabs top to bottom: each visible tab sits RAIL_GAP below
      * the previous one. Measured, because a vertical tab's height follows its
      * label. A stack taller than the rail (a short viewer) makes the rail
-     * scroll, as a body taller than the rail does. Runs after
-     * add/remove/setHidden and on resize.
+     * scroll, as a body taller than the rail does; both sides share that one
+     * scroll. Runs after add/remove/setHidden and on resize.
      */
     _layoutRail() {
         /** @type {Record<string, number>} */
@@ -9238,10 +9247,15 @@ class MenuController {
         if (rail) {
             const end = Math.max(top.left, top.right) - RAIL_GAP;
             const scroll = end > rail.clientHeight - RAIL_BODY_BOTTOM;
+            // A rail that starts scrolling or changes height brings open tabs back in view.
+            const reveal = scroll && (!rail.classList.contains('tjsv-rail-scroll') || rail.clientHeight !== this._railH);
+            this._railH = rail.clientHeight;
             rail.classList.toggle('tjsv-rail-scroll', scroll);
             // The scroll range ends RAIL_BASE_TOP below the lowest tab, mirroring the top.
             if (scroll) rail.style.setProperty('--tjsv-rail-end', `${end + RAIL_BASE_TOP}px`);
             else { rail.style.removeProperty('--tjsv-rail-end'); rail.scrollTop = 0; }
+            // Otherwise (a body resize) the user's scroll stands; the reveal itself scrolls only as far as needed.
+            for (const m of this._menus.values()) if (m.open && (reveal || m.reveal)) this._revealTab(m);
         }
         for (const m of this._menus.values()) if (m.open) this._placeBody(m);
         this._syncShift('left');
@@ -9295,15 +9309,20 @@ class MenuController {
     }
 
     /**
-     * Scroll a scrolling rail so an opened tab is whole in view.
+     * Scroll a scrolling rail, if the open tab is not already where its body
+     * can span it, by the least amount that shows it whole. Before the first
+     * layout the tab has no place yet; the reveal then waits for _layoutRail.
      * @param {any} m
      */
     _revealTab(m) {
         const rail = this._hosts.rail;
-        if (!rail || !rail.classList.contains('tjsv-rail-scroll')) return;
-        const top = m.railTop ?? RAIL_BASE_TOP;
+        if (!rail || m.railTop === undefined) return;
+        m.reveal = false;
+        if (!rail.classList.contains('tjsv-rail-scroll')) return;
+        const h = rail.clientHeight, top = m.railTop, bottom = top + m.button.offsetHeight;
         let s = rail.scrollTop;
-        s = Math.max(s, top + m.button.offsetHeight + RAIL_BASE_TOP - rail.clientHeight);
+        if (top - s >= RAIL_BASE_TOP && bottom - s <= h - RAIL_BODY_BOTTOM) return;
+        s = Math.max(s, bottom + RAIL_BASE_TOP - h);
         rail.scrollTop = Math.min(s, top - RAIL_BASE_TOP);
     }
 
@@ -9910,6 +9929,7 @@ class MenuController {
         if (want) {
             m.body.showPopover();
             this.refresh(m);
+            m.reveal = true;
             this._revealTab(m);
             this._placeBody(m);
         } else if (!nativeClosing) {

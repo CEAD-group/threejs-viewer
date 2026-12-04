@@ -59,8 +59,9 @@
     user-select: none;
     z-index: 7;
 }
-/* A tab stack taller than the rail scrolls, as an over-tall body does
-   (MenuController._layoutRail sets the class and the stack's end). */
+/* A tab stack taller than the rail scrolls, as an over-tall body does; the
+   left and right tabs scroll together (MenuController._layoutRail sets the
+   class and the stack's end). */
 .threejs-viewer .tjsv-rail.tjsv-rail-scroll {
     overflow-x: hidden;
     overflow-y: auto;
