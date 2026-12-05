@@ -12146,6 +12146,195 @@ def test_rail_panel_opens_upward_and_tabs_stay_on_top(viewer_client, viewer_page
     assert r["otherTabOnTop"] is True, r
 
 
+_RAIL_GEOMETRY_JS = """(id) => {
+    const v = window.threejsViewer;
+    const box = (el) => { const r = el.getBoundingClientRect();
+        return {top: r.top, bottom: r.bottom, left: r.left, right: r.right}; };
+    const m = v.getMenu(id);
+    const btn = m.el.querySelector(':scope > .tjsv-menu-btn');
+    const tab = box(btn);
+    const hit = document.elementFromPoint((tab.left + tab.right) / 2, (tab.top + tab.bottom) / 2);
+    return {view: box(v.el), tab, body: box(m.el.querySelector(':scope > .tjsv-menu')),
+            open: m.isOpen(), hit: !!hit && btn.contains(hit),
+            railScroll: v.el.querySelector('.tjsv-rail').scrollTop,
+            viewScroll: [v.el.scrollTop, v.el.scrollLeft]};
+}"""
+
+
+def _rail_menus(viewer_client):
+    """Four client dropdowns plus the viewer's own tab: on a 240 px tall
+    viewer the right-rail stack runs past the bottom of the view."""
+    menus = [
+        ("colour", "Colour by", 4),
+        ("measure", "Measurements", 6),
+        ("process", "Process overview", 12),
+        ("notes", "Annotations", 3),
+    ]
+    for mid, label, n in menus:
+        items = [
+            {"type": "button", "id": f"i{i}", "label": f"Item {i}"} for i in range(n)
+        ]
+        viewer_client.add_menu(mid, items, label=label)
+    viewer_client.set_toolbar_visible(True)
+    settle(viewer_client)
+    return ["viewer"] + [mid for mid, _, _ in menus]
+
+
+def _short_viewer(page):
+    page.set_viewport_size({"width": 640, "height": 240})
+    frames(page, 3)
+    end = page.evaluate(
+        "() => { const v = window.threejsViewer;"
+        " const btn = v.getMenu('notes').el.querySelector(':scope > .tjsv-menu-btn');"
+        " return parseFloat(getComputedStyle(btn.parentElement).top)"
+        "   + btn.offsetHeight - v.el.clientHeight; }"
+    )
+    assert end > 0, (
+        "the stack must overflow the viewer for these tests to mean anything"
+    )
+
+
+def _assert_open_in_view(page, mid, body_with_tab=True):
+    """The menu is open and its body is in view; unless the other side's
+    reveal moved its tab, the tab is whole in view, clickable, and the body
+    starts at or above its top and reaches past it."""
+    g = page.evaluate(_RAIL_GEOMETRY_JS, mid)
+    view = g["view"]
+    assert g["open"] and g["viewScroll"] == [0, 0], (mid, g)
+    for part in ("tab", "body") if body_with_tab else ("body",):
+        r = g[part]
+        inside_y = view["top"] - 0.5 <= r["top"] and r["bottom"] <= view["bottom"] + 0.5
+        inside_x = view["left"] - 0.5 <= r["left"] and r["right"] <= view["right"] + 0.5
+        assert inside_y and inside_x, (mid, part, g)
+    if body_with_tab:
+        assert g["hit"], (mid, g)
+        assert g["body"]["top"] <= g["tab"]["top"] + 0.5, (mid, g)
+        assert g["body"]["bottom"] > g["tab"]["top"] + 0.5, (mid, g)
+    return g
+
+
+@pytest.mark.browser
+def test_rail_tab_stack_taller_than_a_short_viewer_scrolls(viewer_client, viewer_page):
+    """On a short viewer (a phone in landscape) the right-rail tabs no longer
+    fit: the stack scrolls inside the rail, and a tab opened through the API is
+    scrolled whole into view beside its body (#407). On a tall viewer the rail
+    does not scroll and keeps the measured stack."""
+    page = viewer_page
+    ids = _rail_menus(viewer_client)
+    _short_viewer(page)
+    for mid in [*ids[1:], ids[0]]:
+        page.evaluate("(id) => window.threejsViewer.getMenu(id).open()", mid)
+        frames(page)
+        _assert_open_in_view(page, mid)
+
+    # A tall viewer: nothing overflows, so the rail is not a scroll container,
+    # the tabs stack from the top and the open body ends flush with its tab.
+    page.evaluate("() => window.threejsViewer.getMenu('notes').open()")
+    page.set_viewport_size({"width": 1280, "height": 800})
+    frames(page, 3)
+    tall = page.evaluate(
+        "(ids) => { const v = window.threejsViewer;"
+        " const rail = v.el.querySelector('.tjsv-rail');"
+        " const top0 = rail.getBoundingClientRect().top;"
+        " const tabs = ids.map(id => v.getMenu(id).el.querySelector(':scope > .tjsv-menu-btn')"
+        "   .getBoundingClientRect());"
+        " const body = v.getMenu('notes').el.querySelector(':scope > .tjsv-menu')"
+        "   .getBoundingClientRect();"
+        " return {overflow: getComputedStyle(rail).overflowY, scroll: rail.scrollTop,"
+        "   tops: tabs.map(r => r.top - top0), heights: tabs.map(r => r.height),"
+        "   bodyBottom: body.bottom, tabBottom: tabs[tabs.length - 1].bottom}; }",
+        ids,
+    )
+    assert tall["overflow"] == "visible" and tall["scroll"] == 0, tall
+    expected, top = [], 16
+    for h in tall["heights"]:
+        expected.append(top)
+        top += h + 6
+    assert tall["tops"] == pytest.approx(expected, abs=0.5), tall
+    assert tall["bodyBottom"] == pytest.approx(tall["tabBottom"], abs=0.5), tall
+
+
+@pytest.mark.browser
+def test_rail_wheel_over_tabs_scrolls_the_rail_not_the_camera(
+    viewer_client, viewer_page
+):
+    """A wheel over an overflowing tab stack scrolls the stack; the camera
+    does not zoom."""
+    page = viewer_page
+    _rail_menus(viewer_client)
+    _short_viewer(page)
+    camera = "() => window.threejsViewer._camera.position.toArray()"
+    before = page.evaluate(camera)
+    tab = page.locator("[data-menu=colour] > .tjsv-menu-btn").bounding_box()
+    page.mouse.move(tab["x"] + tab["width"] / 2, tab["y"] + 10)
+    page.mouse.wheel(0, 120)
+    page.wait_for_function(
+        "() => window.threejsViewer.el.querySelector('.tjsv-rail').scrollTop > 0",
+        timeout=5000,
+    )
+    frames(page)
+    assert page.evaluate(camera) == pytest.approx(before)
+    assert page.evaluate("() => window.threejsViewer.el.scrollTop") == 0
+
+
+@pytest.mark.browser
+def test_rail_scroll_keeps_both_sides_bodies_in_view(viewer_client, viewer_page):
+    """Both rail sides share the one scroll: opening a left tool panel scrolls
+    its tab into view, and the right body whose tab that scrolls away stays
+    clamped inside the view."""
+    page = viewer_page
+    _rail_menus(viewer_client)
+    _short_viewer(page)
+    page.evaluate("() => window.threejsViewer.getMenu('notes').open()")
+    frames(page)
+    _assert_open_in_view(page, "notes")
+    _press_viewer_key(page, "c", "KeyC")
+    frames(page)
+    _assert_open_in_view(page, "clip")
+    g = _assert_open_in_view(page, "notes", body_with_tab=False)
+    assert g["tab"]["bottom"] > g["view"]["bottom"], g
+
+
+@pytest.mark.browser
+def test_rail_default_open_panel_low_in_stack_is_revealed(viewer_client, viewer_page):
+    """A panel menu opens as it is added; added below an overflowing stack it
+    is scrolled into view beside its body once it has its place."""
+    page = viewer_page
+    _rail_menus(viewer_client)
+    _short_viewer(page)
+    page.evaluate(
+        "() => window.threejsViewer.addMenu({id: 'legend', label: 'Legend',"
+        " mode: 'panel', items: [{type: 'label', label: 'Legend'}]})"
+    )
+    frames(page)
+    g = _assert_open_in_view(page, "legend")
+    assert g["railScroll"] > 0, g
+
+
+@pytest.mark.browser
+def test_rail_resize_reveals_the_open_tab_and_keeps_the_scroll(
+    viewer_client, viewer_page
+):
+    """Shrinking the viewer until the stack overflows brings the open tab and
+    its body into view; a later resize leaves the user's scroll alone while
+    the open tab still fits."""
+    page = viewer_page
+    _rail_menus(viewer_client)
+    page.evaluate("() => window.threejsViewer.getMenu('notes').open()")
+    frames(page)
+    _short_viewer(page)
+    g = _assert_open_in_view(page, "notes")
+    # The user scrolls the stack back by a few pixels; the open tab stays whole.
+    rail = "window.threejsViewer.el.querySelector('.tjsv-rail')"
+    page.evaluate(f"() => {{ {rail}.scrollTop = {g['railScroll']} - 4; }}")
+    frames(page)
+    kept = page.evaluate(f"() => {rail}.scrollTop")
+    page.set_viewport_size({"width": 640, "height": 238})
+    frames(page, 3)
+    g = _assert_open_in_view(page, "notes")
+    assert g["railScroll"] == kept, g
+
+
 @pytest.mark.browser
 def test_sun_casts_shadow_and_set_sun_toggles(viewer_client, viewer_page):
     """The default sun (azimuth -80°, elevation 50°) throws a box's shadow
