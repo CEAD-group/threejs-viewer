@@ -44,6 +44,10 @@
 - The preview stamps a fresh nonce on its viewer scripts and import map at each render, and the content security policy no longer allows inline scripts without it. Viewer HTML from 0.0.84 still loads.
 - A scene sent as a slice of a pooled Node buffer sends only its own bytes, and clearing the preview cancels scene updates still in progress. The extension README documents the scene record lifetime and asks for a new array when the bytes change.
 
+### Dropdown menus and armed tools (#402, #405)
+
+- A dropdown rail menu stays open while a dimension, point or polyline tool armed from it takes viewport clicks, so several annotations can be placed without reopening the menu. Other outside clicks close it again once the tool has ended. This fixes a regression from 0.0.81.
+
 ### Tool panels and mesh caps (#400)
 
 - Opening the Clipping or Lighting panel with C, E or a Python call shows its tab for the current viewer only. Only the View menu's Tools toggles store a choice, and stored choices apply only while the View menu is shown, so tabs saved by older versions no longer appear on a viewer without the toolbar.
