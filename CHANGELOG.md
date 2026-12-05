@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.0.87
+
+### Rail tabs on a short viewer (#407, #408)
+
+- On a viewer shorter than its tab stack, such as a phone, the right rail scrolls instead of running past the bottom of the view, and an open body no longer follows its tab out. Wheel and touch drag scroll the tabs without moving the camera, and the left and right tabs share one scroll.
+- An opened tab, including one opened from code or by `addMenu`, is scrolled whole into view beside its body, also after a resize. A body stays inside the rail. Where the stack fits, the rail is unchanged.
+
+### Changelog (#406)
+
+- The 0.0.86 section lists the dropdown fix from #405, which shipped in 0.0.86.
+
 ## 0.0.86
 
 ### Gizmo reference frame (#392)
