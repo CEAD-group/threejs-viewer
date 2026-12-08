@@ -2649,3 +2649,195 @@ def test_volume_reveal_cost_does_not_grow_with_the_deposited_length(
     )
     # Brute force scales with the deposited length (about 100x here).
     assert per_call["long"] < 8 * per_call["short"] + 0.05, per_call
+
+
+_EXACT_STATE = """(id) => {
+    const o = window.threejsViewer._objects.get(id);
+    const col = o.geometry.getAttribute('color');
+    const mat = o.userData.tubeBaseMaterial;
+    const lod = o.userData.tubeLOD;
+    return {
+        rgb0: col ? Array.from(col.array.slice(0, 3)) : null,
+        lodRgb0: lod && lod.originalRingColors ? Array.from(lod.originalRingColors.slice(0, 3)) : null,
+        toneMapped: mat.toneMapped,
+        envScale: mat.userData.tjsvEnvScale ? mat.userData.tjsvEnvScale.value : null,
+        colorHex: mat.color.getHex(),
+        exact: o.userData.tubeExactColors,
+        geomUuid: o.geometry.uuid,
+    };
+}"""
+
+_TOP_PIXEL = """([id, x]) => {
+    const v = window.threejsViewer;
+    v._renderer.render(v._scene, v._camera);
+    const gl = v._renderer.getContext();
+    const p = v._objects.get(id).position.clone().setX(x).setZ(0.05).project(v._camera);
+    const sx = Math.round((p.x + 1) / 2 * gl.drawingBufferWidth);
+    const sy = Math.round((p.y + 1) / 2 * gl.drawingBufferHeight);
+    const px = new Uint8Array(4);
+    gl.readPixels(sx, sy, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    return [px[0], px[1], px[2]];
+}"""
+
+
+def _srgb_to_linear(byte):
+    c = byte / 255.0
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _packed(rgb):
+    return (rgb[0] << 16) | (rgb[1] << 8) | rgb[2]
+
+
+@pytest.mark.browser
+def test_parametric_tube_exact_colors(viewer_client, viewer_page):
+    """exact_colors decodes the ring colours from sRGB, turns tone mapping and
+    the environment lighting off and honours ``color``; a colour update without
+    the flag keeps the add's mode, and the default stays byte / 255."""
+    from conftest import frames
+
+    assert viewer_page.evaluate(
+        "() => window.threejsViewer.hasFeature('tube_exact_colors')"
+    )
+    n = 8
+    rgb = (10, 127, 200)
+    rings = np.full(n, _packed(rgb), dtype=np.uint32)
+    args = dict(
+        spine=_straight_spine(n=n, length=1.0),
+        widths=np.full(n, 0.3, dtype=np.float32),
+        heights=np.full(n, 0.1, dtype=np.float32),
+        colors=rings,
+        lod=False,
+    )
+    viewer_client.add_parametric_tube("plain", **args, color=0x808080)
+    viewer_client.add_parametric_tube(
+        "exact", **args, color=0x808080, exact_colors=True
+    )
+    settle(viewer_client)
+    plain = viewer_page.evaluate(_EXACT_STATE, "plain")
+    exact = viewer_page.evaluate(_EXACT_STATE, "exact")
+    assert np.allclose(plain["rgb0"], np.array(rgb) / 255, atol=1e-6)
+    # Without the flag the add's colour stays forced to white, as before.
+    assert plain["toneMapped"] is True and plain["envScale"] is None
+    assert plain["colorHex"] == 0xFFFFFF and plain["exact"] is False
+    assert np.allclose(exact["rgb0"], [_srgb_to_linear(c) for c in rgb], atol=1e-6)
+    assert exact["toneMapped"] is False and exact["envScale"] == 0
+    assert exact["colorHex"] == 0x808080 and exact["exact"] is True
+
+    # An update without the flag keeps each tube's mode and the exact tube's tint.
+    rgb2 = (200, 30, 90)
+    for tube in ("plain", "exact"):
+        viewer_client.update_parametric_tube_colors(
+            tube, np.full(n, _packed(rgb2), np.uint32)
+        )
+    settle(viewer_client)
+    plain = viewer_page.evaluate(_EXACT_STATE, "plain")
+    exact = viewer_page.evaluate(_EXACT_STATE, "exact")
+    assert np.allclose(plain["rgb0"], np.array(rgb2) / 255, atol=1e-6)
+    assert plain["toneMapped"] is True and plain["exact"] is False
+    assert np.allclose(exact["rgb0"], [_srgb_to_linear(c) for c in rgb2], atol=1e-6)
+    assert exact["toneMapped"] is False and exact["envScale"] == 0
+    assert exact["colorHex"] == 0x808080
+
+    # The flag switches the mode both ways on update and on a reset.
+    viewer_client.update_parametric_tube_colors("exact", rings, exact_colors=False)
+    settle(viewer_client)
+    off = viewer_page.evaluate(_EXACT_STATE, "exact")
+    assert np.allclose(off["rgb0"], np.array(rgb) / 255, atol=1e-6)
+    assert (
+        off["toneMapped"] is True
+        and off["envScale"] == 1
+        and off["colorHex"] == 0xFFFFFF
+    )
+    viewer_client.update_parametric_tube_colors("plain", rings, exact_colors=True)
+    viewer_client.update_parametric_tube_colors("exact", None, exact_colors=True)
+    settle(viewer_client)
+    on = viewer_page.evaluate(_EXACT_STATE, "plain")
+    assert np.allclose(on["rgb0"], [_srgb_to_linear(c) for c in rgb], atol=1e-6)
+    assert on["toneMapped"] is False and on["envScale"] == 0 and on["exact"] is True
+    reset = viewer_page.evaluate(_EXACT_STATE, "exact")
+    assert (
+        reset["rgb0"] is None
+        and reset["toneMapped"] is False
+        and reset["exact"] is True
+    )
+
+    # Rendered with the sun and the environment map on, under the default ACES:
+    # the exact top face is close to the sent colour, the default far lighter.
+    target = np.array([93, 156, 116])
+    viewer_client.add_parametric_tube(
+        "plain", **(args | {"colors": np.full(n, _packed(target), np.uint32)})
+    )
+    viewer_client.add_parametric_tube(
+        "exact",
+        **(args | {"colors": np.full(n, _packed(target), np.uint32)}),
+        exact_colors=True,
+        position=[0, 1, 0],
+    )
+    viewer_client.set_camera(position=[0.5, 0.5, 3], target=[0.5, 0.5, 0], up=[0, 1, 0])
+    settle(viewer_client)
+    frames(viewer_page)
+    lit_plain = np.array(viewer_page.evaluate(_TOP_PIXEL, ["plain", 0.5]))
+    lit_exact = np.array(viewer_page.evaluate(_TOP_PIXEL, ["exact", 0.5]))
+    assert np.abs(lit_exact - target).mean() < 15, lit_exact
+    assert np.abs(lit_plain - target).mean() > 50, lit_plain
+
+
+@pytest.mark.browser
+def test_parametric_tube_exact_colors_survive_lod_and_collapse(
+    viewer_client, viewer_page
+):
+    """With LOD and strand collapse on, the ring colours the worker rebuilds
+    from are the decoded ones, at add and after an update without the flag."""
+    n = 400
+    x = np.linspace(0.0, 40.0, n, dtype=np.float32)
+    y = (0.5 * np.sin(np.linspace(0.0, 60.0, n))).astype(np.float32)
+    rgb = (10, 127, 200)
+    viewer_client.add_parametric_tube(
+        "lod_exact",
+        spine=np.column_stack([x, y, np.zeros(n, dtype=np.float32)]),
+        widths=np.full(n, 0.4, dtype=np.float32),
+        heights=np.full(n, 0.2, dtype=np.float32),
+        colors=np.full(n, _packed(rgb), dtype=np.uint32),
+        lod={"threshold": 0},
+        strand_collapse=True,
+        exact_colors=True,
+    )
+    settle(viewer_client)
+    deadline = time.time() + 20
+    while not viewer_page.evaluate(
+        "(id) => { const o = window.threejsViewer._objects.get(id);"
+        " return !!(o && o.userData.tubeLOD && o.userData.tubeLOD.keptIndices); }",
+        "lod_exact",
+    ):
+        if time.time() > deadline:
+            pytest.fail("LOD never engaged")
+        time.sleep(0.05)
+    decoded = [_srgb_to_linear(c) for c in rgb]
+    first = viewer_page.evaluate(_EXACT_STATE, "lod_exact")
+    assert np.allclose(first["rgb0"], decoded, atol=1e-6)
+    assert np.allclose(first["lodRgb0"], decoded, atol=1e-6)
+
+    rgb2 = (200, 30, 90)
+    viewer_client.update_parametric_tube_colors(
+        "lod_exact", np.full(n, _packed(rgb2), np.uint32)
+    )
+    settle(viewer_client)
+    decoded2 = [_srgb_to_linear(c) for c in rgb2]
+    updated = viewer_page.evaluate(_EXACT_STATE, "lod_exact")
+    assert np.allclose(updated["lodRgb0"], decoded2, atol=1e-6)
+
+    # Zoom far out so the worker rebuilds a coarser tube from its cached colours.
+    viewer_client.set_camera(position=[2000, -2000, 2000], target=[20, 0, 0])
+    settle(viewer_client)
+    viewer_page.evaluate("() => { window.threejsViewer._lodDirty = true; }")
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        time.sleep(0.3)  # 2 Hz tube-LOD throttle
+        rebuilt = viewer_page.evaluate(_EXACT_STATE, "lod_exact")
+        if rebuilt["geomUuid"] != updated["geomUuid"]:
+            break
+    else:
+        pytest.fail("LOD worker never rebuilt the tube")
+    assert np.allclose(rebuilt["rgb0"], decoded2, atol=1e-6)
+    assert rebuilt["toneMapped"] is False and rebuilt["envScale"] == 0

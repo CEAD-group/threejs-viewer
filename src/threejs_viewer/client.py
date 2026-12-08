@@ -3572,6 +3572,7 @@ class ViewerClient:
         render_order: Optional[float] = None,
         depth_offset: Optional[float] = None,
         bead_ends: str = "volume",
+        exact_colors: bool = False,
     ) -> None:
         """Add a variable-cross-section extruded tube built from per-spine-point
         parameters.
@@ -3597,7 +3598,9 @@ class ViewerClient:
                 ``update_parametric_tube_colors`` for cheap color-mode swaps.
             color: Fallback color when ``colors`` is not provided. Defaults
                 to ``0x7AB8CC``, or to white for a textured tube (the color
-                multiplies the texture).
+                multiplies the texture). With ``colors`` it is ignored, unless
+                ``exact_colors`` is set: then it multiplies the ring colours
+                as ``set_color`` does, and defaults to white.
             opacity, metalness, roughness: Standard material properties.
             anchor: Cross-section anchor point. ``"center"`` (default) centers
                 the bead on the spine. ``"top"`` places the spine at the top
@@ -3777,6 +3780,12 @@ class ViewerClient:
                 same rule. ``"nozzle"`` adds the footprint of a nozzle
                 standing still: a half disc reaching half the bead width
                 past the path point.
+            exact_colors: When ``True``, the tube shows ``colors`` as given
+                (sRGB, e.g. a colour map and its legend): the viewer decodes
+                the bytes from sRGB, skips tone mapping and leaves out the
+                environment lighting for this tube. The sun and ambient light
+                still shade it. The default keeps the historical look, where
+                colours come out lighter and less saturated.
         """
         lod_header = _serialize_lod(lod)
 
@@ -3891,8 +3900,11 @@ class ViewerClient:
             raise ValueError(
                 f"texture_length must be finite and > 0, got {texture_length}"
             )
+        if not isinstance(exact_colors, bool):
+            raise ValueError(f"exact_colors must be a bool, got {exact_colors!r}")
         if color is None:
-            color = 0xFFFFFF if texture is not None else 0x7AB8CC
+            white = texture is not None or (exact_colors and has_colors)
+            color = 0xFFFFFF if white else 0x7AB8CC
 
         header = {
             "type": "add_parametric_tube_binary",
@@ -3922,6 +3934,8 @@ class ViewerClient:
             header["joinBudget"] = join_budget
         if bead_ends != "volume":
             header["beadEnds"] = bead_ends
+        if exact_colors:
+            header["exactColors"] = True
         sc_header = _serialize_strand_collapse(strand_collapse)
         if sc_header:
             header["strandCollapse"] = sc_header
@@ -3982,6 +3996,7 @@ class ViewerClient:
         id: str,
         colors: Optional[np.ndarray],
         base_color: Optional[int] = None,
+        exact_colors: Optional[bool] = None,
     ) -> None:
         """Swap the per-ring colors on an existing parametric_tube without
         rebuilding its geometry. Typical use: interactive color-mode switching
@@ -4000,7 +4015,14 @@ class ViewerClient:
                 Length must match the tube's spine length. ``None`` resets.
             base_color: Hex colour applied on a reset. Ignored when ``colors``
                 is given.
+            exact_colors: ``True``/``False`` switches the tube's exact-colour
+                mode (see ``add_parametric_tube``); ``None`` keeps the mode the
+                tube has.
         """
+        if exact_colors is not None and not isinstance(exact_colors, bool):
+            raise ValueError(
+                f"exact_colors must be a bool or None, got {exact_colors!r}"
+            )
         if colors is None:
             header: dict = {
                 "type": "update_parametric_tube_colors",
@@ -4010,6 +4032,8 @@ class ViewerClient:
             }
             if base_color is not None:
                 header["baseColor"] = int(base_color)
+            if exact_colors is not None:
+                header["exactColors"] = exact_colors
             self._send(header)
             return
         color_arr = np.ascontiguousarray(colors, dtype=np.uint32).reshape(-1)
@@ -4018,6 +4042,8 @@ class ViewerClient:
             "id": id,
             "numSpinePoints": int(color_arr.shape[0]),
         }
+        if exact_colors is not None:
+            header["exactColors"] = exact_colors
         self._send_binary(header, color_arr.tobytes())
 
     def add_swept_tool(
