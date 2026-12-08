@@ -1919,6 +1919,52 @@ def test_update_polyline_colors_exact_colors_header(client):
         client.update_polyline_colors("a", colors, exact_colors=1)
 
 
+def _tube_args(n=4):
+    spine = np.column_stack([np.arange(n), np.zeros(n), np.zeros(n)])
+    return spine.astype(np.float32), np.ones(n, np.float32), np.ones(n, np.float32)
+
+
+def test_add_parametric_tube_exact_colors_header(client):
+    spine, w, h = _tube_args()
+    rings = np.full(4, 0x0A0000, np.uint32)
+    client.add_parametric_tube("a", spine, w, h, colors=rings)
+    client.add_parametric_tube("b", spine, w, h, colors=rings, exact_colors=True)
+    client.add_parametric_tube(
+        "c", spine, w, h, colors=rings, exact_colors=True, color=0x808080
+    )
+    client.add_parametric_tube("d", spine, w, h, exact_colors=True)
+    a, b, c, d = (hdr for hdr, _ in client._binary_messages)
+    # Default payloads stay as before: no key, and the historical fallback colour.
+    assert "exactColors" not in a
+    assert a["color"] == 0x7AB8CC
+    # Exact ring colours default to a white tint, which the viewer honours.
+    assert b["exactColors"] is True and b["color"] == 0xFFFFFF
+    assert c["color"] == 0x808080
+    # Without ring colours the plain fallback colour stays.
+    assert d["exactColors"] is True and d["color"] == 0x7AB8CC
+    with pytest.raises(ValueError, match="exact_colors"):
+        client.add_parametric_tube("e", spine, w, h, exact_colors=1)
+
+
+def test_update_parametric_tube_colors_exact_colors_header(client):
+    rings = np.full(4, 0x0A0000, np.uint32)
+    client.update_parametric_tube_colors("a", rings)
+    client.update_parametric_tube_colors("a", rings, exact_colors=True)
+    client.update_parametric_tube_colors("a", rings, exact_colors=False)
+    keep, on, off = (hdr for hdr, _ in client._binary_messages)
+    # None keeps the add-time mode, so nothing is sent.
+    assert "exactColors" not in keep
+    assert on["exactColors"] is True
+    assert off["exactColors"] is False
+    client.update_parametric_tube_colors("a", None)
+    client.update_parametric_tube_colors("a", None, exact_colors=False)
+    reset_keep, reset_off = client._messages
+    assert "exactColors" not in reset_keep
+    assert reset_off["exactColors"] is False
+    with pytest.raises(ValueError, match="exact_colors"):
+        client.update_parametric_tube_colors("a", rings, exact_colors="yes")
+
+
 def test_frame_object_and_frame_points_fill(client):
     client.frame_object("a")
     assert client._messages[-1] == {"type": "frame_object", "id": "a"}

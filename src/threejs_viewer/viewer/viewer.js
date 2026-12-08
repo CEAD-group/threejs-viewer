@@ -49,6 +49,7 @@ const VIEWER_FEATURES = Object.freeze([
     'animation_window',
     'view_helper_frame',
     'orbit_pivot',
+    'tube_exact_colors',
 ]);
 
 /**
@@ -1701,20 +1702,83 @@ let SRGB_BYTE_TO_LINEAR = null;
 function polylineColorFloats(bytes, count, exact) {
     const out = new Float32Array(count);
     if (exact) {
-        if (!SRGB_BYTE_TO_LINEAR) {
-            // Built from THREE.Color so it follows three's sRGB transfer.
-            SRGB_BYTE_TO_LINEAR = new Float32Array(256);
-            const c = new THREE.Color();
-            for (let i = 0; i < 256; i++) {
-                SRGB_BYTE_TO_LINEAR[i] = c.setRGB(i / 255, 0, 0, THREE.SRGBColorSpace).r;
-            }
-        }
-        const lut = SRGB_BYTE_TO_LINEAR;
+        const lut = srgbByteToLinear();
         for (let i = 0; i < count; i++) out[i] = lut[bytes[i]];
     } else {
         for (let i = 0; i < count; i++) out[i] = bytes[i] / 255;
     }
     return out;
+}
+
+/** @returns {Float32Array} sRGB byte -> linear, built from THREE.Color so it follows three's transfer. */
+function srgbByteToLinear() {
+    if (!SRGB_BYTE_TO_LINEAR) {
+        SRGB_BYTE_TO_LINEAR = new Float32Array(256);
+        const c = new THREE.Color();
+        for (let i = 0; i < 256; i++) {
+            SRGB_BYTE_TO_LINEAR[i] = c.setRGB(i / 255, 0, 0, THREE.SRGBColorSpace).r;
+        }
+    }
+    return SRGB_BYTE_TO_LINEAR;
+}
+
+/**
+ * Decode packed 0x00RRGGBB per-ring tube colours to float RGB. Plain mode keeps
+ * the historical `byte / 255`; `exact` decodes sRGB like `polylineColorFloats`.
+ * @param {Uint32Array} packed
+ * @param {number} n - number of rings
+ * @param {boolean} exact
+ * @returns {Float32Array} n*3
+ */
+function tubeRingColorFloats(packed, n, exact) {
+    const out = new Float32Array(n * 3);
+    const lut = exact ? srgbByteToLinear() : null;
+    for (let i = 0; i < n; i++) {
+        const c = packed[i];
+        const r = (c >> 16) & 0xff, g = (c >> 8) & 0xff, b = c & 0xff;
+        if (lut) {
+            out[i * 3] = lut[r]; out[i * 3 + 1] = lut[g]; out[i * 3 + 2] = lut[b];
+        } else {
+            out[i * 3] = r / 255; out[i * 3 + 1] = g / 255; out[i * 3 + 2] = b / 255;
+        }
+    }
+    return out;
+}
+
+/**
+ * Show a tube's colours as given (`exactColors`): no tone mapping and no
+ * environment lighting, so a lit face keeps the colour map's values. The env
+ * scale is a patched uniform because three overrides `envMapIntensity` with
+ * `scene.environmentIntensity` for materials without their own envMap.
+ * @param {THREE.MeshStandardMaterial} material
+ * @param {boolean} exact
+ */
+function applyTubeExactColors(material, exact) {
+    const m = /** @type {any} */ (material);
+    if (!m.userData.tjsvEnvScale) {
+        if (!exact) return;
+        const uniform = { value: 1 };
+        m.userData.tjsvEnvScale = uniform;
+        const before = material.onBeforeCompile;
+        const previousKey = material.customProgramCacheKey;
+        const stockKey = previousKey === THREE.Material.prototype.customProgramCacheKey;
+        material.onBeforeCompile = function (shader, renderer) {
+            before.call(this, shader, renderer);
+            shader.uniforms.tjsvEnvScale = uniform;
+            shader.fragmentShader = shader.fragmentShader.replace('#include <envmap_physical_pars_fragment>',
+                'uniform float tjsvEnvScale;\n' + THREE.ShaderChunk.envmap_physical_pars_fragment
+                    .replaceAll('* envMapIntensity;', '* envMapIntensity * tjsvEnvScale;'));
+        };
+        material.customProgramCacheKey = function () {
+            return (stockKey ? before.toString() : previousKey.call(this)) + '|tjsv-env-scale-v1';
+        };
+        material.needsUpdate = true;
+    }
+    m.userData.tjsvEnvScale.value = exact ? 0 : 1;
+    if (material.toneMapped === exact) {
+        material.toneMapped = !exact;
+        material.needsUpdate = true;
+    }
 }
 
 /**
@@ -7426,26 +7490,23 @@ function remapDrawRangeToReducedPairs(lod, value) {
     return Math.min(lo + frac, nRed - 1);
 }
 
-// Decode N packed uint32 RGB values (0x00RRGGBB) into a ring-major Float32 RGB
-// attribute of length nSpine*nCs*3, replicating each ring color across its nCs
-// vertices. Writes into `out` if provided (must be pre-sized) to avoid
+// Expand N decoded ring colours (tubeRingColorFloats) into a ring-major Float32
+// RGB attribute of length nSpine*nCs*3, replicating each ring color across its
+// nCs vertices. Writes into `out` if provided (must be pre-sized) to avoid
 // reallocating on every color update.
 /**
- * @param {Uint32Array | Uint8Array | number[]} packedColors
+ * @param {Float32Array} ringColors - nSpine*3
  * @param {number} nSpine
  * @param {number} nCs
  * @param {Float32Array | null} [out]
  */
-function expandRingColors(packedColors, nSpine, nCs, out) {
+function expandRingColors(ringColors, nSpine, nCs, out) {
     const total = nSpine * nCs * 3;
     if (!out || out.length < total) {
         out = new Float32Array(total);
     }
     for (let i = 0; i < nSpine; i++) {
-        const c = packedColors[i];
-        const r = ((c >> 16) & 0xff) / 255;
-        const g = ((c >> 8) & 0xff) / 255;
-        const b = (c & 0xff) / 255;
+        const r = ringColors[i * 3], g = ringColors[i * 3 + 1], b = ringColors[i * 3 + 2];
         const base = i * nCs * 3;
         for (let j = 0; j < nCs; j++) {
             out[base + j * 3] = r;
@@ -24915,17 +24976,11 @@ export class ThreeJSViewer {
                             offset += n * 4 * 4;
                         }
                         let ringColors = null;
+                        const exactColors = data.exactColors === true;
                         if (data.hasColors) {
-                            const packed = new Uint32Array(buffer, offset, n);
+                            // Decoded once here, so LOD rebuilds and strand collapse reuse it.
+                            ringColors = tubeRingColorFloats(new Uint32Array(buffer, offset, n), n, exactColors);
                             offset += n * 4;
-                            // Decode packed uint32 0x00RRGGBB → Float32Array(n*3).
-                            ringColors = new Float32Array(n * 3);
-                            for (let i = 0; i < n; i++) {
-                                const c = packed[i];
-                                ringColors[i * 3] = ((c >> 16) & 0xff) / 255;
-                                ringColors[i * 3 + 1] = ((c >> 8) & 0xff) / 255;
-                                ringColors[i * 3 + 2] = (c & 0xff) / 255;
-                            }
                         }
                         // Optional trailing break-mask (uint8, len n): a 1 at
                         // index i breaks the ribbon before spine point i (see
@@ -25151,7 +25206,9 @@ export class ThreeJSViewer {
                         }
                         const opacity = data.opacity !== undefined ? data.opacity : 1;
                         const material = new THREE.MeshStandardMaterial({
-                            color: hasColors ? 0xffffff : (data.color !== undefined ? data.color : (maps.map ? 0xffffff : 0x7ab8cc)),
+                            // Exact colours honour `color` as set_color would; plain ones stay white for compatibility.
+                            color: hasColors ? (exactColors && data.color !== undefined ? data.color : 0xffffff)
+                                : (data.color !== undefined ? data.color : (maps.map ? 0xffffff : 0x7ab8cc)),
                             metalness: data.metalness !== undefined ? data.metalness : 0.1,
                             roughness: data.roughness !== undefined ? data.roughness : 0.8,
                             opacity,
@@ -25163,6 +25220,7 @@ export class ThreeJSViewer {
                             clippingPlanes: this._activeClippingPlanes(),
                         });
                         if (texLength > 0 && Object.keys(maps).length) patchTubeTextureMaterial(material, texLength);
+                        if (exactColors) applyTubeExactColors(material, true);
                         const mesh = new THREE.Mesh(geometry, material);
                         mesh.name = data.id;
                         mesh.userData.id = data.id;
@@ -25188,6 +25246,7 @@ export class ThreeJSViewer {
                         mesh.userData.tubeIndicesPerRingPair = indicesPerRingPair;
                         mesh.userData.totalIndexCount = totalIndexCount;
                         mesh.userData.tubeHasColors = hasColors;
+                        mesh.userData.tubeExactColors = exactColors;
                         mesh.userData.tubeCapIndicesPerCap = capIndicesPerCap;
                         mesh.userData.tubeEndCapBase = endCapBase;
                         mesh.userData.tubeBreakMask = buildBreakMask;
@@ -25470,6 +25529,10 @@ export class ThreeJSViewer {
                     if (data.blob_url == null) {
                         // Reset to the plain material colour (issue #256).
                         resetParametricTubeColors(target, data.baseColor, this._lodWorker, data.id);
+                        if (typeof data.exactColors === 'boolean') {
+                            applyTubeExactColors(target.userData.tubeBaseMaterial || target.material, data.exactColors);
+                            target.userData.tubeExactColors = data.exactColors;
+                        }
                         this._shadowDirty = true;
                         return;
                     }
@@ -25508,94 +25571,60 @@ export class ThreeJSViewer {
                                 console.warn(`update_parametric_tube_colors: blob too small (${buffer.byteLength} < ${nOrig * 4})`);
                                 return;
                             }
-                            const packed = new Uint32Array(buffer, 0, nOrig);
+                            // Omitted exactColors keeps what the tube was added with.
+                            const exactColors = typeof data.exactColors === 'boolean'
+                                ? data.exactColors
+                                : obj.userData.tubeExactColors === true;
                             // Decode per-ring colors (full original count)
-                            const rc = new Float32Array(nOrig * 3);
-                            for (let i = 0; i < nOrig; i++) {
-                                const c = packed[i];
-                                rc[i * 3]     = ((c >> 16) & 0xff) / 255;
-                                rc[i * 3 + 1] = ((c >> 8) & 0xff) / 255;
-                                rc[i * 3 + 2] = (c & 0xff) / 255;
-                            }
+                            const rc = tubeRingColorFloats(new Uint32Array(buffer, 0, nOrig), nOrig, exactColors);
 
-                            // When LOD is active, store full colors and rebuild with reduced subset
-                            if (lod && lod.keptIndices) {
+                            if (lod) {
                                 lod.originalRingColors = new Float32Array(rc);
                                 lod.colorVersion = (lod.colorVersion || 0) + 1;
                                 this._lodWorker.postMessage({ type: 'updateColors', tubeId: data.id, ringColors: lod.originalRingColors });
-                                // Extract reduced colors for current LOD level
-                                const nRed = lod.keptIndices.length;
-                                const redRc = new Float32Array(nRed * 3);
-                                const redPacked = new Uint32Array(nRed);
-                                for (let i = 0; i < nRed; i++) {
-                                    const oi = lod.keptIndices[i];
-                                    redRc[i * 3] = rc[oi * 3]; redRc[i * 3 + 1] = rc[oi * 3 + 1]; redRc[i * 3 + 2] = rc[oi * 3 + 2];
-                                    redPacked[i] = packed[oi];
-                                }
-                                // Update geometry colors for reduced mesh
-                                const n = nRed;
-                                // Restore frontier ring BEFORE writing new colors
-                                const ud = obj.userData;
-                                const md = ud.tubeMorphData;
-                                if (md) restoreFrontierRing(obj);
-                                const existing = obj.geometry.getAttribute('color');
-                                if (existing) {
-                                    expandRingColors(redPacked, n, nCs, existing.array);
-                                    writeTubeAuxColors(existing.array, redRc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart,
-                                       !!(ud.tubeBreakSlots && ud.tubeBreakSlots.length));
-                                    existing.clearUpdateRanges();
-                                    existing.needsUpdate = true;
-                                } else {
-                                    const allColors = new Float32Array(obj.geometry.getAttribute('position').count * 3);
-                                    expandRingColors(redPacked, n, nCs, allColors);
-                                    writeTubeAuxColors(allColors, redRc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart,
-                                       !!(ud.tubeBreakSlots && ud.tubeBreakSlots.length));
-                                    obj.geometry.setAttribute('color', new THREE.BufferAttribute(allColors, 3));
-                                }
-                                obj.material.vertexColors = true;
-                                obj.material.color.setHex(0xffffff);
-                                obj.material.needsUpdate = true;
-                                obj.userData.tubeHasColors = true;
-                                obj.userData._colorFullUploadNeeded = true;
-                                if (md) md.ringColors = redRc;
-                            } else {
-                                // No LOD active — original path
-                                if (lod) {
-                                    lod.originalRingColors = new Float32Array(rc);
-                                    lod.colorVersion = (lod.colorVersion || 0) + 1;
-                                    this._lodWorker.postMessage({ type: 'updateColors', tubeId: data.id, ringColors: lod.originalRingColors });
-                                }
-                                const n = nOrig;
-                                // Restore frontier ring BEFORE writing new colors so
-                                // the stale savedRingColors don't overwrite the update.
-                                const ud = obj.userData;
-                                const md = ud.tubeMorphData;
-                                if (md) restoreFrontierRing(obj);
-                                const existing = obj.geometry.getAttribute('color');
-                                if (existing) {
-                                    expandRingColors(packed, n, nCs, existing.array);
-                                    writeTubeAuxColors(existing.array, rc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart,
-                                       !!(ud.tubeBreakSlots && ud.tubeBreakSlots.length));
-                                    existing.clearUpdateRanges();
-                                    existing.needsUpdate = true;
-                                } else {
-                                    const allColors = new Float32Array(obj.geometry.getAttribute('position').count * 3);
-                                    expandRingColors(packed, n, nCs, allColors);
-                                    writeTubeAuxColors(allColors, rc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
-                                                       ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart,
-                                       !!(ud.tubeBreakSlots && ud.tubeBreakSlots.length));
-                                    obj.geometry.setAttribute('color', new THREE.BufferAttribute(allColors, 3));
-                                }
-                                obj.material.vertexColors = true;
-                                obj.material.color.setHex(0xffffff);
-                                obj.material.needsUpdate = true;
-                                obj.userData.tubeHasColors = true;
-                                obj.userData._colorFullUploadNeeded = true;
-                                if (md) md.ringColors = rc;
                             }
+                            // When LOD is active, the mesh shows the reduced subset.
+                            let meshRc = rc;
+                            let n = nOrig;
+                            if (lod && lod.keptIndices) {
+                                n = lod.keptIndices.length;
+                                meshRc = new Float32Array(n * 3);
+                                for (let i = 0; i < n; i++) {
+                                    const oi = lod.keptIndices[i];
+                                    meshRc[i * 3] = rc[oi * 3]; meshRc[i * 3 + 1] = rc[oi * 3 + 1]; meshRc[i * 3 + 2] = rc[oi * 3 + 2];
+                                }
+                            }
+                            // Restore frontier ring BEFORE writing new colors so
+                            // the stale savedRingColors don't overwrite the update.
+                            const ud = obj.userData;
+                            const md = ud.tubeMorphData;
+                            if (md) restoreFrontierRing(obj);
+                            const existing = obj.geometry.getAttribute('color');
+                            if (existing) {
+                                expandRingColors(meshRc, n, nCs, existing.array);
+                                writeTubeAuxColors(existing.array, meshRc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
+                                                   ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart,
+                                   !!(ud.tubeBreakSlots && ud.tubeBreakSlots.length));
+                                existing.clearUpdateRanges();
+                                existing.needsUpdate = true;
+                            } else {
+                                const allColors = new Float32Array(obj.geometry.getAttribute('position').count * 3);
+                                expandRingColors(meshRc, n, nCs, allColors);
+                                writeTubeAuxColors(allColors, meshRc, n, nCs, md ? md.capAngles.length : 8, ud.tubeBreakMask,
+                                                   ud.tubeJointVerts, ud.tubeJointVertBase, ud.tubeJointStart,
+                                   !!(ud.tubeBreakSlots && ud.tubeBreakSlots.length));
+                                obj.geometry.setAttribute('color', new THREE.BufferAttribute(allColors, 3));
+                            }
+                            const mat = ud.tubeBaseMaterial || obj.material;
+                            mat.vertexColors = true;
+                            // An exact tube that already shows ring colours keeps its tint (add `color`, set_color).
+                            if (!(exactColors && ud.tubeHasColors)) mat.color.setHex(0xffffff);
+                            applyTubeExactColors(mat, exactColors);
+                            mat.needsUpdate = true;
+                            ud.tubeExactColors = exactColors;
+                            ud.tubeHasColors = true;
+                            ud._colorFullUploadNeeded = true;
+                            if (md) md.ringColors = meshRc;
                         } catch (e) {
                             this._reportLoadFailure(e, 'parametric tube color',
                                 () => console.error(`Error updating parametric_tube colors:`, e),
