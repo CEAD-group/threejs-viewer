@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.88
+
+### Exact tube colours (#410, #411)
+
+- New `exactColors` on `add_parametric_tube_binary` and `update_parametric_tube_colors`, Python `exact_colors=` on `add_parametric_tube` and `update_parametric_tube_colors`, shows per-ring colours as given, for a colour map that should match its legend. The viewer decodes the bytes from sRGB, skips tone mapping and leaves out the environment lighting for that tube; the sun and ambient light still shade it. On a tube coloured from `hot` under ACES at exposure 1.9, the mean per-channel error against the map fell from 81 to 15 of 255.
+- With the flag, the add's `color` tints the ring colours as `set_color` does, and Python defaults it to white. Omitted on an update, the tube keeps its mode; a reset can carry the flag. LOD rebuilds and strand collapse use the same colours. `hasFeature('tube_exact_colors')` marks the API.
+- Without the flag a tube renders as before, including the white tint under ring colours.
+
 ## 0.0.87
 
 ### Rail tabs on a short viewer (#407, #408)
