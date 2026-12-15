@@ -1416,6 +1416,120 @@ def _two_triangle_glb() -> bytes:
     )
 
 
+def _png_rgba(width: int, height: int) -> bytes:
+    """A valid uncompressed-filter RGBA PNG of mid grey, built with zlib."""
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        )
+
+    rows = b"".join(b"\x00" + b"\x80\x80\x80\xff" * width for _ in range(height))
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _textured_quad_glb() -> bytes:
+    """A GLB quad with a baseColorTexture (embedded 4x4 PNG) on its material."""
+    positions = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32)
+    uvs = np.array([[0, 1], [1, 1], [1, 0], [0, 0]], dtype=np.float32)
+    indices = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint16)
+    png = _png_rgba(4, 4)
+    parts = [positions.tobytes(), uvs.tobytes(), indices.tobytes() + b"\x00\x00", png]
+    views, offset = [], 0
+    for part in parts:
+        views.append({"buffer": 0, "byteOffset": offset, "byteLength": len(part)})
+        offset += len(part) + (-len(part) % 4)
+    bin_chunk = b"".join(part + b"\x00" * (-len(part) % 4) for part in parts)
+    views[2]["byteLength"] = 12
+    gltf = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [
+            {
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 0, "TEXCOORD_0": 1},
+                        "indices": 2,
+                        "material": 0,
+                    }
+                ]
+            }
+        ],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+        "textures": [{"source": 0, "sampler": 0}],
+        "samplers": [{"magFilter": 9729, "minFilter": 9987}],
+        "images": [{"bufferView": 3, "mimeType": "image/png"}],
+        "buffers": [{"byteLength": len(bin_chunk)}],
+        "bufferViews": views,
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 4,
+                "type": "VEC3",
+                "min": [0, 0, 0],
+                "max": [1, 1, 0],
+            },
+            {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"},
+            {"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"},
+        ],
+    }
+    json_chunk = json.dumps(gltf, separators=(",", ":")).encode()
+    json_chunk += b" " * (-len(json_chunk) % 4)
+    total = 12 + 8 + len(json_chunk) + 8 + len(bin_chunk)
+    return (
+        struct.pack("<III", 0x46546C67, 2, total)
+        + struct.pack("<II", len(json_chunk), 0x4E4F534A)
+        + json_chunk
+        + struct.pack("<II", len(bin_chunk), 0x004E4942)
+        + bin_chunk
+    )
+
+
+@pytest.mark.browser
+def test_glb_textures_get_max_anisotropy(viewer_client, viewer_page):
+    """A glTF's textures are filtered anisotropically.
+
+    glTF has no anisotropy field, so GLTFLoader leaves it at 1 and a texture
+    seen at a shallow angle (a decal on a robot arm, a pin grid) blurs. The
+    viewer sets the renderer's maximum on every texture of a parsed model.
+    """
+    max_aniso = viewer_page.evaluate(
+        "() => window.threejsViewer._renderer.capabilities.getMaxAnisotropy()"
+    )
+    if max_aniso <= 1:
+        pytest.skip("this GPU/driver offers no anisotropic filtering")
+    viewer_client.add_model_binary("decal", _textured_quad_glb(), format="glb")
+    objects = {}
+    for _ in range(60):
+        settle(viewer_client)
+        objects = viewer_client.query_scene()["objects"]
+        if "decal" in objects:
+            break
+    assert "decal" in objects, "textured GLB did not load"
+    anisotropies = viewer_page.evaluate(
+        "() => {"
+        " const out = [];"
+        " window.threejsViewer._objects.get('decal').traverse(o => {"
+        "  if (o.isMesh && o.material.map) out.push(o.material.map.anisotropy);"
+        " });"
+        " return out;"
+        "}"
+    )
+    assert anisotropies == [max_aniso]
+
+
 @pytest.mark.browser
 def test_set_draw_range_on_glb_model(viewer_client, viewer_page):
     """set_draw_range applies to GLB meshes loaded via add_model_binary: each

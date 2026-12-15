@@ -14213,6 +14213,32 @@ function drawLayerOffset(layer) {
 }
 
 /**
+ * Turn on anisotropic filtering for every texture of a loaded glTF. glTF has
+ * no field for it, so GLTFLoader leaves `anisotropy` at 1: a texture seen at a
+ * shallow angle is squashed on screen, trilinear filtering drops to a mip that
+ * fits the squashed axis, and the texture (a decal, a pin grid) blurs along
+ * the other one too. Set once on the cached template, before its first upload,
+ * so every instance shares it and no `needsUpdate` is needed.
+ * @param {any} root
+ * @param {number} anisotropy
+ */
+function applyTextureAnisotropy(root, anisotropy) {
+    if (!(anisotropy > 1)) return;
+    /** @type {Set<any>} */
+    const seen = new Set();
+    root.traverse(/** @param {any} o */ (o) => {
+        if (!o.material) return;
+        for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+            if (!m || seen.has(m)) continue;
+            seen.add(m);
+            for (const value of Object.values(m)) {
+                if (value && value.isTexture) value.anisotropy = anisotropy;
+            }
+        }
+    });
+}
+
+/**
  * Apply `extras.draw_layer` of glTF nodes (GLTFLoader puts node extras in
  * `userData`) to the meshes under them. The nearest node with the property
  * wins, so a multi-primitive node's child meshes inherit it. Materials are
@@ -21517,6 +21543,7 @@ export class ThreeJSViewer {
                         template = result.scene;
                         animations = result.animations || [];
                         applyGltfDrawLayers(template);
+                        applyTextureAnisotropy(template, this._renderer.capabilities.getMaxAnisotropy());
                     } else if (format === 'dae') {
                         template = new THREE.Group();
                         result.scene.traverse(/** @param {any} child */ (child) => {
