@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.89
+
+### Sharp glTF textures at shallow angles (#414)
+
+- Textures of glTF and GLB models are filtered anisotropically at the GPU's maximum (16 on most GPUs), so a decal or label on a surface turned away from the camera no longer blurs. glTF has no anisotropy field, so these textures were filtered at 1 before. The setting is applied once per cached model and applies to every texture slot. A GPU without anisotropic filtering renders as before.
+
 ## 0.0.88
 
 ### Exact tube colours (#410, #411)
